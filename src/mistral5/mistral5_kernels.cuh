@@ -217,7 +217,7 @@ void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exac
 
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,
-                                const int* d_counts = nullptr);
+                                const int* d_counts = nullptr, const int* cell_order = nullptr);
 
 // ---- Multi-GPU Zero-Fence LL8 Direct-PUSH & P2P AllReduce + Row Gather/Scatter ----
 struct PeerPtrs8 {

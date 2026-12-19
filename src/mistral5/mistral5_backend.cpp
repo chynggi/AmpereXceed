@@ -552,6 +552,8 @@ class Mistral5GpuBackend final : public serve::Backend {
     if (info_.eos.empty()) info_.eos.push_back(2);
     for (int32_t id : info_.eos) mark_protected(id);
 
+    slot_p_acc_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), 0.90);
+    slot_probe_skip_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), 0u);
     notes += ei.load_report;
   }
 
@@ -559,11 +561,20 @@ class Mistral5GpuBackend final : public serve::Backend {
 
   int open() override {
     std::lock_guard<std::mutex> lk(mu_);
-    return eng_->open_slot();
+    const int sl = eng_->open_slot();
+    if (sl >= 0 && static_cast<size_t>(sl) < slot_p_acc_.size()) {
+      slot_p_acc_[static_cast<size_t>(sl)] = 0.90;
+      slot_probe_skip_[static_cast<size_t>(sl)] = 0u;
+    }
+    return sl;
   }
 
   void close(int slot) override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (slot >= 0 && static_cast<size_t>(slot) < slot_p_acc_.size()) {
+      slot_p_acc_[static_cast<size_t>(slot)] = 0.90;
+      slot_probe_skip_[static_cast<size_t>(slot)] = 0u;
+    }
     eng_->close_slot(slot);
   }
 
@@ -580,6 +591,10 @@ class Mistral5GpuBackend final : public serve::Backend {
         fail_request(it.slot, "mistral5: multimodal vision/image inputs are not supported by the mistral5 backend");
       }
       if (it.tokens.empty()) continue;
+      if (it.slot >= 0 && static_cast<size_t>(it.slot) < slot_p_acc_.size()) {
+        slot_p_acc_[static_cast<size_t>(it.slot)] = 0.90;
+        slot_probe_skip_[static_cast<size_t>(it.slot)] = 0u;
+      }
       eng_->prefill(it.slot, it.tokens, it.want_logits, it.want_logits ? &it.logits : nullptr,
                     nullptr, false, nullptr);
       st_.prefill_tokens += it.tokens.size();
@@ -594,6 +609,7 @@ class Mistral5GpuBackend final : public serve::Backend {
 
     // Partition items into speculative (MTP eligible & policy allows) vs plain 1-token decode
     std::vector<size_t> spec_idx;
+    std::vector<int> spec_depth;
     std::vector<size_t> plain_idx;
     for (size_t i = 0; i < items.size(); ++i) {
       auto& it = items[i];
@@ -607,10 +623,19 @@ class Mistral5GpuBackend final : public serve::Backend {
 
       const bool greedy = it.cfg ? it.cfg->greedy() : true;
       const bool repro_block_spec = cfg_.reproducible && !greedy;
-      const int want_d = repro_block_spec ? 0 : std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes});
+      const int want_d_cap = repro_block_spec ? 0 : std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes});
       const int rem_ctx = info_.max_context - eng_->position(it.slot);
-      if (want_d > 0 && rem_ctx >= want_d + 1 && eng_->can_draft(it.slot)) {
-        spec_idx.push_back(i);
+      if (want_d_cap > 0 && rem_ctx >= 2 && eng_->can_draft(it.slot)) {
+        const int max_fit = std::min(want_d_cap, rem_ctx - 1);
+        const bool has_grammar = (it.cfg && it.cfg->grammar != nullptr);
+        const int d = has_grammar ? std::max(1, adaptive_offload_depth(it.slot, max_fit, false))
+                                  : adaptive_offload_depth(it.slot, max_fit, true);
+        if (d > 0) {
+          spec_idx.push_back(i);
+          spec_depth.push_back(d);
+        } else {
+          plain_idx.push_back(i);
+        }
       } else {
         plain_idx.push_back(i);
       }
@@ -765,6 +790,7 @@ class Mistral5GpuBackend final : public serve::Backend {
         std::vector<uint8_t> fast_greedy(wb, 0);
         std::vector<uint8_t> draft_gpu_shaped(wb, 0);
         std::vector<int> draft_topk(wb, 0);
+        std::vector<uint8_t> used_forced_jump(wb, 0);
         std::vector<int> wave_slots(wb);
         int max_d = 0;
 
@@ -782,21 +808,24 @@ class Mistral5GpuBackend final : public serve::Backend {
           decs.emplace_back(it.seed);
 
           spec::TreePolicy pol = it.policy;
-          const int d = std::min({pol.max_nodes, pol.max_depth, info_.auto_draft_nodes});
+          const int rem_ctx = std::max(1, info_.max_context - eng_->position(it.slot) - 1);
+          const int d_cap = std::min({pol.max_nodes, pol.max_depth, info_.auto_draft_nodes, rem_ctx});
+          const int d = std::min(spec_depth[w0 + k], d_cap);
           pol.max_nodes = d;
           pol.max_depth = d;
           pol.branch = 1;
           pol.kind = cfgs[k].greedy() ? spec::ProposalMode::Deterministic : spec::ProposalMode::Sampled;
 
-          // Lossless Grammar Jump: when the grammar forces a deterministic literal span of >=2 (or ==d) tokens,
+          // Lossless Grammar Jump: when the grammar forces a deterministic literal span of >=2 (or ==d_cap) tokens,
           // feed the forced tokens directly into TreeBuilder with ZERO MTP GPU draft calls!
           std::vector<int32_t> forced_jump;
-          if (grammar_jump_on && cfgs[k].grammar != nullptr && d > 0) {
+          if (grammar_jump_on && cfgs[k].grammar != nullptr && d_cap > 0) {
             const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
             const spec::SamplerState s_root = spec::advance(base_st, cfgs[k], it.root);
-            std::vector<int32_t> fseq = cfgs[k].grammar->forced_tokens(s_root.grammar_state, d);
-            if (!fseq.empty() && (static_cast<int>(fseq.size()) >= d || static_cast<int>(fseq.size()) >= 2)) {
+            std::vector<int32_t> fseq = cfgs[k].grammar->forced_tokens(s_root.grammar_state, d_cap);
+            if (!fseq.empty() && (static_cast<int>(fseq.size()) >= d_cap || static_cast<int>(fseq.size()) >= 2)) {
               forced_jump = std::move(fseq);
+              used_forced_jump[k] = 1;
               pol.max_nodes = static_cast<int>(forced_jump.size());
               pol.max_depth = static_cast<int>(forced_jump.size());
               pol.kind = spec::ProposalMode::Deterministic;
@@ -1067,6 +1096,14 @@ class Mistral5GpuBackend final : public serve::Backend {
             it.out = std::move(ar.tokens);
             it.drafted = t.draft_nodes();
             it.flags = check_eos_flags(it, it.out);
+            if (!used_forced_jump[k] && it.drafted > 0 && wave_slots[k] >= 0 &&
+                static_cast<size_t>(wave_slots[k]) < slot_p_acc_.size()) {
+              const int acc = static_cast<int>(ar.path.size());
+              const int trials = std::min(it.drafted, acc + 1);
+              const double p_obs = static_cast<double>(acc) / static_cast<double>(std::max(1, trials));
+              double& p_ema = slot_p_acc_[static_cast<size_t>(wave_slots[k])];
+              p_ema = 0.70 * p_ema + 0.30 * p_obs;
+            }
           } catch (const RequestError& re) {
             it.error_status = re.http_status;
             it.error_msg = re.what();
@@ -1108,6 +1145,10 @@ class Mistral5GpuBackend final : public serve::Backend {
     const double t0 = now_sec();
     const bool ok = eng_->restore_slot(id, slot);
     if (ok) {
+      if (slot >= 0 && static_cast<size_t>(slot) < slot_p_acc_.size()) {
+        slot_p_acc_[static_cast<size_t>(slot)] = 0.90;
+        slot_probe_skip_[static_cast<size_t>(slot)] = 0u;
+      }
       st_.restores += 1;
       st_.restore_ms += (now_sec() - t0) * 1e3;
     }
@@ -1150,6 +1191,45 @@ class Mistral5GpuBackend final : public serve::Backend {
   }
 
  private:
+  int adaptive_offload_depth(int slot, int max_d, bool allow_zero) {
+    static const bool adaptive_on = [] {
+      const char* s = std::getenv("VX_M5_ADAPTIVE_DEPTH");
+      return !s || !*s || std::atoi(s) != 0;
+    }();
+    if (!adaptive_on || cfg_.reproducible || max_d < 1 || !info_.offloading || info_.expert_residency >= 0.45) {
+      return max_d;
+    }
+    const bool valid_slot = (slot >= 0 && static_cast<size_t>(slot) < slot_p_acc_.size());
+    const double p = valid_slot ? std::clamp(slot_p_acc_[static_cast<size_t>(slot)], 0.05, 0.99) : 0.90;
+    const double alpha = 0.65 * std::clamp(1.0 - info_.expert_residency, 0.0, 1.0);
+    int best_d = allow_zero ? 0 : 1;
+    double best_score = allow_zero ? 1.0 : -1.0;
+    double etau = 1.0;
+    double p_pow = 1.0;
+    for (int d = 1; d <= max_d; ++d) {
+      p_pow *= p;
+      etau += p_pow;
+      const double score = etau / (1.0 + alpha * static_cast<double>(d));
+      if (score > best_score) {
+        best_score = score;
+        best_d = d;
+      }
+    }
+    if (best_d == 0) {
+      if (valid_slot) {
+        uint8_t& sk = slot_probe_skip_[static_cast<size_t>(slot)];
+        if (sk >= 4u) {
+          sk = 0u;
+          return 1;  // Periodic 1-token lossless probe so transitions back to code/JSON recover d=2..3 immediately
+        }
+        ++sk;
+      }
+      return 0;
+    }
+    if (valid_slot) slot_probe_skip_[static_cast<size_t>(slot)] = 0u;
+    return best_d;
+  }
+
   bool is_protected_token(int32_t tok, const serve::DecodeItem& it) const {
     if (tok < 1000) return true;
     const auto u = static_cast<size_t>(tok);
@@ -1167,6 +1247,8 @@ class Mistral5GpuBackend final : public serve::Backend {
   serve::BackendInfo info_;
   bool gpu_topk_enabled_ = true;
   std::vector<uint8_t> protected_tokens_;
+  std::vector<double> slot_p_acc_;
+  std::vector<uint8_t> slot_probe_skip_;
   mutable std::mutex mu_;
   serve::BackendStats st_{};
 };
@@ -1327,6 +1409,7 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
     if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6) {
       fail("mistral5: --vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
     }
+    c.vram_margin_explicit = true;
   }
   if (has_opt(norm, "load-threads")) {
     c.load_threads = cli::parse_strict_int(get_opt(norm, "load-threads"), "--load-threads");
