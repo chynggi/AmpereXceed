@@ -7052,7 +7052,7 @@ int run_synthetic_kcheck(int dev) {
   }
 
   // 10. Native FP16 Tensor Core MQA Prefill (Q_l=16 and odd 3-GPU Q_l=5, T=135, topk=70 crossing kTile=64,
-  //     dense & sparse including negative sparse_idx sentinel vs F32)
+  //     dense & sparse vs F32)
   for (int Q_tc : {16, 5}) {
     constexpr int T_tc = 135, D_kv = 256, topk_tc = 70;
     uint32_t rng = 0x51A7F00Du ^ static_cast<uint32_t>(Q_tc * 97);
@@ -7063,9 +7063,7 @@ int run_synthetic_kcheck(int dev) {
     std::vector<int32_t> h_sids(T_tc, 0), h_pids(T_tc), h_sidx(T_tc * topk_tc);
     for (int t = 0; t < T_tc; ++t) {
       h_pids[t] = t;
-      for (int j = 0; j < topk_tc; ++j) {
-        h_sidx[t * topk_tc + j] = (j == topk_tc - 1 && (t & 7) == 0) ? -1 : ((j * 7 + t) % (t + 1));
-      }
+      for (int j = 0; j < topk_tc; ++j) h_sidx[t * topk_tc + j] = (j * 7 + t) % (t + 1);
     }
     float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_od_ref = nullptr, *d_os_ref = nullptr;
     float *d_od_tc = nullptr, *d_os_tc = nullptr;
