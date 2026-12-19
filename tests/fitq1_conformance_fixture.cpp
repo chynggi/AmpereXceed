@@ -885,6 +885,75 @@ void test_fitq1_cpu_avx2_parity() {
     check(rel_mt < 1e-5, "Fitq1CpuPool 4-thread sharded/lock-striped matches 1-thread same-ISA");
     check(rel_sc < 1e-5, "Fitq1CpuPool multi-threaded AVX2 matches 1-thread scalar (IEEE-754 Pade [7/6])");
     check(cell_bit_diffs == 0, "Fitq1CpuPool cell_out 4-thread AVX2 is bit-exact with 1-thread scalar");
+
+    // P1-3 regression: 0%-residency non-ascending split ({3,1} + {2,0}) reduced via cell_out in ascending le order
+    // must match pure sequential ascending-le FP32 accumulation with 0 bit diffs (unlike subtotal addition).
+    if (R <= 4 && ne == 4) {
+      std::vector<float> seq_z(static_cast<size_t>(R * D_lat), 0.0f);
+      for (int c = 0; c < job.n_cells; ++c) {
+        const int rw = crow[static_cast<size_t>(c)];
+        for (int d = 0; d < D_lat; ++d) {
+          seq_z[static_cast<size_t>(rw * D_lat + d)] += c_sc[static_cast<size_t>(c * D_lat + d)];
+        }
+      }
+      const int part_a[2] = {3, 1};
+      const int part_b[2] = {2, 0};
+      std::vector<float> comb_cells(static_cast<size_t>(job.n_cells) * static_cast<size_t>(D_lat), 0.0f);
+      std::vector<int32_t> comb_crow;
+      std::vector<int32_t> le_base(static_cast<size_t>(ne), -1);
+      int comb_off = 0;
+      auto run_part = [&](const int* les, int n_les, CpuIsa run_isa, int nt) {
+        std::vector<HostExpertDesc> p_ex;
+        std::vector<int32_t> p_st{0}, p_cr;
+        std::vector<float> p_cw;
+        const int part_off = comb_off;
+        for (int i = 0; i < n_les; ++i) {
+          const int e = les[i];
+          p_ex.push_back(descs[static_cast<size_t>(e)]);
+          le_base[static_cast<size_t>(e)] = comb_off;
+          for (int c = starts[static_cast<size_t>(e)]; c < starts[static_cast<size_t>(e + 1)]; ++c) {
+            p_cr.push_back(crow[static_cast<size_t>(c)]);
+            p_cw.push_back(cw[static_cast<size_t>(c)]);
+            comb_crow.push_back(crow[static_cast<size_t>(c)]);
+            ++comb_off;
+          }
+          p_st.push_back(static_cast<int32_t>(p_cr.size()));
+        }
+        BatchJob pj = job;
+        pj.experts = p_ex.data();
+        pj.n_experts = static_cast<int>(p_ex.size());
+        pj.starts = p_st.data();
+        pj.cell_row = p_cr.data();
+        pj.cell_w = p_cw.data();
+        pj.n_cells = static_cast<int>(p_cr.size());
+        pj.z_out = nullptr;
+        pj.cell_out = comb_cells.data() + static_cast<size_t>(part_off) * static_cast<size_t>(D_lat);
+        run_batch_sync(pj, run_isa, nt);
+      };
+      run_part(part_a, 2, CpuIsa::Scalar, 1);
+      run_part(part_b, 2, hw_isa, 4);
+
+      std::vector<float> ord_z(static_cast<size_t>(R * D_lat), 0.0f);
+      for (int e = 0; e < ne; ++e) {
+        const int base = le_base[static_cast<size_t>(e)];
+        const int cnt = starts[static_cast<size_t>(e + 1)] - starts[static_cast<size_t>(e)];
+        for (int k = 0; k < cnt; ++k) {
+          const int ci = base + k;
+          const int rw = comb_crow[static_cast<size_t>(ci)];
+          for (int d = 0; d < D_lat; ++d) {
+            ord_z[static_cast<size_t>(rw * D_lat + d)] += comb_cells[static_cast<size_t>(ci * D_lat + d)];
+          }
+        }
+      }
+      size_t split_ord_bdiff = 0;
+      for (size_t i = 0; i < seq_z.size(); ++i) {
+        uint32_t ba = 0, bb = 0;
+        std::memcpy(&ba, &seq_z[i], 4);
+        std::memcpy(&bb, &ord_z[i], 4);
+        if (ba != bb) ++split_ord_bdiff;
+      }
+      check(split_ord_bdiff == 0, "0%-residency non-ascending split ordered cell_out reduction is bit-exact");
+    }
   }
 }
 

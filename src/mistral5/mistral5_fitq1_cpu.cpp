@@ -19,6 +19,8 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #define VX_M5_X86 1
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && defined(_MSC_VER)
+#include <intrin.h>
 #endif
 
 namespace vx::mistral5::fitq1_cpu {
@@ -39,39 +41,62 @@ constexpr uint32_t kSyAvK[4] = {0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDE
 constexpr uint32_t kFitqK0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
 constexpr uint32_t kFitqK1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
 
+constexpr int kMaxChunkT = 64;
+
 template <int CODE>
 struct CodeTraits;
 
 template <> struct CodeTraits<kCodeT2> {
-  static constexpr int W = 16, kS = 8, L = 32, c256 = 32347, W_c = 16;
-  static constexpr bool is_split = false, safe_maddubs = false;
+  static constexpr int W = 16, kS = 8, L = 32, W_c = 16;
+  static constexpr bool is_split = false;
+#if defined(VX_M5_X86)
+  static constexpr bool safe_maddubs = false;
+#endif
 };
 template <> struct CodeTraits<kCodeT2P5> {
-  static constexpr int W = 20, kS = 10, L = 32, c256 = 32347, W_c = 20;
-  static constexpr bool is_split = false, safe_maddubs = false;
+  static constexpr int W = 20, kS = 10, L = 32, W_c = 20;
+  static constexpr bool is_split = false;
+#if defined(VX_M5_X86)
+  static constexpr bool safe_maddubs = false;
+#endif
 };
 template <> struct CodeTraits<kCodeT3> {
-  static constexpr int W = 24, kS = 12, L = 32, c256 = 32347, W_c = 24;
-  static constexpr bool is_split = false, safe_maddubs = false;
+  static constexpr int W = 24, kS = 12, L = 32, W_c = 24;
+  static constexpr bool is_split = false;
+#if defined(VX_M5_X86)
+  static constexpr bool safe_maddubs = false;
+#endif
 };
 template <> struct CodeTraits<kCodeT3P5> {
-  static constexpr int W = 28, kS = 6, L = 24, c256 = 5376, W_c = 12;
-  static constexpr bool is_split = true, is_q2 = true, safe_maddubs = true;
+  static constexpr int W = 28, kS = 6, L = 24, W_c = 12;
+  static constexpr bool is_split = true, is_q2 = true;
+#if defined(VX_M5_X86)
+  static constexpr bool safe_maddubs = true;
+#endif
   static constexpr int f_bits = 2, sc = 1, delta = 4;
 };
 template <> struct CodeTraits<kCodeT4> {
-  static constexpr int W = 32, kS = 8, L = 32, c256 = 7296, W_c = 16;
-  static constexpr bool is_split = true, is_q2 = false, safe_maddubs = true;
+  static constexpr int W = 32, kS = 8, L = 32, W_c = 16;
+  static constexpr bool is_split = true, is_q2 = false;
+#if defined(VX_M5_X86)
+  static constexpr bool safe_maddubs = true;
+#endif
   static constexpr int f_bits = 2, sc = 1, delta = 4;
 };
 template <> struct CodeTraits<kCodeT5> {
-  static constexpr int W = 40, kS = 8, L = 32, c256 = 29312, W_c = 16;
-  static constexpr bool is_split = true, is_q2 = false, safe_maddubs = false;
+  static constexpr int W = 40, kS = 8, L = 32, W_c = 16;
+  static constexpr bool is_split = true, is_q2 = false;
+#if defined(VX_M5_X86)
+  static constexpr bool safe_maddubs = false;
+#endif
   static constexpr int f_bits = 3, sc = 4, delta = 7;
 };
 template <> struct CodeTraits<kCodeT6> {
-  static constexpr int W = 48, kS = 8, L = 32, c256 = 28800, W_c = 16;
-  static constexpr bool is_split = true, is_q2 = false, safe_maddubs = false;
+  static constexpr int W = 48, kS = 8, L = 32, W_c = 16;
+  static constexpr bool is_split = true, is_q2 = false;
+#if defined(VX_M5_X86)
+  static constexpr bool safe_maddubs = false;
+#endif
   static constexpr int f_bits = 4, sc = 4, delta = 3;
 };
 
@@ -137,7 +162,11 @@ inline void cpu_pause() {
 #if defined(VX_M5_X86)
   _mm_pause();
 #elif defined(__aarch64__) || defined(_M_ARM64)
-  asm volatile("yield" ::: "memory");
+#if defined(_MSC_VER)
+  __yield();
+#else
+  __asm__ __volatile__("yield" ::: "memory");
+#endif
 #else
   std::this_thread::yield();
 #endif
@@ -680,7 +709,6 @@ void gemm_rows_t1_avx2(const uint32_t* streams, const uint16_t* s_row, float uni
 // Decodes kSubTiles = 16 consecutive 16x16 tiles ONCE into 4 KB L1D q_buf[8][16][32], then reuses them across
 // ALL T tokens via 2-row-pair x 4-token register blocking (2x fewer x loads) and vector acc_v across ALL K
 // (hsum runs ONLY ONCE at the end of K -> 32x fewer horizontal reductions!).
-constexpr int kMaxChunkT = 64;
 constexpr int kSubTiles = 16;
 
 template <int CODE>

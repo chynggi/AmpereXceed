@@ -15,6 +15,7 @@
 #include "gpu/arch_policy.cuh"
 #include "kern/kcommon.cuh"
 #include "mistral5/mistral5_fitq1_cpu.h"
+#include "mistral5/mistral5_kernels.cuh"
 
 namespace vx::mistral5::fitq1 {
 namespace {
@@ -3039,7 +3040,9 @@ int run_fitq1_synthetic_kcheck(int dev) {
         max_gc = std::max(max_gc, std::fabs(static_cast<double>(h_gpu[i]) - static_cast<double>(h_cpu[i])));
       }
 
-      // Also verify GPU cell-out vs CPU cell_out is BIT-FOR-BIT IDENTICAL (0 bit diffs across CUDA & CPU AVX2!).
+      // Also verify GPU cell-out vs CPU cell_out is BIT-FOR-BIT IDENTICAL (0 bit diffs across CUDA & CPU AVX2!),
+      // and for R <= 4 verify 0%-residency out-of-order GPU+CPU split (and 100%-CPU split) ordered cell reduction
+      // via launch_m5_moe_reduce_cells matches pure-GPU ascending-le reduction with 0 bit diffs!
       float* d_gcell = nullptr;
       VX_CK_ALLOC(cudaMalloc(&d_gcell, static_cast<size_t>(nc * D_m) * sizeof(float)));
       launch_m5_fitq1_moe_down(ne, nc, F_m, D_m, false, false, false, rt <= 8, d_gdn, d_st, d_cr, d_cw,
@@ -3047,7 +3050,6 @@ int run_fitq1_synthetic_kcheck(int dev) {
       VX_CK(cudaDeviceSynchronize());
       std::vector<float> h_gcell(static_cast<size_t>(nc * D_m));
       VX_CK(cudaMemcpy(h_gcell.data(), d_gcell, h_gcell.size() * sizeof(float), cudaMemcpyDeviceToHost));
-      cudaFree(d_gcell);
       std::vector<float> h_ccell(static_cast<size_t>(nc * D_m), 0.0f);
       cj.z_out = nullptr;
       cj.cell_out = h_ccell.data();
@@ -3060,10 +3062,122 @@ int run_fitq1_synthetic_kcheck(int dev) {
         if (ba != bb) ++cell_bdiff;
       }
 
-      const bool ok_gc = (max_gc < 2e-3) && (cell_bdiff == 0);
+      size_t split_bdiff = 0;
+      if (rt <= 8) {
+        // Pure-GPU ascending-le baseline reduction via launch_m5_moe_reduce_cells
+        VX_CK(cudaMemset(d_zout, 0, static_cast<size_t>(rt * D_m) * sizeof(float)));
+        kern::launch_m5_moe_reduce_cells(d_gcell, d_cr, nc, rt, D_m, d_zout, nullptr);
+        VX_CK(cudaDeviceSynchronize());
+        std::vector<float> h_ref_ord(static_cast<size_t>(rt * D_m));
+        VX_CK(cudaMemcpy(h_ref_ord.data(), d_zout, h_ref_ord.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        int32_t* d_ord = nullptr;
+        VX_CK_ALLOC(cudaMalloc(&d_ord, static_cast<size_t>(nc) * sizeof(int32_t)));
+        // Test 2 splits: (a) 0%-residency non-ascending GPU={3,1} + CPU={2,0}; (b) 100%-CPU={3,1,2,0}
+        const std::vector<std::pair<std::vector<int>, std::vector<int>>> splits = {
+            {{3, 1}, {2, 0}},
+            {{}, {3, 1, 2, 0}},
+        };
+        for (const auto& sp : splits) {
+          const auto& g_les = sp.first;
+          const auto& c_les = sp.second;
+          std::vector<int32_t> le_base(static_cast<size_t>(ne), -1);
+          std::vector<int32_t> comb_crow;
+          comb_crow.reserve(static_cast<size_t>(nc));
+          int off = 0;
+
+          if (!g_les.empty()) {
+            std::vector<Fitq1ExpertDesc> sg_up, sg_dn;
+            std::vector<int32_t> sg_st{0}, sg_cr;
+            std::vector<float> sg_cw;
+            for (int e : g_les) {
+              sg_up.push_back(g_up[static_cast<size_t>(e)]);
+              sg_dn.push_back(g_dn[static_cast<size_t>(e)]);
+              le_base[static_cast<size_t>(e)] = off;
+              for (int c = st_v[static_cast<size_t>(e)]; c < st_v[static_cast<size_t>(e + 1)]; ++c) {
+                sg_cr.push_back(cr_v[static_cast<size_t>(c)]);
+                sg_cw.push_back(cw_v[static_cast<size_t>(c)]);
+                comb_crow.push_back(cr_v[static_cast<size_t>(c)]);
+                ++off;
+              }
+              sg_st.push_back(static_cast<int32_t>(sg_cr.size()));
+            }
+            const int g_nc = static_cast<int>(sg_cr.size());
+            VX_CK(cudaMemcpy(d_gup, sg_up.data(), sg_up.size() * sizeof(Fitq1ExpertDesc), cudaMemcpyHostToDevice));
+            VX_CK(cudaMemcpy(d_gdn, sg_dn.data(), sg_dn.size() * sizeof(Fitq1ExpertDesc), cudaMemcpyHostToDevice));
+            VX_CK(cudaMemcpy(d_st, sg_st.data(), sg_st.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            VX_CK(cudaMemcpy(d_cr, sg_cr.data(), sg_cr.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            VX_CK(cudaMemcpy(d_cw, sg_cw.data(), sg_cw.size() * sizeof(float), cudaMemcpyHostToDevice));
+            launch_m5_fitq1_moe_up(static_cast<int>(sg_up.size()), g_nc, D_m, F_m, false, false, true,
+                                   d_gup, d_st, d_cr, d_xi8, d_xs, d_xsum, nullptr, d_eh, nullptr);
+            launch_m5_fitq1_moe_rot_a8(d_eh, d_gdn, d_st, static_cast<int>(sg_dn.size()), g_nc, F_m,
+                                       true, clamp_m, d_ei8, d_esc, d_esum, nullptr, nullptr);
+            launch_m5_fitq1_moe_down(static_cast<int>(sg_dn.size()), g_nc, F_m, D_m, false, false, false, true,
+                                     d_gdn, d_st, d_cr, d_cw, d_ei8, d_esc, d_esum, nullptr, d_ctmp, d_gcell, nullptr);
+          }
+
+          if (!c_les.empty()) {
+            std::vector<fitq1_cpu::HostExpertDesc> sc_ex;
+            std::vector<int32_t> sc_st{0}, sc_cr;
+            std::vector<float> sc_cw;
+            const int c_off = off;
+            for (int e : c_les) {
+              sc_ex.push_back(c_exp[static_cast<size_t>(e)]);
+              le_base[static_cast<size_t>(e)] = off;
+              for (int c = st_v[static_cast<size_t>(e)]; c < st_v[static_cast<size_t>(e + 1)]; ++c) {
+                sc_cr.push_back(cr_v[static_cast<size_t>(c)]);
+                sc_cw.push_back(cw_v[static_cast<size_t>(c)]);
+                comb_crow.push_back(cr_v[static_cast<size_t>(c)]);
+                ++off;
+              }
+              sc_st.push_back(static_cast<int32_t>(sc_cr.size()));
+            }
+            std::vector<float> h_scell(sc_cr.size() * static_cast<size_t>(D_m), 0.0f);
+            fitq1_cpu::BatchJob scj = cj;
+            scj.experts = sc_ex.data();
+            scj.n_experts = static_cast<int>(sc_ex.size());
+            scj.starts = sc_st.data();
+            scj.cell_row = sc_cr.data();
+            scj.cell_w = sc_cw.data();
+            scj.n_cells = static_cast<int>(sc_cr.size());
+            scj.z_out = nullptr;
+            scj.cell_out = h_scell.data();
+            fitq1_cpu::run_batch_sync(scj, isa, 4);
+            VX_CK(cudaMemcpy(d_gcell + static_cast<size_t>(c_off) * D_m, h_scell.data(),
+                             h_scell.size() * sizeof(float), cudaMemcpyHostToDevice));
+          }
+
+          std::vector<int32_t> c_ord;
+          c_ord.reserve(static_cast<size_t>(off));
+          for (int e = 0; e < ne; ++e) {
+            const int cnt = st_v[static_cast<size_t>(e + 1)] - st_v[static_cast<size_t>(e)];
+            for (int k = 0; k < cnt; ++k) c_ord.push_back(le_base[static_cast<size_t>(e)] + k);
+          }
+          VX_CK(cudaMemcpy(d_cr, comb_crow.data(), comb_crow.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+          VX_CK(cudaMemcpy(d_ord, c_ord.data(), c_ord.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+          VX_CK(cudaMemset(d_zout, 0, static_cast<size_t>(rt * D_m) * sizeof(float)));
+          kern::launch_m5_moe_reduce_cells(d_gcell, d_cr, off, rt, D_m, d_zout, nullptr, nullptr, d_ord);
+          VX_CK(cudaDeviceSynchronize());
+          std::vector<float> h_split_ord(static_cast<size_t>(rt * D_m));
+          VX_CK(cudaMemcpy(h_split_ord.data(), d_zout, h_split_ord.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          for (size_t i = 0; i < h_ref_ord.size(); ++i) {
+            uint32_t ba = 0, bb = 0;
+            std::memcpy(&ba, &h_ref_ord[i], 4);
+            std::memcpy(&bb, &h_split_ord[i], 4);
+            if (ba != bb) ++split_bdiff;
+          }
+        }
+        // Restore full g_up/g_dn descriptors for subsequent rt iterations
+        VX_CK(cudaMemcpy(d_gup, g_up.data(), static_cast<size_t>(ne) * sizeof(Fitq1ExpertDesc), cudaMemcpyHostToDevice));
+        VX_CK(cudaMemcpy(d_gdn, g_dn.data(), static_cast<size_t>(ne) * sizeof(Fitq1ExpertDesc), cudaMemcpyHostToDevice));
+        cudaFree(d_ord);
+      }
+      cudaFree(d_gcell);
+
+      const bool ok_gc = (max_gc < 2e-3) && (cell_bdiff == 0) && (split_bdiff == 0);
       if (!ok_gc) ++fails;
-      std::printf("  fitq1 GPU-vs-CPU(%s) MoE R=%2d: max_diff=%.3e cell_bit_diffs=%zu [%s]\n",
-                  fitq1_cpu::cpu_isa_name(isa), rt, max_gc, cell_bdiff, ok_gc ? "PASS" : "FAIL");
+      std::printf("  fitq1 GPU-vs-CPU(%s) MoE R=%2d: max_diff=%.3e cell_bit_diffs=%zu split0_bit_diffs=%zu [%s]\n",
+                  fitq1_cpu::cpu_isa_name(isa), rt, max_gc, cell_bdiff, split_bdiff, ok_gc ? "PASS" : "FAIL");
     }
 
     for (auto& b : eb) {
