@@ -228,6 +228,7 @@ struct EngineInfo {
   int n_layer = 0;
   int n_embd = 0;
   int max_requests = 0;
+  int super_chunk_cap = 0;
   int max_context = 0;
   int max_rows = 0;
   int world_size = 1;
