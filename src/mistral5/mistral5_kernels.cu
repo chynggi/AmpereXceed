@@ -1722,6 +1722,30 @@ __global__ void __launch_bounds__(256) m5_add2_kernel(
   }
 }
 
+__global__ void __launch_bounds__(256) m5_add_inplace_kernel(
+    float* __restrict__ dst, const float* __restrict__ src, int64_t n) {
+  if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
+    const int64_t n4 = n >> 2;
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; i < n4;
+         i += static_cast<int64_t>(gridDim.x) * 256) {
+      const float4 vd = d4[i];
+      const float4 vs = __ldg(s4 + i);
+      d4[i] = make_float4(vd.x + vs.x, vd.y + vs.y, vd.z + vs.z, vd.w + vs.w);
+    }
+    for (int64_t i = (n4 << 2) + static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; i < n;
+         i += static_cast<int64_t>(gridDim.x) * 256) {
+      dst[i] += __ldg(src + i);
+    }
+  } else {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; i < n;
+         i += static_cast<int64_t>(gridDim.x) * 256) {
+      dst[i] += __ldg(src + i);
+    }
+  }
+}
+
 // ---- GDP Conv1d + SiLU Kernels ----
 __global__ void __launch_bounds__(256) m5_gdp_conv_decode_kernel(
     const float* __restrict__ qkv_in, const float* __restrict__ conv_w,
@@ -5186,6 +5210,13 @@ void launch_m5_add2(float* dst, const float* a, const float* b, const float* c_o
   const int64_t n4 = (n + 3) >> 2;
   const int g = static_cast<int>(std::min<int64_t>((n4 + 255) >> 8, 65535));
   m5_add2_kernel<<<g, 256, 0, s>>>(dst, a, b, c_opt, n);
+}
+
+void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s) {
+  if (n <= 0) return;
+  const int64_t n4 = (n + 3) >> 2;
+  const int g = static_cast<int>(std::min<int64_t>((n4 + 255) >> 8, 65535));
+  m5_add_inplace_kernel<<<g, 256, 0, s>>>(dst, src, n);
 }
 
 void launch_m5_gdp_conv_decode(const float* qkv_in, const float* conv_w, float* conv_state_pool,

@@ -60,6 +60,8 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_Q8_IMMA", "1", "mistral5", "Native Ampere direct INT8 Tensor Core (mma.m16n8k32) dense Q8_0 prefill GEMM for Mistral 5 (1=on, 0=FP16 dequant + cuBLAS FP32-accum fallback, or Q8_0 dp4a GEMV when cuBLAS is unavailable/capturing)."},
     {"VX_M5_ROUTER_F32", "0", "mistral5", "Keep Mistral 5 MoE router weights in FP32 instead of FP16 (0=FP16 default saves 91 MB/GPU and speeds up router GEMM/GEMV; 1=FP32; always FP32 in exact/reproducible)."},
     {"VX_M5_MMAP_OFFLOAD", "0", "mistral5", "Force zero-copy mmap host backing for Mistral 5 offloaded experts instead of pinned RAM (auto-fallback on low RAM)."},
+    {"VX_M5_CPU_HYBRID", "auto", "mistral5", "Hybrid GPU + CPU AVX2 execution for offloaded FITQ 1.0 Mistral 5 MoE experts (auto=on when offloading on AVX2 CPUs, 0=pure GPU, 1=force on; never allocated on 100%-resident GPUs)."},
+    {"VX_M5_CPU_THREADS", "auto", "mistral5", "Worker thread count for Mistral 5 FITQ 1.0 CPU hybrid MoE offload (auto=physical P-cores minus 1 on >=6-core CPUs)."},
     {"VX_CUBLAS_LIB", "", "runtime", "Explicit path to libcublas.so.12/13 or cublas64_12/13.dll for prefill, DFlash2, and vision GEMM."},
     {"VX_DRAFTER", "", "spec", "Override path to .vxd or @embedded MTP drafter."},
     {"VX_GRAMMAR_JUMP", "1", "spec", "Enable lossless multi-token DFA grammar/tool-call jump-forward across DFlash2, DMTP, Mistral 5 MTP, and --no-drafter (0 disables)."},
