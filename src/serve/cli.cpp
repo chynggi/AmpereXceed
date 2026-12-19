@@ -196,7 +196,7 @@ const std::set<std::string> kValueOpts = {
     "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
     "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
-    "cors-allow-origin", "threads", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
+    "cors-allow-origin", "threads", "http-write-timeout-s", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
     "plan-hit-threshold", "vision-max-tokens"};
@@ -1446,6 +1446,12 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   hc.cors_allow_origin = a.get("cors-allow-origin", "");
   hc.threads = a.geti("threads", 32);
   if (hc.threads < 1 || hc.threads > 1024) fail("--threads {}: expected integer in [1, 1024]", hc.threads);
+  hc.write_timeout_s = a.geti("http-write-timeout-s", 600);
+  if (hc.write_timeout_s < 1 || hc.write_timeout_s > 86400)
+    fail("--http-write-timeout-s {}: expected integer in [1, 86400]", hc.write_timeout_s);
+  hc.payload_max_mib = a.geti("http-max-body-mib", 64);
+  if (hc.payload_max_mib < 1 || hc.payload_max_mib > 4096)
+    fail("--http-max-body-mib {}: expected integer in [1, 4096]", hc.payload_max_mib);
   hc.access_log = a.get("access-log", "");
   HttpServer http(*rt->api, hc);
   // Live Model Hot-Swap (`POST /v1/models/swap`): pre-validate JSON + model load before tearing down `rt`,

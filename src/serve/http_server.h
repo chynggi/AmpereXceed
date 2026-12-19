@@ -18,6 +18,8 @@ struct HttpConfig {
   std::string cors_allow_origin;  // "" = block cross-origin browser requests on unauthenticated localhost
   int threads = 32;             // connection threads (each streaming request holds one)
   int header_read_timeout_ms = 10000;  // monotonic total deadline from request line to end of headers (Slowloris guard)
+  int write_timeout_s = 600;           // socket write timeout in seconds (increase for 256K-1M long-context requests)
+  int payload_max_mib = 64;            // maximum HTTP request body size in MiB (increase for large multimodal payloads)
   std::string access_log;       // file for one line per request ("" = none)
 };
 
