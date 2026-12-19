@@ -2906,12 +2906,15 @@ int run_fitq1_synthetic_kcheck(int dev) {
     cudaFree(d_mi);
   }
 
-  // GPU CUDA vs CPU AVX2 End-to-End MoE Parity (mixed t3p5 / t4 / t2 experts at R=1, 4, 17)
+  // GPU CUDA vs CPU AVX2 End-to-End MoE Parity (mixed t3p5 / t4 / t2 / t5 / t3 experts at R=1, 4, 17)
   {
-    const int D_m = 256, F_m = 512, ne = 3, R_m = 17;
+    constexpr uint8_t ucodes[] = {kCodeT3P5, kCodeT4, kCodeT2, kCodeT5};
+    constexpr uint8_t dcodes[] = {kCodeT4, kCodeT3P5, kCodeT4, kCodeT3};
+    static_assert(sizeof(ucodes) == sizeof(dcodes), "ucodes and dcodes must have equal expert count");
+    constexpr int ne = static_cast<int>(sizeof(ucodes) / sizeof(ucodes[0]));
+    static_assert(ne == 4, "0%-residency split test expects 4 experts (indices 0..3)");
+    const int D_m = 256, F_m = 512, R_m = 17;
     const float clamp_m = 16.0f;
-    const uint8_t ucodes[3] = {kCodeT3P5, kCodeT4, kCodeT2};
-    const uint8_t dcodes[3] = {kCodeT4, kCodeT3P5, kCodeT4};
     struct DevExpBuf {
       std::vector<uint32_t> h_ust, h_dst, h_uso, h_dso, h_dsi;
       std::vector<uint16_t> h_usr, h_dsr;
@@ -3091,6 +3094,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
             std::vector<int32_t> sg_st{0}, sg_cr;
             std::vector<float> sg_cw;
             for (int e : g_les) {
+              if (e < 0 || e >= ne) fail("fitq1 synthetic split test: invalid GPU expert index");
               sg_up.push_back(g_up[static_cast<size_t>(e)]);
               sg_dn.push_back(g_dn[static_cast<size_t>(e)]);
               le_base[static_cast<size_t>(e)] = off;
@@ -3122,6 +3126,7 @@ int run_fitq1_synthetic_kcheck(int dev) {
             std::vector<float> sc_cw;
             const int c_off = off;
             for (int e : c_les) {
+              if (e < 0 || e >= ne) fail("fitq1 synthetic split test: invalid CPU expert index");
               sc_ex.push_back(c_exp[static_cast<size_t>(e)]);
               le_base[static_cast<size_t>(e)] = off;
               for (int c = st_v[static_cast<size_t>(e)]; c < st_v[static_cast<size_t>(e + 1)]; ++c) {
