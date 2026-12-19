@@ -41,11 +41,11 @@
 #include "spec/suffix_drafter.h"
 #include "spec/spec_engine.h"
 #include "probe/probe.h"
+#include "mistral5/mistral5_engine.h"
 #if defined(VX_HAVE_CUDA)
 #include <cuda_runtime.h>
 #include "gpu/arch_policy.cuh"
 #include "gpu/track.h"
-#include "mistral5/mistral5_engine.h"
 namespace vx::mistral5 {
 Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
                                      int default_slots, int default_ctx, int default_draft_depth,
@@ -7681,6 +7681,17 @@ int main(int argc, char** argv) {
         const auto sb_f32 = state_bytes(ss, kc_f32);
         check(sb_f32.kv_per_token == 25600ULL && sb_f32.ring_per_request == 0ULL,
               "PASS 58: state_bytes(mistral5, F32) matches engine 25600 B/tok (KV+indexer) and ring=0");
+        auto check_m5_kv = [&](vx::KvMode km, uint64_t expected_b, const char* msg) {
+          StateConfig kc;
+          kc.set_kv(km);
+          const auto sb = state_bytes(ss, kc);
+          check(sb.kv_per_token == expected_b && sb.ring_per_request == 0ULL, msg);
+        };
+        check_m5_kv(vx::KvMode::K32V16, 17920ULL, "PASS 58: state_bytes(mistral5, K32V16) == 17920 B/tok");
+        check_m5_kv(vx::KvMode::K16V8, 10320ULL, "PASS 58: state_bytes(mistral5, K16V8) == 10320 B/tok");
+        check_m5_kv(vx::KvMode::Int8, 7840ULL, "PASS 58: state_bytes(mistral5, Int8) == 7840 B/tok");
+        check_m5_kv(vx::KvMode::K8V4, 6640ULL, "PASS 58: state_bytes(mistral5, K8V4) == 6640 B/tok");
+        check_m5_kv(vx::KvMode::Q4, 5440ULL, "PASS 58: state_bytes(mistral5, Q4) == 5440 B/tok (no QJL sidecar)");
 
         const auto dsa_big = vx::plan::mistral5_dsa_ws_shape(131072, 1024, 2048);
         check(dsa_big.tile_rows == 128 && dsa_big.scores_bytes == (64ULL << 20) &&
@@ -7724,28 +7735,30 @@ int main(int argc, char** argv) {
         mb_squeezed.bytes.routed_expert = 40ULL << 30;
         const std::vector<Card> cards12 = {{12ULL << 30, "RTX3060-12G"}};
         const auto vp12 = vx::plan::evaluate_model_vram_plan(mf, mb_squeezed, cards12, 4, 32768, m5_def, std::nullopt, false, true, false, 8, 6);
-        check(vp12.plan.kv_mode == vx::KvMode::F16 &&
+        check((vp12.plan.kv_mode == vx::KvMode::Int8 || vp12.plan.kv_mode == vx::KvMode::Q4) &&
                   vp12.plan.dense_rq == vx::plan::DenseRqAuto::None &&
                   vp12.plan.head_rq == vx::plan::DenseRqAuto::None &&
                   !vp12.plan.surplus_all_resident,
-              "PASS 58: 12 GiB squeezed Mistral 5 VRAM plan (Default) keeps F16 KV and disables dense_rq/head_rq");
+              "PASS 58: 12 GiB squeezed Mistral 5 VRAM plan (Default) auto-compresses KV (Int8/Q4) while keeping dense_rq/head_rq off");
+        const std::vector<Card> cards80 = {{80ULL << 30, "A100-80G"}};
+        const auto vp80 = vx::plan::evaluate_model_vram_plan(mf, mb_squeezed, cards80, 4, 32768, m5_def, std::nullopt, false, true, false, 8, 0);
+        check(vp80.plan.kv_mode == vx::KvMode::F16 && vp80.plan.surplus_all_resident,
+              "PASS 58: 80 GiB surplus Mistral 5 VRAM plan keeps F16 KV untouched");
         const auto vp_ex = vx::plan::evaluate_model_vram_plan(mf, mb_squeezed, cards12, 1, 4096, m5_sel, std::nullopt, false, true, false, 8, 6);
         check(vp_ex.plan.kv_mode == vx::KvMode::F32,
               "PASS 58: Mistral 5 VRAM plan in Exact mode keeps F32 KV");
-        bool threw_i8 = false;
-        try {
-          (void)vx::plan::evaluate_model_vram_plan(mf, mb, cards12, 1, 4096, m5_def, vx::KvMode::Int8, true, true, false, 8, 6);
-        } catch (const std::exception&) {
-          threw_i8 = true;
+        {
+          vx::kern::Selection m5_i8 = m5_def;
+          m5_i8.opt_in.push_back("kv_int8");
+          const auto vp_i8 = vx::plan::evaluate_model_vram_plan(mf, mb, cards12, 1, 4096, m5_i8, vx::KvMode::Int8, true, true, false, 8, 6);
+          check(vp_i8.plan.kv_mode == vx::KvMode::Int8,
+                "PASS 58: evaluate_model_vram_plan accepts explicit KvMode::Int8 with --opt-in kv_int8 on mistral5");
+          vx::kern::Selection m5_q4 = m5_def;
+          m5_q4.opt_in.push_back("kv_q4");
+          const auto vp_q4 = vx::plan::evaluate_model_vram_plan(mf, mb, cards12, 1, 4096, m5_q4, vx::KvMode::Q4, true, true, false, 8, 6);
+          check(vp_q4.plan.kv_mode == vx::KvMode::Q4,
+                "PASS 58: evaluate_model_vram_plan accepts explicit KvMode::Q4 with --opt-in kv_q4 on mistral5");
         }
-        check(threw_i8, "PASS 58: evaluate_model_vram_plan rejects explicit KvMode::Int8 on mistral5");
-        bool threw_q4 = false;
-        try {
-          (void)vx::plan::evaluate_model_vram_plan(mf, mb, cards12, 1, 4096, m5_def, vx::KvMode::Q4, true, true, false, 8, 6);
-        } catch (const std::exception&) {
-          threw_q4 = true;
-        }
-        check(threw_q4, "PASS 58: evaluate_model_vram_plan rejects explicit KvMode::Q4 on mistral5");
 
         // Active Mistral 5 MTP sidecar adds +1 MQA+DSA layer (640 MiB at F16 / 1280 MiB at F32 for 131072*4)
         const fs::path mtp_path = tmp_dir / "AX-NemoChonk-Nano-95B-MTP.gguf";
@@ -8037,7 +8050,12 @@ int main(int argc, char** argv) {
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"ko-en-penalty", "force:3.0"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects active --ko-en-penalty force:3.0");
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"kv", "i8"}}, sel_def); },
-                      "PASS 59: validate_mistral5_cli_opts rejects --kv i8");
+                      "PASS 59: validate_mistral5_cli_opts rejects --kv i8 without --opt-in kv_int8");
+        const auto sel_i8 = vx::serve::build_serve_selection({{"opt-in", "kv_int8"}});
+        vx::plan::validate_mistral5_cli_opts({{"kv", "i8"}}, sel_i8);
+        const auto sel_q4 = vx::serve::build_serve_selection({{"opt-in", "kv_q4"}});
+        vx::plan::validate_mistral5_cli_opts({{"kv", "q4"}}, sel_q4);
+        vx::plan::validate_mistral5_cli_opts({{"kv", "k32"}}, sel_def);
         expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"mmproj", "mm.gguf"}}, sel_def); },
                       "PASS 59: validate_mistral5_cli_opts rejects active --mmproj");
         vx::plan::validate_mistral5_cli_opts(
@@ -8045,6 +8063,58 @@ int main(int argc, char** argv) {
              {"ko-en-penalty", "0.0"}, {"kv", "f16"}, {"mmproj", "off"}},
             sel_def);
         vx::plan::validate_mistral5_cli_opts({{"ko-en-penalty", "force:0.0"}}, sel_def);
+
+        // Tri-state VX_M5_P2P parser (auto / 0 / 1) — explicit "auto" must NOT map to ForceOff via atoi()
+        check(vx::mistral5::parse_m5_p2p_env(nullptr) == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_p2p_env("") == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_p2p_env("auto") == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_p2p_env(" AUTO ") == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_p2p_env("0") == vx::mistral5::M5P2pPolicy::ForceOff &&
+                  vx::mistral5::parse_m5_p2p_env("off") == vx::mistral5::M5P2pPolicy::ForceOff &&
+                  vx::mistral5::parse_m5_p2p_env("1") == vx::mistral5::M5P2pPolicy::ForceOn &&
+                  vx::mistral5::parse_m5_p2p_env("on") == vx::mistral5::M5P2pPolicy::ForceOn,
+              "PASS 59: parse_m5_p2p_env tri-state distinguishes auto, 0/off, and 1/on");
+        expect_throws([&] { (void)vx::mistral5::parse_m5_p2p_env("bogus"); },
+                      "PASS 59: parse_m5_p2p_env rejects invalid token");
+
+        // Mixed-batch host fallback shape + Top-K recovery (grammar mask, penalties, ties, NaN/Inf, all-masked -1)
+        {
+          const std::vector<float> lg = {
+              5.0f,                                      // id 0: masked out
+              4.0f,                                      // id 1: allowed, repeat 2.0 + pres 0.5 -> 1.5
+              3.0f,                                      // id 2: allowed, tie with id 4 -> id 2 wins
+              std::numeric_limits<float>::infinity(),    // id 3: non-finite ignored
+              3.0f,                                      // id 4: allowed, tie with id 2
+              -2.0f,                                     // id 5: allowed, penalized (-2*2 - 1.0 - 0.5 = -5.5)
+              std::numeric_limits<float>::quiet_NaN(),   // id 6: NaN ignored
+              2.5f                                       // id 7: allowed
+          };
+          vx::mistral5::LogitShapeRow sh{};
+          sh.mask_words = {0xFEu};  // mask out id 0 only
+          sh.pen_ids = {1, 5};
+          sh.pen_cnts = {1, 2};
+          sh.repeat_penalty = 2.0f;
+          sh.presence_penalty = 0.5f;
+          sh.frequency_penalty = 0.5f;
+          int32_t am = -1;
+          vx::mistral5::TopKRow tk{};
+          vx::mistral5::apply_host_shape_and_topk_row(lg.data(), static_cast<int>(lg.size()), sh, 3, am, &tk);
+          check(am == 2 && tk.ids.size() == 3 && tk.ids[0] == 2 && tk.ids[1] == 4 && tk.ids[2] == 7 &&
+                    std::abs(tk.vals[0] - 3.0f) < 1e-6f && std::abs(tk.vals[2] - 2.5f) < 1e-6f,
+                "PASS 59: apply_host_shape_and_topk_row honors grammar mask, penalties, ties, and exact req_topk");
+          // Argmax-only path (req_topk == 0, out_topk == nullptr) must match
+          int32_t am_only = -1;
+          vx::mistral5::apply_host_shape_and_topk_row(lg.data(), static_cast<int>(lg.size()), sh, 0, am_only, nullptr);
+          check(am_only == 2, "PASS 59: apply_host_shape_and_topk_row argmax-only path matches Top-K");
+          // All-masked must return argmax=-1 and empty topk
+          vx::mistral5::LogitShapeRow sh_empty{};
+          sh_empty.mask_words = {0u};
+          int32_t am_empty = 99;
+          vx::mistral5::TopKRow tk_empty{};
+          vx::mistral5::apply_host_shape_and_topk_row(lg.data(), static_cast<int>(lg.size()), sh_empty, 4, am_empty, &tk_empty);
+          check(am_empty == -1 && tk_empty.ids.empty() && tk_empty.vals.empty(),
+                "PASS 59: apply_host_shape_and_topk_row returns -1 and empty topk when all tokens are masked");
+        }
       }
 
 #if defined(VX_HAVE_CUDA)
@@ -8059,15 +8129,23 @@ int main(int argc, char** argv) {
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "lossless"}, {"kv", "f16"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 --mode lossless --kv f16 is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "q4"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 --kv q4 is rejected");
+                      "PASS 59: mistral5 --kv q4 without --opt-in kv_q4 is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "i8"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 --kv i8 is rejected");
-        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k32"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 --kv k32 is rejected");
+                      "PASS 59: mistral5 --kv i8 without --opt-in kv_int8 is rejected");
+        const auto c_k32 = vx::mistral5::parse_mistral5_config({{"kv", "k32"}}, 4, 8192, 3, nullptr, false);
+        check(c_k32.kv_mode == vx::KvMode::K32V16, "PASS 59: mistral5 --kv k32 is accepted");
+        const auto c_i8 = vx::mistral5::parse_mistral5_config({{"kv", "i8"}, {"opt-in", "kv_int8"}}, 4, 8192, 3, nullptr, false);
+        check(c_i8.kv_mode == vx::KvMode::Int8, "PASS 59: mistral5 --kv i8 --opt-in kv_int8 is accepted");
+        const auto c_q4 = vx::mistral5::parse_mistral5_config({{"kv", "q4"}, {"opt-in", "kv_q4"}}, 4, 8192, 3, nullptr, false);
+        check(c_q4.kv_mode == vx::KvMode::Q4, "PASS 59: mistral5 --kv q4 --opt-in kv_q4 is accepted");
+        const auto c_k16v8 = vx::mistral5::parse_mistral5_config({{"kv", "k16v8"}, {"opt-in", "kv_k16v8"}}, 4, 8192, 3, nullptr, false);
+        check(c_k16v8.kv_mode == vx::KvMode::K16V8, "PASS 59: mistral5 --kv k16v8 --opt-in kv_k16v8 is accepted");
+        const auto c_k8v4 = vx::mistral5::parse_mistral5_config({{"kv", "k8v4"}, {"opt-in", "kv_k8v4"}}, 4, 8192, 3, nullptr, false);
+        check(c_k8v4.kv_mode == vx::KvMode::K8V4, "PASS 59: mistral5 --kv k8v4 --opt-in kv_k8v4 is accepted");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k16v8"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 --kv k16v8 is rejected");
+                      "PASS 59: mistral5 --kv k16v8 without --opt-in kv_k16v8 is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "k8v4"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 --kv k8v4 is rejected");
+                      "PASS 59: mistral5 --kv k8v4 without --opt-in kv_k8v4 is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"kv", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 --kv bogus is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "bogus"}}, 4, 8192, 3, nullptr, false); },
