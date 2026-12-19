@@ -4506,12 +4506,51 @@ void test_mistral5_tekken_and_serve_protocol() {
   }
 }
 
+void test_configurable_http_limits() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+  vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+  vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+  auto trie = make_trie(tok);
+  ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+  vx::serve::SchedConfig sc;
+  vx::serve::Scheduler sched(backend, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "test-model";
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  vx::serve::HttpConfig hc;
+  check(hc.write_timeout_s == 600 && hc.payload_max_mib == 64,
+        "HttpConfig defaults preserve 600s write timeout and 64 MiB payload limit");
+  hc.host = "127.0.0.1";
+  hc.port = 0;
+  hc.write_timeout_s = 1200;
+  hc.payload_max_mib = 1;
+  vx::serve::HttpServer svr(api, hc);
+  svr.start();
+
+  httplib::Client cli("127.0.0.1", svr.port());
+  {
+    auto ok = cli.Get("/");
+    check(ok && ok->status == 200, "HttpServer starts and responds with custom write_timeout_s/payload_max_mib");
+  }
+  {
+    std::string big_body(static_cast<size_t>(1u << 20) + 1024u, 'x');
+    auto r = cli.Post("/v1/chat/completions", big_body, "application/json");
+    check(r && r->status == 413, "HttpServer rejects request exceeding configured payload_max_mib (1 MiB) with 413");
+  }
+  svr.stop();
+  sched.stop();
+}
+
 }  // namespace
 
 int main() {
   test_think_without_prefill_and_budget();
   test_streaming_tool_calls_json_fallback_and_gbnf();
   test_http_endpoints_and_metadata();
+  test_configurable_http_limits();
   test_dmtp_policy_host();
   test_parse_util_and_env_registry();
   test_grammar_fast_helpers_exact_parity();

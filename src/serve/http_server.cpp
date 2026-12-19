@@ -551,8 +551,9 @@ void HttpServer::start() {
   };
   m.svr.set_read_timeout(30);
   m.svr.set_header_read_timeout(m.c.header_read_timeout_ms > 0 ? m.c.header_read_timeout_ms : 10000);
-  m.svr.set_write_timeout(600);
-  m.svr.set_payload_max_length(64ull << 20);
+  m.svr.set_write_timeout(m.c.write_timeout_s > 0 ? m.c.write_timeout_s : 600);
+  const size_t max_payload_mib = static_cast<size_t>(m.c.payload_max_mib > 0 ? m.c.payload_max_mib : 64);
+  m.svr.set_payload_max_length(max_payload_mib << 20);
   m.routes();
   if (m.c.port == 0) {
     m.bound = m.svr.bind_to_any_port(m.c.host);
