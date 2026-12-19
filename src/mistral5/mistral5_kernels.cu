@@ -3361,10 +3361,11 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
     {
       const int row = tid >> 4;
       const int sub = tid & 15;
+      const uint32_t half_mask = 0xffffu << (tid & 16);
       const float4 sv = *reinterpret_cast<const float4*>(&S_sm[row][sub * 4]);
       float mt = fmaxf(fmaxf(sv.x, sv.y), fmaxf(sv.z, sv.w));
 #pragma unroll
-      for (int off = 8; off > 0; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, off));
+      for (int off = 8; off > 0; off >>= 1) mt = fmaxf(mt, __shfl_xor_sync(half_mask, mt, off, 16));
       float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
       if (mt > -1e30f) {
         const float m_old = m_sm[row];
@@ -3376,7 +3377,7 @@ __global__ void __launch_bounds__(256, 2) m5_mqa_prefill_tc_f16_kernel(
         p3 = (sv.w > -1e30f) ? expf(sv.w - m_new) : 0.0f;
         float lt = (p0 + p1) + (p2 + p3);
 #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) lt += __shfl_xor_sync(0xffffffffu, lt, off);
+        for (int off = 8; off > 0; off >>= 1) lt += __shfl_xor_sync(half_mask, lt, off, 16);
         if (sub == 0) {
           m_sm[row] = m_new;
           l_sm[row] = l_sm[row] * alpha + lt;
@@ -7050,10 +7051,11 @@ int run_synthetic_kcheck(int dev) {
     cudaFree(d_sids); cudaFree(d_pids); cudaFree(d_sidx);
   }
 
-  // 10. Native FP16 Tensor Core MQA Prefill (Q_l=16, T=135, topk=70 crossing kTile=64 boundary, dense & sparse vs F32)
-  {
-    constexpr int T_tc = 135, Q_tc = 16, D_kv = 256, topk_tc = 70;
-    uint32_t rng = 0x51A7F00Du;
+  // 10. Native FP16 Tensor Core MQA Prefill (Q_l=16 and odd 3-GPU Q_l=5, T=135, topk=70 crossing kTile=64,
+  //     dense & sparse including negative sparse_idx sentinel vs F32)
+  for (int Q_tc : {16, 5}) {
+    constexpr int T_tc = 135, D_kv = 256, topk_tc = 70;
+    uint32_t rng = 0x51A7F00Du ^ static_cast<uint32_t>(Q_tc * 97);
     std::vector<float> h_k(T_tc * D_kv), h_v(T_tc * D_kv), h_q(T_tc * Q_tc * D_kv);
     for (auto& v : h_k) v = lcg(rng) * 0.5f;
     for (auto& v : h_v) v = lcg(rng) * 0.5f;
@@ -7061,7 +7063,9 @@ int run_synthetic_kcheck(int dev) {
     std::vector<int32_t> h_sids(T_tc, 0), h_pids(T_tc), h_sidx(T_tc * topk_tc);
     for (int t = 0; t < T_tc; ++t) {
       h_pids[t] = t;
-      for (int j = 0; j < topk_tc; ++j) h_sidx[t * topk_tc + j] = (j * 7 + t) % (t + 1);
+      for (int j = 0; j < topk_tc; ++j) {
+        h_sidx[t * topk_tc + j] = (j == topk_tc - 1 && (t & 7) == 0) ? -1 : ((j * 7 + t) % (t + 1));
+      }
     }
     float *d_k = nullptr, *d_v = nullptr, *d_q = nullptr, *d_od_ref = nullptr, *d_os_ref = nullptr;
     float *d_od_tc = nullptr, *d_os_tc = nullptr;
@@ -7112,7 +7116,8 @@ int run_synthetic_kcheck(int dev) {
     double ma_d = 0.0, ma_s = 0.0;
     const double rd = rel_err(od_tc, od_ref, ma_d);
     const double rs = rel_err(os_tc, os_ref, ma_s);
-    check_report("MQA Q16 TC F16 prefill dense+sparse vs F32", rd < 5e-3 && rs < 5e-3, std::max(ma_d, ma_s), std::max(rd, rs));
+    const std::string lbl = std::string("MQA Q") + std::to_string(Q_tc) + " TC F16 prefill dense+sparse vs F32";
+    check_report(lbl.c_str(), rd < 5e-3 && rs < 5e-3, std::max(ma_d, ma_s), std::max(rd, rs));
 
     cudaFree(d_k); cudaFree(d_v); cudaFree(d_q); cudaFree(d_kf16); cudaFree(d_vf16);
     cudaFree(d_od_ref); cudaFree(d_os_ref); cudaFree(d_od_tc); cudaFree(d_os_tc);
