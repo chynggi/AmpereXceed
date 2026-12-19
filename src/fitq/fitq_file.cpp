@@ -474,54 +474,68 @@ inline uint32_t extract_fine_word(const uint32_t* wf, int t, int f_bits) {
 
 std::map<std::string, uint64_t> expected_part_sizes(const TensorRecord& rec) {
   std::map<std::string, uint64_t> out;
+  const auto checked_mul = [&](uint64_t a, uint64_t b, const char* what) -> uint64_t {
+    if (b != 0 && a > (std::numeric_limits<uint64_t>::max() / b)) {
+      fail("fitq: tensors['{}'].shape overflows {} size", rec.name, what);
+    }
+    return a * b;
+  };
   switch (rec.kind) {
     case StorageKind::Packed: {
       const auto* cs = code_spec(rec.code);
       const uint64_t N = static_cast<uint64_t>(rec.shape[0]);
       const uint64_t K = static_cast<uint64_t>(rec.shape[1]);
-      out["s_row"] = 2ULL * N;
-      out["streams"] = (N / 16ULL) * (K / 16ULL) * static_cast<uint64_t>(cs->W) * 4ULL;
-      if (rec.rot_out > 1) out["out_signs"] = 4ULL * ((N + 31ULL) / 32ULL);
+      out["s_row"] = checked_mul(2ULL, N, "s_row");
+      out["streams"] = checked_mul(checked_mul(N / 16ULL, K / 16ULL, "streams"),
+                                   checked_mul(static_cast<uint64_t>(cs->W), 4ULL, "streams"), "streams");
+      if (rec.rot_out > 1) out["out_signs"] = checked_mul(4ULL, (N + 31ULL) / 32ULL, "out_signs");
       return out;
     }
     case StorageKind::Plain8: {
       const uint64_t N = static_cast<uint64_t>(rec.shape[0]);
       const uint64_t K = static_cast<uint64_t>(rec.shape[1]);
-      out["s_row"] = 2ULL * N;
-      out["u8"] = N * K;
-      if (rec.rot_out > 1) out["out_signs"] = 4ULL * ((N + 31ULL) / 32ULL);
+      out["s_row"] = checked_mul(2ULL, N, "s_row");
+      out["u8"] = checked_mul(N, K, "u8");
+      if (rec.rot_out > 1) out["out_signs"] = checked_mul(4ULL, (N + 31ULL) / 32ULL, "out_signs");
       return out;
     }
     case StorageKind::Int8Row: {
       const uint64_t R = static_cast<uint64_t>(rec.shape[0]);
       const uint64_t d = static_cast<uint64_t>(rec.shape[1]);
-      out["scale"] = 2ULL * R;
-      out["u8"] = R * d;
+      out["scale"] = checked_mul(2ULL, R, "scale");
+      out["u8"] = checked_mul(R, d, "u8");
       return out;
     }
     case StorageKind::PackedRow: {
       const auto* cs = code_spec(rec.code);
       const uint64_t R = static_cast<uint64_t>(rec.shape[0]);
+      if (rec.shape[1] > std::numeric_limits<int>::max()) {
+        fail("fitq: tensors['{}'].shape overflows packedrow width", rec.name);
+      }
       const int d = static_cast<int>(rec.shape[1]);
-      out["scale"] = 2ULL * R;
-      out["streams"] = 4ULL * R * static_cast<uint64_t>(row_words_for_width(d, *cs));
+      const uint64_t rw = static_cast<uint64_t>(row_words_for_width(d, *cs));
+      out["scale"] = checked_mul(2ULL, R, "scale");
+      out["streams"] = checked_mul(checked_mul(4ULL, R, "streams"), rw, "streams");
       return out;
     }
     case StorageKind::Exact: {
+      const uint64_t eb = exact_dtype_bytes(rec.dtype);
+      const uint64_t max_elems = (eb > 0) ? (std::numeric_limits<uint64_t>::max() / eb) : 0ULL;
       uint64_t elems = 1;
       for (int64_t dim : rec.shape) {
+        if (dim < 1) fail("fitq: tensors['{}'].shape has non-positive dimension", rec.name);
         const uint64_t ud = static_cast<uint64_t>(dim);
-        if (ud == 0 || elems > (1ULL << 62) / ud) {
+        if (elems > max_elems / ud) {
           fail("fitq: tensors['{}'].shape overflows element count", rec.name);
         }
         elems *= ud;
       }
-      out["data"] = elems * exact_dtype_bytes(rec.dtype);
+      out["data"] = elems * eb;
       return out;
     }
     case StorageKind::Signs: {
       const uint64_t n = static_cast<uint64_t>(rec.n);
-      out["bits"] = 4ULL * ((n + 31ULL) / 32ULL);
+      out["bits"] = checked_mul(4ULL, (n + 31ULL) / 32ULL, "bits");
       return out;
     }
     default:
@@ -991,9 +1005,15 @@ FitqFile FitqFile::open(const fs::path& input_path, const OpenOptions& opt) {
       if (rec.dtype == ExactDtype::Unknown) {
         rec.unknown_reason = std::format("dtype: unknown dtype '{}'", dt);
       } else {
-        int64_t prod = 1;
-        for (int64_t dim : rec.shape) prod *= dim;
-        if (prod < 1) fail("fitq: {}.shape: exact tensor has no elements", f);
+        uint64_t prod = 1;
+        const uint64_t eb = exact_dtype_bytes(rec.dtype);
+        const uint64_t max_elems = (eb > 0) ? (std::numeric_limits<uint64_t>::max() / eb) : 0ULL;
+        for (int64_t dim : rec.shape) {
+          if (dim < 1) fail("fitq: {}.shape: exact tensor has non-positive dimension", f);
+          const uint64_t ud = static_cast<uint64_t>(dim);
+          if (prod > max_elems / ud) fail("fitq: {}.shape: exact tensor size overflows uint64", f);
+          prod *= ud;
+        }
       }
     }
 

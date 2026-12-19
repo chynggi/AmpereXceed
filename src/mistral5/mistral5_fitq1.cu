@@ -541,10 +541,11 @@ __device__ __forceinline__ void warp_fwht128_in_reg(float& v0, float& v1, float&
   v3 *= kInvSqrt128;
 }
 
+// Note: y_in, y_out, and y_out2 intentionally omit __restrict__ because in-place launches pass (y1, ..., y1).
 __global__ void __launch_bounds__(128) m5_fitq1_inv_rot128_kernel(
-    const float* __restrict__ y_in, const uint32_t* __restrict__ out_signs,
-    int R, int M, int ld_in, int ld_out, bool add_to_y, float* __restrict__ y_out,
-    float* __restrict__ y_out2 = nullptr, int ld_out2 = 0, int split_m = 0) {
+    const float* y_in, const uint32_t* __restrict__ out_signs,
+    int R, int M, int ld_in, int ld_out, bool add_to_y, float* y_out,
+    float* y_out2 = nullptr, int ld_out2 = 0, int split_m = 0) {
   const int nblk = M >> 7;
   const int wid = static_cast<int>(blockIdx.x) * 4 + (static_cast<int>(threadIdx.x) >> 5);
   if (wid >= R * nblk) return;
@@ -578,10 +579,11 @@ __global__ void __launch_bounds__(128) m5_fitq1_inv_rot128_kernel(
   }
 }
 
+// Note: y_in, y_out, and y_out2 intentionally omit __restrict__ because in-place launches pass (y1, ..., y1).
 __global__ void __launch_bounds__(256) m5_fitq1_inv_rot_gen_kernel(
-    const float* __restrict__ y_in, const uint32_t* __restrict__ out_signs,
-    int R, int M, int ld_in, int ld_out, int rot_out, bool add_to_y, float* __restrict__ y_out,
-    float* __restrict__ y_out2 = nullptr, int ld_out2 = 0, int split_m = 0) {
+    const float* y_in, const uint32_t* __restrict__ out_signs,
+    int R, int M, int ld_in, int ld_out, int rot_out, bool add_to_y, float* y_out,
+    float* y_out2 = nullptr, int ld_out2 = 0, int split_m = 0) {
   extern __shared__ float sm[];
   const int nblk = M / rot_out;
   const int bid = static_cast<int>(blockIdx.x);
@@ -608,12 +610,13 @@ __global__ void __launch_bounds__(256) m5_fitq1_inv_rot_gen_kernel(
 }
 
 // Grouped MoE output inverse rotation + optional weighted scatter (for Up in-place or Down weighted combine).
+// Note: y_in and out intentionally omit __restrict__ because the Up path invokes this kernel in-place (h_out -> h_out).
 template <bool IsDown, bool AtomicOut>
 __global__ void __launch_bounds__(128) m5_fitq1_moe_inv_rot_kernel(
-    const float* __restrict__ y_in, const Fitq1ExpertDesc* __restrict__ descs,
+    const float* y_in, const Fitq1ExpertDesc* __restrict__ descs,
     const int32_t* __restrict__ starts, const int32_t* __restrict__ cell_row,
     const float* __restrict__ cell_w,
-    int ng_max, int cells_max, int M, float* __restrict__ out,
+    int ng_max, int cells_max, int M, float* out,
     const int32_t* __restrict__ d_counts) {
   const int ng = d_counts ? d_counts[0] : ng_max;
   const int n_cells = d_counts ? d_counts[1] : cells_max;
@@ -983,7 +986,8 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_packed_imma_kernel(
 __global__ void __launch_bounds__(128) m5_fitq1_plain8_exact_kernel(
     const uint8_t* __restrict__ u8_w, const uint16_t* __restrict__ s_row,
     const float* __restrict__ x_rot, int R, int M, int K, int ld_y,
-    bool add_to_y, float* __restrict__ y_out) {
+    bool add_to_y, float* __restrict__ y_out,
+    float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int row = static_cast<int>(blockIdx.x) * 4 + warp;
@@ -1014,7 +1018,9 @@ __global__ void __launch_bounds__(128) m5_fitq1_plain8_exact_kernel(
         float v = acc[i];
         for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
         if (lane == 0) {
-          float* dst = y_out + static_cast<int64_t>(r0 + i) * ld_y + row;
+          float* dst = (y2 && row >= split_m)
+                           ? (y2 + static_cast<int64_t>(r0 + i) * ld_y2 + (row - split_m))
+                           : (y_out + static_cast<int64_t>(r0 + i) * ld_y + row);
           const float val = v * sr;
           *dst = add_to_y ? (*dst + val) : val;
         }
@@ -1023,57 +1029,119 @@ __global__ void __launch_bounds__(128) m5_fitq1_plain8_exact_kernel(
   }
 }
 
-__global__ void __launch_bounds__(128) m5_fitq1_plain8_dp4a_kernel(
+template <int R_BLK>
+__global__ void __launch_bounds__(256, 4) m5_fitq1_plain8_dp4a_kernel(
     const uint8_t* __restrict__ u8_w, const uint16_t* __restrict__ s_row,
     const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum,
-    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out) {
+    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
+    float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-  const int row = static_cast<int>(blockIdx.x) * 4 + warp;
-  if (row >= M) return;
-  const uint8_t* wrow = u8_w + static_cast<int64_t>(row) * K;
-  const float sr = fitq1_f16(__ldg(s_row + row));
+  const int stride_rows = static_cast<int>(gridDim.x) * 8;
+  const bool k16 = ((K & 15) == 0);
 
-  for (int r0 = 0; r0 < R; r0 += 4) {
-    const int nr = min(4, R - r0);
-    int32_t acc[4] = {0, 0, 0, 0};
-    if ((K & 15) == 0) {
-      for (int k = lane * 16; k < K; k += 512) {
-        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wrow + k));
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          if (i < nr) {
-            const int4 xv = *reinterpret_cast<const int4*>(x_i8 + static_cast<int64_t>(r0 + i) * K + k);
-            acc[i] = dp4a_u8s8(wv.x, xv.x, acc[i]);
-            acc[i] = dp4a_u8s8(wv.y, xv.y, acc[i]);
-            acc[i] = dp4a_u8s8(wv.z, xv.z, acc[i]);
-            acc[i] = dp4a_u8s8(wv.w, xv.w, acc[i]);
-          }
+  for (int row = static_cast<int>(blockIdx.x) * 8 + warp; row < M; row += stride_rows) {
+    const uint8_t* wrow = u8_w + static_cast<int64_t>(row) * K;
+    const float sr = fitq1_f16(__ldg(s_row + row));
+    const bool to_y2 = (y2 != nullptr && row >= split_m);
+
+    if constexpr (R_BLK == 1) {
+      int32_t acc = 0;
+      if (k16) {
+        for (int k = lane * 16; k < K; k += 512) {
+          const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wrow + k));
+          const int4 xv = *reinterpret_cast<const int4*>(x_i8 + k);
+          acc = dp4a_u8s8(wv.x, xv.x, acc);
+          acc = dp4a_u8s8(wv.y, xv.y, acc);
+          acc = dp4a_u8s8(wv.z, xv.z, acc);
+          acc = dp4a_u8s8(wv.w, xv.w, acc);
         }
+      } else {
+        for (int k = lane * 4; k < K; k += 128) {
+          const uint32_t wv = __ldg(reinterpret_cast<const uint32_t*>(wrow + k));
+          const int32_t xv = *reinterpret_cast<const int32_t*>(x_i8 + k);
+          acc = dp4a_u8s8(wv, xv, acc);
+        }
+      }
+      for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, o);
+      if (lane == 0) {
+        const int64_t diff = static_cast<int64_t>(acc) - 128LL * static_cast<int64_t>(__ldg(x_sum));
+        const float val = static_cast<float>(diff) * __ldg(x_scale) * sr;
+        float* dst = to_y2 ? (y2 + (row - split_m)) : (y_out + row);
+        *dst = add_to_y ? (*dst + val) : val;
       }
     } else {
-      for (int k = lane * 4; k < K; k += 128) {
-        const uint32_t wv = __ldg(reinterpret_cast<const uint32_t*>(wrow + k));
+      for (int r0 = 0; r0 < R; r0 += 4) {
+        const int nr = min(4, R - r0);
+        int32_t acc[4] = {0, 0, 0, 0};
+        if (k16 && nr == 4) {
+          const int8_t* x0 = x_i8 + static_cast<int64_t>(r0 + 0) * K;
+          const int8_t* x1 = x_i8 + static_cast<int64_t>(r0 + 1) * K;
+          const int8_t* x2 = x_i8 + static_cast<int64_t>(r0 + 2) * K;
+          const int8_t* x3 = x_i8 + static_cast<int64_t>(r0 + 3) * K;
+          for (int k = lane * 16; k < K; k += 512) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wrow + k));
+            const int4 v0 = *reinterpret_cast<const int4*>(x0 + k);
+            const int4 v1 = *reinterpret_cast<const int4*>(x1 + k);
+            const int4 v2 = *reinterpret_cast<const int4*>(x2 + k);
+            const int4 v3 = *reinterpret_cast<const int4*>(x3 + k);
+            acc[0] = dp4a_u8s8(wv.x, v0.x, acc[0]);
+            acc[0] = dp4a_u8s8(wv.y, v0.y, acc[0]);
+            acc[0] = dp4a_u8s8(wv.z, v0.z, acc[0]);
+            acc[0] = dp4a_u8s8(wv.w, v0.w, acc[0]);
+            acc[1] = dp4a_u8s8(wv.x, v1.x, acc[1]);
+            acc[1] = dp4a_u8s8(wv.y, v1.y, acc[1]);
+            acc[1] = dp4a_u8s8(wv.z, v1.z, acc[1]);
+            acc[1] = dp4a_u8s8(wv.w, v1.w, acc[1]);
+            acc[2] = dp4a_u8s8(wv.x, v2.x, acc[2]);
+            acc[2] = dp4a_u8s8(wv.y, v2.y, acc[2]);
+            acc[2] = dp4a_u8s8(wv.z, v2.z, acc[2]);
+            acc[2] = dp4a_u8s8(wv.w, v2.w, acc[2]);
+            acc[3] = dp4a_u8s8(wv.x, v3.x, acc[3]);
+            acc[3] = dp4a_u8s8(wv.y, v3.y, acc[3]);
+            acc[3] = dp4a_u8s8(wv.z, v3.z, acc[3]);
+            acc[3] = dp4a_u8s8(wv.w, v3.w, acc[3]);
+          }
+        } else if (k16) {
+          for (int k = lane * 16; k < K; k += 512) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wrow + k));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              if (i < nr) {
+                const int4 xv = *reinterpret_cast<const int4*>(x_i8 + static_cast<int64_t>(r0 + i) * K + k);
+                acc[i] = dp4a_u8s8(wv.x, xv.x, acc[i]);
+                acc[i] = dp4a_u8s8(wv.y, xv.y, acc[i]);
+                acc[i] = dp4a_u8s8(wv.z, xv.z, acc[i]);
+                acc[i] = dp4a_u8s8(wv.w, xv.w, acc[i]);
+              }
+            }
+          }
+        } else {
+          for (int k = lane * 4; k < K; k += 128) {
+            const uint32_t wv = __ldg(reinterpret_cast<const uint32_t*>(wrow + k));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              if (i < nr) {
+                const int32_t xv = *reinterpret_cast<const int32_t*>(x_i8 + static_cast<int64_t>(r0 + i) * K + k);
+                acc[i] = dp4a_u8s8(wv, xv, acc[i]);
+              }
+            }
+          }
+        }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           if (i < nr) {
-            const int32_t xv = *reinterpret_cast<const int32_t*>(x_i8 + static_cast<int64_t>(r0 + i) * K + k);
-            acc[i] = dp4a_u8s8(wv, xv, acc[i]);
+            int32_t sum = acc[i];
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o);
+            if (lane == 0) {
+              const int64_t diff = static_cast<int64_t>(sum) - 128LL * static_cast<int64_t>(__ldg(x_sum + r0 + i));
+              const float val = static_cast<float>(diff) * __ldg(x_scale + r0 + i) * sr;
+              float* dst = to_y2 ? (y2 + static_cast<int64_t>(r0 + i) * ld_y2 + (row - split_m))
+                                 : (y_out + static_cast<int64_t>(r0 + i) * ld_y + row);
+              *dst = add_to_y ? (*dst + val) : val;
+            }
           }
-        }
-      }
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      if (i < nr) {
-        int32_t sum = acc[i];
-        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, o);
-        if (lane == 0) {
-          const int64_t diff = static_cast<int64_t>(sum) - 128LL * static_cast<int64_t>(__ldg(x_sum + r0 + i));
-          const float val = static_cast<float>(diff) * __ldg(x_scale + r0 + i) * sr;
-          float* dst = y_out + static_cast<int64_t>(r0 + i) * ld_y + row;
-          *dst = add_to_y ? (*dst + val) : val;
         }
       }
     }
@@ -1084,7 +1152,8 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_plain8_imma_kernel(
     const uint8_t* __restrict__ u8_w, const uint16_t* __restrict__ s_row,
     const int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
     const int32_t* __restrict__ x_sum,
-    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out) {
+    int R, int M, int K, int ld_y, bool add_to_y, float* __restrict__ y_out,
+    float* __restrict__ y2 = nullptr, int ld_y2 = 0, int split_m = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
@@ -1151,6 +1220,8 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_plain8_imma_kernel(
   const float sr_lo = fitq1_f16(__ldg(s_row + out_lo));
   const float sr_hi = fitq1_f16(__ldg(s_row + out_hi));
 
+  const bool lo_y2 = (y2 && out_lo >= split_m);
+  const bool hi_y2 = (y2 && out_hi >= split_m);
   auto store_ntile = [&](int n_off, const int32_t (&id)[4]) {
     const int c0 = r_base + n_off + 2 * t_id;
     const int c1 = c0 + 1;
@@ -1159,8 +1230,10 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_plain8_imma_kernel(
       const int64_t bias = 128LL * static_cast<int64_t>(__ldg(x_sum + c0));
       const float v0 = static_cast<float>(static_cast<int64_t>(id[0]) - bias) * xs * sr_lo;
       const float v2 = static_cast<float>(static_cast<int64_t>(id[2]) - bias) * xs * sr_hi;
-      float* p0 = y_out + static_cast<int64_t>(c0) * ld_y + out_lo;
-      float* p2 = y_out + static_cast<int64_t>(c0) * ld_y + out_hi;
+      float* p0 = lo_y2 ? (y2 + static_cast<int64_t>(c0) * ld_y2 + (out_lo - split_m))
+                        : (y_out + static_cast<int64_t>(c0) * ld_y + out_lo);
+      float* p2 = hi_y2 ? (y2 + static_cast<int64_t>(c0) * ld_y2 + (out_hi - split_m))
+                        : (y_out + static_cast<int64_t>(c0) * ld_y + out_hi);
       *p0 = add_to_y ? (*p0 + v0) : v0;
       *p2 = add_to_y ? (*p2 + v2) : v2;
     }
@@ -1169,8 +1242,10 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_plain8_imma_kernel(
       const int64_t bias = 128LL * static_cast<int64_t>(__ldg(x_sum + c1));
       const float v1 = static_cast<float>(static_cast<int64_t>(id[1]) - bias) * xs * sr_lo;
       const float v3 = static_cast<float>(static_cast<int64_t>(id[3]) - bias) * xs * sr_hi;
-      float* p1 = y_out + static_cast<int64_t>(c1) * ld_y + out_lo;
-      float* p3 = y_out + static_cast<int64_t>(c1) * ld_y + out_hi;
+      float* p1 = lo_y2 ? (y2 + static_cast<int64_t>(c1) * ld_y2 + (out_lo - split_m))
+                        : (y_out + static_cast<int64_t>(c1) * ld_y + out_lo);
+      float* p3 = hi_y2 ? (y2 + static_cast<int64_t>(c1) * ld_y2 + (out_hi - split_m))
+                        : (y_out + static_cast<int64_t>(c1) * ld_y + out_hi);
       *p1 = add_to_y ? (*p1 + v1) : v1;
       *p3 = add_to_y ? (*p3 + v3) : v3;
     }
@@ -1182,6 +1257,7 @@ __global__ void __launch_bounds__(128, 4) m5_fitq1_plain8_imma_kernel(
 #else
   (void)u8_w; (void)s_row; (void)x_i8; (void)x_scale; (void)x_sum;
   (void)R; (void)M; (void)K; (void)ld_y; (void)add_to_y; (void)y_out;
+  (void)y2; (void)ld_y2; (void)split_m;
 #endif
 }
 
@@ -2013,13 +2089,61 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
     m5_fitq1_plain8_imma_kernel<<<grid, 128, 0, s>>>(
         u8_w, s_row, x_i8, x_scale, x_sum, R, M, K, raw_ld, raw_add, raw_dst);
   } else {
-    const int gx = (M + 3) >> 2;
-    m5_fitq1_plain8_dp4a_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(
-        u8_w, s_row, x_i8, x_scale, x_sum, R, M, K, raw_ld, raw_add, raw_dst);
+    const int gx = std::min(1024, std::max(1, (M + 7) >> 3));
+    if (R == 1) {
+      m5_fitq1_plain8_dp4a_kernel<1><<<static_cast<unsigned>(gx), 256, 0, s>>>(
+          u8_w, s_row, x_i8, x_scale, x_sum, R, M, K, raw_ld, raw_add, raw_dst);
+    } else {
+      m5_fitq1_plain8_dp4a_kernel<4><<<static_cast<unsigned>(gx), 256, 0, s>>>(
+          u8_w, s_row, x_i8, x_scale, x_sum, R, M, K, raw_ld, raw_add, raw_dst);
+    }
   }
 
   if (need_rot_out) {
     launch_m5_fitq1_inv_rot_out(raw_dst, out_signs, R, M, raw_ld, ld_y, rot_out, add_to_y, y_out, s);
+  }
+}
+
+void launch_m5_fitq1_plain8_linear_split2(const uint8_t* u8_w, const uint16_t* s_row,
+                                          const uint32_t* out_signs, int rot_out,
+                                          const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
+                                          const float* x_rot_f32,
+                                          int R, int split_m, int M, int K,
+                                          float* y1, int ld_y1, float* y2, int ld_y2,
+                                          bool exact_mode, bool det_mode, cudaStream_t s) {
+  if (R <= 0 || M <= 0 || K <= 0) return;
+  const bool use_imma = !exact_mode && !det_mode && (R >= 8) && ((K & 31) == 0) && ((M & 15) == 0);
+  if (exact_mode) {
+    const int gx = (M + 3) >> 2;
+    m5_fitq1_plain8_exact_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(
+        u8_w, s_row, x_rot_f32, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+  } else if (use_imma) {
+    const dim3 grid(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>((R + 31) >> 5));
+    m5_fitq1_plain8_imma_kernel<<<grid, 128, 0, s>>>(
+        u8_w, s_row, x_i8, x_scale, x_sum, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+  } else {
+    const int gx = std::min(1024, std::max(1, (M + 7) >> 3));
+    if (R == 1) {
+      m5_fitq1_plain8_dp4a_kernel<1><<<static_cast<unsigned>(gx), 256, 0, s>>>(
+          u8_w, s_row, x_i8, x_scale, x_sum, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+    } else {
+      m5_fitq1_plain8_dp4a_kernel<4><<<static_cast<unsigned>(gx), 256, 0, s>>>(
+          u8_w, s_row, x_i8, x_scale, x_sum, R, M, K, ld_y1, false, y1, y2, ld_y2, split_m);
+    }
+  }
+
+  if (rot_out > 1) {
+    if (rot_out == 128 && (M & 127) == 0 && (split_m & 127) == 0) {
+      const int n_warps = R * (M >> 7);
+      const int grid = (n_warps + 3) >> 2;
+      m5_fitq1_inv_rot128_kernel<<<static_cast<unsigned>(grid), 128, 0, s>>>(
+          y1, out_signs, R, M, ld_y1, ld_y1, false, y1, y2, ld_y2, split_m);
+    } else {
+      const int grid = R * (M / rot_out);
+      const size_t smem = static_cast<size_t>(std::max(rot_out, 256)) * sizeof(float);
+      m5_fitq1_inv_rot_gen_kernel<<<static_cast<unsigned>(grid), 256, smem, s>>>(
+          y1, out_signs, R, M, ld_y1, ld_y1, rot_out, false, y1, y2, ld_y2, split_m);
+    }
   }
 }
 
@@ -2497,6 +2621,38 @@ int run_fitq1_synthetic_kcheck(int dev) {
     if (!ok) ++fails;
     std::printf("  fitq1 plain8 R=17 (IMMA) + LM-argmax(R=4): err=%.3e argmax=%s [%s]\n",
                 max_p8, am_ok ? "MATCH" : "MISMATCH", ok ? "PASS" : "FAIL");
+
+    // Plain8 split2 exact match check (dp4a R=3 & IMMA R=17)
+    const int sp_m = 128;
+    const int m2 = M - sp_m;
+    float *d_p1 = nullptr, *d_p2 = nullptr;
+    VX_CK_ALLOC(cudaMalloc(&d_p1, static_cast<size_t>(17 * sp_m) * sizeof(float)));
+    VX_CK_ALLOC(cudaMalloc(&d_p2, static_cast<size_t>(17 * m2) * sizeof(float)));
+    for (int R_sp : {3, 17}) {
+      launch_m5_fitq1_rot_a8(d_x, d_sin, R_sp, K, rot_in, false, 0.0f, d_xi8, d_xs, d_xsum, d_xrot, nullptr);
+      launch_m5_fitq1_plain8_linear(d_u8, d_srow, d_sout, rot_out, d_xi8, d_xs, d_xsum, nullptr,
+                                    R_sp, M, K, M, false, false, false, d_y, d_ytmp, nullptr);
+      launch_m5_fitq1_plain8_linear_split2(d_u8, d_srow, d_sout, rot_out, d_xi8, d_xs, d_xsum, nullptr,
+                                           R_sp, sp_m, M, K, d_p1, sp_m, d_p2, m2, false, false, nullptr);
+      VX_CK(cudaDeviceSynchronize());
+      std::vector<float> h_full(static_cast<size_t>(R_sp * M));
+      std::vector<float> h_p1(static_cast<size_t>(R_sp * sp_m)), h_p2(static_cast<size_t>(R_sp * m2));
+      VX_CK(cudaMemcpy(h_full.data(), d_y, h_full.size() * 4, cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(h_p1.data(), d_p1, h_p1.size() * 4, cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(h_p2.data(), d_p2, h_p2.size() * 4, cudaMemcpyDeviceToHost));
+      double sp_err = 0.0;
+      for (int r = 0; r < R_sp; ++r) {
+        for (int o = 0; o < sp_m; ++o)
+          sp_err = std::max(sp_err, std::fabs(double(h_full[r * M + o]) - double(h_p1[r * sp_m + o])));
+        for (int o = 0; o < m2; ++o)
+          sp_err = std::max(sp_err, std::fabs(double(h_full[r * M + sp_m + o]) - double(h_p2[r * m2 + o])));
+      }
+      const bool ok_sp = (sp_err < 1e-6);
+      if (!ok_sp) ++fails;
+      std::printf("  fitq1 plain8 split2 R=%2d: max_diff=%.3e [%s]\n", R_sp, sp_err, ok_sp ? "PASS" : "FAIL");
+    }
+    cudaFree(d_p1);
+    cudaFree(d_p2);
     cudaFree(d_u8);
     cudaFree(d_srow);
     cudaFree(d_bv);

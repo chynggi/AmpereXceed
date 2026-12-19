@@ -40,6 +40,7 @@ struct Mistral5Config {
   KvMode kv_mode = KvMode::F16;     // F16 (default), Int8, Q4, K16V8, K8V4, K32V16, or F32 (exact mode)
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU
+  bool vram_margin_explicit = false; // true when --vram-margin-gb was passed explicitly
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
   int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
   int load_threads = 0;             // 0 = auto CPU thread count for parallel loading

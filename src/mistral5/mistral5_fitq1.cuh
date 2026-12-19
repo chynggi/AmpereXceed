@@ -113,6 +113,15 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
                                    bool exact_mode, bool det_mode,
                                    float* y_out, float* y_tmp, cudaStream_t s);
 
+// Fused split-output Plain8 matrix: rows [0..split_m) -> y1 [R, ld_y1], rows [split_m..M) -> y2 [R, ld_y2].
+void launch_m5_fitq1_plain8_linear_split2(const uint8_t* u8_w, const uint16_t* s_row,
+                                          const uint32_t* out_signs, int rot_out,
+                                          const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
+                                          const float* x_rot_f32,
+                                          int R, int split_m, int M, int K,
+                                          float* y1, int ld_y1, float* y2, int ld_y2,
+                                          bool exact_mode, bool det_mode, cudaStream_t s);
+
 // Fused vocab-sharded Plain8 LM head (rot_out == 1) + 2-stage Argmax (zero global d_logits traffic!).
 // Returns true if handled natively (R <= 16 && (K & 15) == 0 && rot_out == 1).
 bool launch_m5_fitq1_plain8_lm_argmax(const uint8_t* u8_w, const uint16_t* s_row,

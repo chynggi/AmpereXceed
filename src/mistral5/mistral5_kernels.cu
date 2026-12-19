@@ -3914,14 +3914,16 @@ __global__ void __launch_bounds__(256) m5_moe_bucket_resident_kernel(
 // Deterministic cell reducer into z_out [R, D_lat] (CUDA-Graph safe via optional d_counts[1]).
 __global__ void __launch_bounds__(256) m5_moe_reduce_cells_kernel(
     const float* __restrict__ cell_out, const int* __restrict__ cell_row, int n_cells,
-    const int* __restrict__ d_counts, int R, int D_lat, float* __restrict__ z_out) {
+    const int* __restrict__ d_counts, const int* __restrict__ cell_order,
+    int R, int D_lat, float* __restrict__ z_out) {
   const int r = static_cast<int>(blockIdx.y);
   const int d = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   if (r >= R || d >= D_lat) return;
   const int eff_cells = d_counts ? d_counts[1] : n_cells;
   // Accumulate directly onto z_out so multi-chunk deterministic offload matches single-chunk order bit-for-bit.
   float sum = z_out[static_cast<int64_t>(r) * D_lat + d];
-  for (int c = 0; c < eff_cells; ++c) {
+  for (int k = 0; k < eff_cells; ++k) {
+    const int c = cell_order ? cell_order[k] : k;
     if (cell_row[c] == r) sum += cell_out[static_cast<int64_t>(c) * D_lat + d];
   }
   z_out[static_cast<int64_t>(r) * D_lat + d] = sum;
@@ -5577,10 +5579,10 @@ void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exac
 
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,
-                                const int* d_counts) {
+                                const int* d_counts, const int* cell_order) {
   if ((d_counts == nullptr && n_cells <= 0) || R <= 0) return;
   const dim3 grid(static_cast<unsigned>((D_lat + 255) >> 8), static_cast<unsigned>(R));
-  m5_moe_reduce_cells_kernel<<<grid, 256, 0, s>>>(cell_out, cell_row, n_cells, d_counts, R, D_lat, z_out);
+  m5_moe_reduce_cells_kernel<<<grid, 256, 0, s>>>(cell_out, cell_row, n_cells, d_counts, cell_order, R, D_lat, z_out);
 }
 
 void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s) {
