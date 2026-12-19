@@ -15,6 +15,7 @@
 #include "core/sha256.h"
 #include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
+#include "mistral5/mistral5_fitq1_cpu.h"
 #include "serve/chat_template.h"
 #include "serve/tokenizer.h"
 
@@ -623,18 +624,353 @@ void test_tekken_tokenizer() {
   }
 }
 
+void test_fitq1_cpu_avx2_parity() {
+  using namespace vx::fitq;
+  using namespace vx::mistral5::fitq1_cpu;
+
+  const CpuIsa hw_isa = select_cpu_isa();
+  const int M = 256;
+  const int K = 256;
+  const int rot_out = 128;
+  uint32_t rng = 0xCAFEBABEu;
+  auto next_u32 = [&]() -> uint32_t {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+  };
+  auto rand_f = [&]() -> float {
+    return (static_cast<float>(next_u32() & 0xFFFFu) / 32768.0f) - 1.0f;
+  };
+
+  std::vector<uint16_t> s_row(static_cast<size_t>(M));
+  for (int i = 0; i < M; ++i) {
+    // FP16 values around 0.5..1.5 (exact half bit patterns in 0x3800..0x3E00)
+    s_row[static_cast<size_t>(i)] = static_cast<uint16_t>(0x3800u + (next_u32() & 0x05FFu));
+  }
+  std::vector<uint32_t> out_signs(static_cast<size_t>(M / 32));
+  for (auto& w : out_signs) w = next_u32();
+
+  // 1. Single-matrix parity across ALL 7 FITQ 1.0 codes at R = 1, 4, 17 (Scalar vs Reference AND AVX2 vs Scalar)
+  const CodeType all_codes[7] = {
+      CodeType::T2, CodeType::T2P5, CodeType::T3, CodeType::T3P5, CodeType::T4, CodeType::T5, CodeType::T6};
+  for (CodeType ct : all_codes) {
+    const auto* spec = code_spec(ct);
+    const int n_tiles = (M / 16) * (K / 16);
+    std::vector<uint32_t> streams(static_cast<size_t>(n_tiles) * static_cast<size_t>(spec->W));
+    for (auto& w : streams) w = next_u32();
+    const float unit = 0.125f;
+    const int32_t c256 = spec->c256;
+
+    // Reference decoded rotated matrix W~ [M, K]
+    std::vector<uint8_t> q_tiles(static_cast<size_t>(n_tiles) * 256u);
+    decode_rings(streams.data(), static_cast<size_t>(n_tiles), 256, ct, q_tiles.data());
+    std::vector<float> w_ref(static_cast<size_t>(M) * static_cast<size_t>(K), 0.0f);
+    for (int tr = 0; tr < M / 16; ++tr) {
+      for (int tc = 0; tc < K / 16; ++tc) {
+        const uint8_t* qt = q_tiles.data() + static_cast<size_t>(tr * (K / 16) + tc) * 256u;
+        for (int lr = 0; lr < 16; ++lr) {
+          const int row = tr * 16 + lr;
+          const float sr = f16_bits_to_f32(s_row[static_cast<size_t>(row)]);
+          for (int lc = 0; lc < 16; ++lc) {
+            w_ref[static_cast<size_t>(row) * static_cast<size_t>(K) + static_cast<size_t>(tc * 16 + lc)] =
+                (static_cast<float>(qt[lr * 16 + lc]) - spec->centre) * unit * sr;
+          }
+        }
+      }
+    }
+
+    for (int R : {1, 4, 17}) {
+      std::vector<int8_t> x_i8(static_cast<size_t>(R) * static_cast<size_t>(K));
+      std::vector<float> x_scale(static_cast<size_t>(R));
+      std::vector<int32_t> x_sum(static_cast<size_t>(R), 0);
+      for (int r = 0; r < R; ++r) {
+        x_scale[static_cast<size_t>(r)] = 0.02f + 0.01f * static_cast<float>(r & 3);
+        int32_t s = 0;
+        for (int k = 0; k < K; ++k) {
+          const int q = static_cast<int>(next_u32() % 255u) - 127;
+          x_i8[static_cast<size_t>(r * K + k)] = static_cast<int8_t>(q);
+          s += q;
+        }
+        x_sum[static_cast<size_t>(r)] = s;
+      }
+
+      std::vector<double> yd(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0);
+      for (int r = 0; r < R; ++r) {
+        const double xs = static_cast<double>(x_scale[static_cast<size_t>(r)]);
+        for (int m = 0; m < M; ++m) {
+          double acc = 0.0;
+          for (int k = 0; k < K; ++k) {
+            acc += static_cast<double>(w_ref[static_cast<size_t>(m * K + k)]) *
+                   static_cast<double>(x_i8[static_cast<size_t>(r * K + k)]) * xs;
+          }
+          yd[static_cast<size_t>(r * M + m)] = acc;
+        }
+      }
+      fwht_rows_f64(yd.data(), R, M, rot_out);
+      std::vector<float> y_ref(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0f);
+      for (int r = 0; r < R; ++r) {
+        for (int m = 0; m < M; ++m) {
+          const double sg = ((out_signs[static_cast<size_t>(m >> 5)] >> (m & 31)) & 1u) ? -1.0 : 1.0;
+          y_ref[static_cast<size_t>(r * M + m)] = static_cast<float>(yd[static_cast<size_t>(r * M + m)] * sg);
+        }
+      }
+
+      std::vector<float> y_sc(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0f);
+      packed_linear_a8_cpu(static_cast<uint8_t>(ct), streams.data(), s_row.data(), out_signs.data(),
+                           unit, c256, rot_out, x_i8.data(), x_scale.data(), x_sum.data(),
+                           R, M, K, y_sc.data(), CpuIsa::Scalar);
+
+      double max_sc_ref = 0.0;
+      for (size_t i = 0; i < y_ref.size(); ++i) {
+        max_sc_ref = std::max(max_sc_ref, std::fabs(static_cast<double>(y_sc[i]) - static_cast<double>(y_ref[i])));
+      }
+      check(max_sc_ref < 1e-3, "FITQ 1.0 CPU scalar packed_linear matches reference decoded matmul");
+
+      if (hw_isa == CpuIsa::Avx2) {
+        std::vector<float> y_avx(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0f);
+        packed_linear_a8_cpu(static_cast<uint8_t>(ct), streams.data(), s_row.data(), out_signs.data(),
+                             unit, c256, rot_out, x_i8.data(), x_scale.data(), x_sum.data(),
+                             R, M, K, y_avx.data(), CpuIsa::Avx2);
+        double max_avx_sc = 0.0;
+        for (size_t i = 0; i < y_sc.size(); ++i) {
+          max_avx_sc = std::max(max_avx_sc, std::fabs(static_cast<double>(y_avx[i]) - static_cast<double>(y_sc[i])));
+        }
+        check(max_avx_sc < 1e-4, "FITQ 1.0 CPU AVX2 packed_linear matches scalar across all 7 codes");
+      }
+    }
+  }
+
+  // 2. End-to-end Fitq1CpuPool MoE test: sharded decode (R=1, 4), whole-expert prefill (R=17), and lock-striped (R=80)
+  const int D_lat = 256;
+  const int exp_ff = 1024;  // divisible by up_rot_out=128 and dn_rot_in=512 -> tests 2x Up shards & 2x Dn shards!
+  const int dn_rot_in = 512;
+  const int n_exp = 10;
+  struct OwnedExp {
+    std::vector<uint32_t> up_st, dn_st, up_so, dn_so, dn_si;
+    std::vector<uint16_t> up_sr, dn_sr;
+  };
+  std::vector<OwnedExp> owned(static_cast<size_t>(n_exp));
+  std::vector<HostExpertDesc> descs(static_cast<size_t>(n_exp));
+  const CodeType up_codes[5] = {CodeType::T3P5, CodeType::T4, CodeType::T2, CodeType::T5, CodeType::T6};
+  const CodeType dn_codes[5] = {CodeType::T4, CodeType::T3P5, CodeType::T3, CodeType::T2P5, CodeType::T4};
+  for (int e = 0; e < n_exp; ++e) {
+    auto& oe = owned[static_cast<size_t>(e)];
+    const CodeType uc = up_codes[e % 5];
+    const CodeType dc = dn_codes[e % 5];
+    const auto* us = code_spec(uc);
+    const auto* ds = code_spec(dc);
+    oe.up_st.resize(static_cast<size_t>((exp_ff / 16) * (D_lat / 16) * us->W));
+    oe.dn_st.resize(static_cast<size_t>((D_lat / 16) * (exp_ff / 16) * ds->W));
+    for (auto& w : oe.up_st) w = next_u32();
+    for (auto& w : oe.dn_st) w = next_u32();
+    oe.up_sr.resize(static_cast<size_t>(exp_ff));
+    oe.dn_sr.resize(static_cast<size_t>(D_lat));
+    for (auto& h : oe.up_sr) h = static_cast<uint16_t>(0x3400u + (next_u32() & 0x03FFu));
+    for (auto& h : oe.dn_sr) h = static_cast<uint16_t>(0x3400u + (next_u32() & 0x03FFu));
+    oe.up_so.resize(static_cast<size_t>(exp_ff / 32));
+    oe.dn_so.resize(static_cast<size_t>(D_lat / 32));
+    oe.dn_si.resize(static_cast<size_t>(exp_ff / 32));
+    for (auto& w : oe.up_so) w = next_u32();
+    for (auto& w : oe.dn_so) w = next_u32();
+    for (auto& w : oe.dn_si) w = next_u32();
+
+    HostExpertDesc d{};
+    d.up_streams = oe.up_st.data();
+    d.up_s_row = oe.up_sr.data();
+    d.up_out_signs = oe.up_so.data();
+    d.up_unit = 0.05f;
+    d.up_c256 = us->c256;
+    d.up_code = static_cast<uint8_t>(uc);
+    d.up_rot_out = 128;
+
+    d.dn_streams = oe.dn_st.data();
+    d.dn_s_row = oe.dn_sr.data();
+    d.dn_out_signs = oe.dn_so.data();
+    d.dn_sign_in = oe.dn_si.data();
+    d.dn_unit = 0.05f;
+    d.dn_c256 = ds->c256;
+    d.dn_code = static_cast<uint8_t>(dc);
+    d.dn_rot_in = static_cast<uint16_t>(dn_rot_in);
+    d.dn_rot_out = 128;
+    descs[static_cast<size_t>(e)] = d;
+  }
+
+  for (int tc_idx = 0; tc_idx < 4; ++tc_idx) {
+    const int R = (tc_idx == 0) ? 1 : (tc_idx == 1 ? 4 : (tc_idx == 2 ? 17 : 80));
+    const int ne = (tc_idx <= 1) ? 4 : n_exp;
+    std::vector<int8_t> z_i8(static_cast<size_t>(R * D_lat));
+    std::vector<float> z_scale(static_cast<size_t>(R));
+    std::vector<int32_t> z_sum(static_cast<size_t>(R), 0);
+    for (int r = 0; r < R; ++r) {
+      z_scale[static_cast<size_t>(r)] = 0.015f + 0.005f * std::fabs(rand_f());
+      int32_t s = 0;
+      for (int c = 0; c < D_lat; ++c) {
+        const int q = static_cast<int>(next_u32() % 255u) - 127;
+        z_i8[static_cast<size_t>(r * D_lat + c)] = static_cast<int8_t>(q);
+        s += q;
+      }
+      z_sum[static_cast<size_t>(r)] = s;
+    }
+
+    std::vector<int32_t> starts{0};
+    std::vector<int32_t> crow;
+    std::vector<float> cw;
+    for (int e = 0; e < ne; ++e) {
+      for (int r = 0; r < R; ++r) {
+        if (((r + e) % 3) == 0 || R == 1) {
+          crow.push_back(r);
+          cw.push_back(0.25f + 0.5f * std::fabs(rand_f()));
+        }
+      }
+      starts.push_back(static_cast<int32_t>(crow.size()));
+    }
+
+    std::vector<float> z_ref(static_cast<size_t>(R * D_lat), 0.0f);
+    std::vector<float> z_1t(static_cast<size_t>(R * D_lat), 0.0f);
+    std::vector<float> z_mt(static_cast<size_t>(R * D_lat), 0.0f);
+    BatchJob job{};
+    job.experts = descs.data();
+    job.n_experts = ne;
+    job.starts = starts.data();
+    job.cell_row = crow.data();
+    job.cell_w = cw.data();
+    job.n_cells = static_cast<int>(crow.size());
+    job.z_i8 = z_i8.data();
+    job.z_scale = z_scale.data();
+    job.z_sum = z_sum.data();
+    job.R = R;
+    job.D_lat = D_lat;
+    job.exp_ff = exp_ff;
+    job.clamp_c = 16.0f;
+
+    job.z_out = z_ref.data();
+    run_batch_sync(job, CpuIsa::Scalar, 1);
+
+    job.z_out = z_1t.data();
+    run_batch_sync(job, hw_isa, 1);
+
+    job.z_out = z_mt.data();
+    run_batch_sync(job, hw_isa, 4);
+
+    double max_diff_sc = 0.0;
+    double max_diff_mt = 0.0;
+    double max_abs = 0.0;
+    for (size_t i = 0; i < z_ref.size(); ++i) {
+      max_diff_sc = std::max(max_diff_sc, std::fabs(static_cast<double>(z_mt[i]) - static_cast<double>(z_ref[i])));
+      max_diff_mt = std::max(max_diff_mt, std::fabs(static_cast<double>(z_mt[i]) - static_cast<double>(z_1t[i])));
+      max_abs = std::max(max_abs, std::fabs(static_cast<double>(z_ref[i])));
+    }
+    const double rel_sc = max_diff_sc / std::max(1.0, max_abs);
+    const double rel_mt = max_diff_mt / std::max(1.0, max_abs);
+
+    // Also verify lock-free per-cell `cell_out` mode is bit-exact between 4-thread AVX2 and 1-thread scalar!
+    std::vector<float> c_sc(static_cast<size_t>(job.n_cells) * static_cast<size_t>(D_lat), 0.0f);
+    std::vector<float> c_mt(static_cast<size_t>(job.n_cells) * static_cast<size_t>(D_lat), 0.0f);
+    job.z_out = nullptr;
+    job.cell_out = c_sc.data();
+    run_batch_sync(job, CpuIsa::Scalar, 1);
+    job.cell_out = c_mt.data();
+    run_batch_sync(job, hw_isa, 4);
+    size_t cell_bit_diffs = 0;
+    for (size_t i = 0; i < c_sc.size(); ++i) {
+      uint32_t ba = 0, bb = 0;
+      std::memcpy(&ba, &c_sc[i], 4);
+      std::memcpy(&bb, &c_mt[i], 4);
+      if (ba != bb) ++cell_bit_diffs;
+    }
+
+    std::printf("  pool R=%2d ne=%2d (%s): rel_vs_1t=%.3e rel_vs_scalar=%.3e cell_bit_diffs=%zu\n",
+                R, ne, cpu_isa_name(hw_isa), rel_mt, rel_sc, cell_bit_diffs);
+    check(rel_mt < 1e-5, "Fitq1CpuPool 4-thread sharded/lock-striped matches 1-thread same-ISA");
+    check(rel_sc < 1e-5, "Fitq1CpuPool multi-threaded AVX2 matches 1-thread scalar (IEEE-754 Pade [7/6])");
+    check(cell_bit_diffs == 0, "Fitq1CpuPool cell_out 4-thread AVX2 is bit-exact with 1-thread scalar");
+
+    // P1-3 regression: 0%-residency non-ascending split ({3,1} + {2,0}) reduced via cell_out in ascending le order
+    // must match pure sequential ascending-le FP32 accumulation with 0 bit diffs (unlike subtotal addition).
+    if (R <= 4 && ne == 4) {
+      std::vector<float> seq_z(static_cast<size_t>(R * D_lat), 0.0f);
+      for (int c = 0; c < job.n_cells; ++c) {
+        const int rw = crow[static_cast<size_t>(c)];
+        for (int d = 0; d < D_lat; ++d) {
+          seq_z[static_cast<size_t>(rw * D_lat + d)] += c_sc[static_cast<size_t>(c * D_lat + d)];
+        }
+      }
+      const int part_a[2] = {3, 1};
+      const int part_b[2] = {2, 0};
+      std::vector<float> comb_cells(static_cast<size_t>(job.n_cells) * static_cast<size_t>(D_lat), 0.0f);
+      std::vector<int32_t> comb_crow;
+      std::vector<int32_t> le_base(static_cast<size_t>(ne), -1);
+      int comb_off = 0;
+      auto run_part = [&](const int* les, int n_les, CpuIsa run_isa, int nt) {
+        std::vector<HostExpertDesc> p_ex;
+        std::vector<int32_t> p_st{0}, p_cr;
+        std::vector<float> p_cw;
+        const int part_off = comb_off;
+        for (int i = 0; i < n_les; ++i) {
+          const int e = les[i];
+          p_ex.push_back(descs[static_cast<size_t>(e)]);
+          le_base[static_cast<size_t>(e)] = comb_off;
+          for (int c = starts[static_cast<size_t>(e)]; c < starts[static_cast<size_t>(e + 1)]; ++c) {
+            p_cr.push_back(crow[static_cast<size_t>(c)]);
+            p_cw.push_back(cw[static_cast<size_t>(c)]);
+            comb_crow.push_back(crow[static_cast<size_t>(c)]);
+            ++comb_off;
+          }
+          p_st.push_back(static_cast<int32_t>(p_cr.size()));
+        }
+        BatchJob pj = job;
+        pj.experts = p_ex.data();
+        pj.n_experts = static_cast<int>(p_ex.size());
+        pj.starts = p_st.data();
+        pj.cell_row = p_cr.data();
+        pj.cell_w = p_cw.data();
+        pj.n_cells = static_cast<int>(p_cr.size());
+        pj.z_out = nullptr;
+        pj.cell_out = comb_cells.data() + static_cast<size_t>(part_off) * static_cast<size_t>(D_lat);
+        run_batch_sync(pj, run_isa, nt);
+      };
+      run_part(part_a, 2, CpuIsa::Scalar, 1);
+      run_part(part_b, 2, hw_isa, 4);
+
+      std::vector<float> ord_z(static_cast<size_t>(R * D_lat), 0.0f);
+      for (int e = 0; e < ne; ++e) {
+        const int base = le_base[static_cast<size_t>(e)];
+        const int cnt = starts[static_cast<size_t>(e + 1)] - starts[static_cast<size_t>(e)];
+        for (int k = 0; k < cnt; ++k) {
+          const int ci = base + k;
+          const int rw = comb_crow[static_cast<size_t>(ci)];
+          for (int d = 0; d < D_lat; ++d) {
+            ord_z[static_cast<size_t>(rw * D_lat + d)] += comb_cells[static_cast<size_t>(ci * D_lat + d)];
+          }
+        }
+      }
+      size_t split_ord_bdiff = 0;
+      for (size_t i = 0; i < seq_z.size(); ++i) {
+        uint32_t ba = 0, bb = 0;
+        std::memcpy(&ba, &seq_z[i], 4);
+        std::memcpy(&bb, &ord_z[i], 4);
+        if (ba != bb) ++split_ord_bdiff;
+      }
+      check(split_ord_bdiff == 0, "0%-residency non-ascending split ordered cell_out reduction is bit-exact");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   try {
-    std::printf("[1/4] section 6.8 vectors...\n"); std::fflush(stdout);
+    std::printf("[1/5] section 6.8 vectors...\n"); std::fflush(stdout);
     test_section_6_8_vectors();
-    std::printf("[2/4] unrotate identity...\n"); std::fflush(stdout);
+    std::printf("[2/5] unrotate identity...\n"); std::fflush(stdout);
     test_unrotate_identity();
-    std::printf("[3/4] container & refusals...\n"); std::fflush(stdout);
+    std::printf("[3/5] container & refusals...\n"); std::fflush(stdout);
     test_container_and_refusals();
-    std::printf("[4/4] tekken tokenizer...\n"); std::fflush(stdout);
+    std::printf("[4/5] tekken tokenizer...\n"); std::fflush(stdout);
     test_tekken_tokenizer();
+    std::printf("[5/5] fitq1 CPU AVX2 vs scalar & pool parity...\n"); std::fflush(stdout);
+    test_fitq1_cpu_avx2_parity();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
     return 1;

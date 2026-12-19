@@ -612,7 +612,7 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
       tp_ep_cliff ? std::min<uint64_t>(opts.avail_vram_bytes / 4, 1'680'000'000ULL)
                   : (multi ? 900'000'000ULL : 650'000'000ULL);
   if (is_m5) {
-    const int dsa_buf_rows = opts.avail_vram_bytes <= (14ULL << 30) ? 256 : 512;
+    const int dsa_buf_rows = opts.avail_vram_bytes <= (9ULL << 30) ? 256 : 512;
     vbi.runtime_fixed_bytes += mistral5_dsa_ws_shape(eff_ctx, dsa_buf_rows, mb.hp.indexer_top_k).total_bytes();
   }
   const bool d2_arch_ok = !is_m5;

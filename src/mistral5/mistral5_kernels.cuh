@@ -96,6 +96,7 @@ void launch_m5_clamped_relu2_counted(float* h, int n_cells_max, int K, float cla
                                      const int* d_counts = nullptr);
 void launch_m5_add2(float* dst, const float* a, const float* b, const float* c_opt, int64_t n,
                     cudaStream_t s);
+void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s);
 
 // ---- GDP (Gated Delta Product, H_l local heads, P=3, Dk=128, Dv=64, conv_K=4) ----
 void launch_m5_gdp_conv_decode(const float* qkv_in, const float* conv_w, float* conv_state_pool,
