@@ -65,11 +65,13 @@ void launch_m5_fitq1_rot_f32(const float* x, const uint32_t* sign_in, int R, int
 
 // Grouped per-expert input rotation + fused clamped_relu2 + A8 quant for MoE down (each expert has its own sign_in!).
 // Supports CUDA-Graph live counts via `d_counts` (`d_counts[0] = ng`, `d_counts[1] = n_cells`).
+// Optional `known_rot_in` (e.g. 256/512/1024 when uniform across layer experts) trims dynamic SMEM for higher occupancy.
 void launch_m5_fitq1_moe_rot_a8(const float* h_in, const Fitq1ExpertDesc* dn_descs,
                                 const int32_t* starts, int ng_max, int cells_max, int K,
                                 bool apply_relu2, float clamp_c,
                                 int8_t* x_i8_out, float* x_scale_out, int32_t* x_sum_out,
-                                float* f32_tmp, cudaStream_t s, const int32_t* d_counts = nullptr);
+                                float* f32_tmp, cudaStream_t s, const int32_t* d_counts = nullptr,
+                                int known_rot_in = 0);
 
 void launch_m5_fitq1_moe_rot_f32(const float* h_in, const Fitq1ExpertDesc* dn_descs,
                                  const int32_t* starts, int ng_max, int cells_max, int K,

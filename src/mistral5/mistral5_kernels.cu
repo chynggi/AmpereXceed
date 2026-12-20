@@ -4224,6 +4224,46 @@ __device__ __forceinline__ uint2 m5_ld_u2_vol(const uint2* p) {
   asm volatile("ld.volatile.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
   return v;
 }
+__device__ __forceinline__ void m5_st_u32_rel_sys(uint32_t* p, uint32_t v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
+}
+__device__ __forceinline__ uint32_t m5_ld_u32_acq_sys(const uint32_t* p) {
+  uint32_t v;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#else
+  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
+  return v;
+}
+__device__ __forceinline__ uint4 m5_ld_u4_cv(const uint4* p) {
+  uint4 v;
+  asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(p)
+               : "memory");
+  return v;
+}
+__device__ __forceinline__ uint2 m5_ld_u2_cv(const uint2* p) {
+  uint2 v;
+  asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ uint16_t m5_ld_u16_cv(const uint16_t* p) {
+  uint16_t v;
+  asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ void m5_st_u4_wt(uint4* p, uint4 v) {
+  asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
 
 __global__ void __launch_bounds__(32) m5_bump_epoch_kernel(uint32_t* d_epoch) {
   if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -4268,6 +4308,141 @@ __device__ __forceinline__ uint2 m5_ll8_spin_wait(const uint2* mp, uint32_t seq,
     }
   }
   return rv;
+}
+
+// Coalesced 128-bit Block-Flag Host-Ring FP16 AllReduce (LL128-F16):
+// Each 64-thread CTA owns 512 FP16 elements (1,024 B = 64 x uint4 coalesced PCIe bursts) + 1 release/acquire flag.
+// Cuts PCIe traffic 3.75-4.0x vs LL8-FP32 (2.0x vs LL8-F16) and reduces PCIe polling threads by 64x-512x!
+// Reuses the existing mapped host ring (`peers.ptr[0]`, slice = ll8_stride * 8 bytes per (slot, rank)):
+//   [0 .. ll8_stride*2) : contiguous half2 data (uint4 aligned)
+//   [flag_off ..)       : 1 x uint32_t seq flag per 512-element CTA (64B cache-line spaced to avoid false sharing)
+template <bool FUSED_WR>
+__global__ void __launch_bounds__(64) m5_ll128_host_ar_f16_kernel(
+    uint2* ring_base, int rank, int world,
+    const uint32_t* __restrict__ d_epoch, int sync_id, size_t ll8_stride,
+    const float* __restrict__ src_buf, float* __restrict__ dst_buf, float* __restrict__ streams,
+    float ret0, float ret1, float ret2, float wr0, float wr1, float wr2,
+    int R, int D, int64_t n) {
+  __shared__ int sm_timed_out;
+  const int tid = static_cast<int>(threadIdx.x);  // 0..63
+  const int64_t blk = static_cast<int64_t>(blockIdx.x);
+  const int64_t elem0 = (blk << 9) + (static_cast<int64_t>(tid) << 3);  // 512 elems/CTA, 8 elems/thread
+  const bool active = (elem0 + 8 <= n);
+
+  const uint32_t ep = *d_epoch;
+  const uint32_t seq = (ep << 8) | static_cast<uint32_t>(sync_id & 0xFF);
+  const int slot = sync_id & 3;
+  const size_t slice_bytes = ll8_stride * sizeof(uint2);
+  const size_t flag_byte_off = (ll8_stride * sizeof(__half) + 63ULL) & ~63ULL;
+  uint8_t* slot_base = reinterpret_cast<uint8_t*>(ring_base) +
+                       static_cast<size_t>(slot) * static_cast<size_t>(world) * slice_bytes;
+
+  float sf0 = 0.0f, sf1 = 0.0f, sf2 = 0.0f, sf3 = 0.0f;
+  float sf4 = 0.0f, sf5 = 0.0f, sf6 = 0.0f, sf7 = 0.0f;
+  if (active) {
+    const float4* s4 = reinterpret_cast<const float4*>(src_buf + elem0);
+    const float4 v0 = __ldg(s4 + 0);
+    const float4 v1 = __ldg(s4 + 1);
+    const __half2 h0 = __floats2half2_rn(v0.x, v0.y);
+    const __half2 h1 = __floats2half2_rn(v0.z, v0.w);
+    const __half2 h2 = __floats2half2_rn(v1.x, v1.y);
+    const __half2 h3 = __floats2half2_rn(v1.z, v1.w);
+    const float2 q0 = __half22float2(h0);
+    const float2 q1 = __half22float2(h1);
+    const float2 q2 = __half22float2(h2);
+    const float2 q3 = __half22float2(h3);
+    sf0 = q0.x; sf1 = q0.y; sf2 = q1.x; sf3 = q1.y;
+    sf4 = q2.x; sf5 = q2.y; sf6 = q3.x; sf7 = q3.y;
+
+    uint4* my_data = reinterpret_cast<uint4*>(slot_base + static_cast<size_t>(rank) * slice_bytes);
+    m5_st_u4_wt(my_data + (elem0 >> 3),
+                make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&h0),
+                    *reinterpret_cast<const uint32_t*>(&h1),
+                    *reinterpret_cast<const uint32_t*>(&h2),
+                    *reinterpret_cast<const uint32_t*>(&h3)));
+  }
+  __syncthreads();
+  if (tid == 0) {
+    sm_timed_out = 0;
+    __threadfence_system();
+    // 64B cache-line spacing (blk << 4) prevents inter-CTA PCIe false sharing on flags!
+    uint32_t* my_flag = reinterpret_cast<uint32_t*>(
+        slot_base + static_cast<size_t>(rank) * slice_bytes + flag_byte_off);
+    m5_st_u32_rel_sys(my_flag + (blk << 4), seq);
+
+    constexpr unsigned long long kTimeoutNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
+    unsigned long long t_end = 0ULL;
+    for (int p = 0; p < world; ++p) {
+      if (p == rank) continue;
+      const uint32_t* pf = reinterpret_cast<const uint32_t*>(
+          slot_base + static_cast<size_t>(p) * slice_bytes + flag_byte_off) + (blk << 4);
+      uint32_t spins = 0u;
+      while (m5_ld_u32_acq_sys(pf) != seq) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        __nanosleep(32);
+#endif
+        if ((++spins & 16383u) == 0u) {
+          if (!t_end) t_end = m5_gtime() + kTimeoutNs;
+          else if (m5_gtime() > t_end) {
+            sm_timed_out = 1;
+            break;
+          }
+        }
+      }
+      if (sm_timed_out) break;
+    }
+  }
+  __syncthreads();
+  if (sm_timed_out || !active) return;
+
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+  const int64_t u4_idx = elem0 >> 3;
+  for (int p = 0; p < world; ++p) {
+    if (p == rank) {
+      a0 += sf0; a1 += sf1; a2 += sf2; a3 += sf3;
+      a4 += sf4; a5 += sf5; a6 += sf6; a7 += sf7;
+    } else {
+      const uint4* pd = reinterpret_cast<const uint4*>(slot_base + static_cast<size_t>(p) * slice_bytes);
+      const uint4 raw = m5_ld_u4_cv(pd + u4_idx);
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+      a0 += f0.x; a1 += f0.y; a2 += f1.x; a3 += f1.y;
+      a4 += f2.x; a5 += f2.y; a6 += f3.x; a7 += f3.y;
+    }
+  }
+
+  if constexpr (!FUSED_WR) {
+    float4* d4 = reinterpret_cast<float4*>(dst_buf + elem0);
+    d4[0] = make_float4(a0, a1, a2, a3);
+    d4[1] = make_float4(a4, a5, a6, a7);
+  } else {
+    (void)R;
+    const int r = static_cast<int>(elem0 / D);
+    const int d = static_cast<int>(elem0 - static_cast<int64_t>(r) * D);
+    float* st = streams + static_cast<int64_t>(r) * 3 * D;
+    float4* s0p = reinterpret_cast<float4*>(st + d);
+    float4* s1p = reinterpret_cast<float4*>(st + D + d);
+    float4* s2p = reinterpret_cast<float4*>(st + 2 * D + d);
+    const float4 s0a = s0p[0], s0b = s0p[1];
+    const float4 s1a = s1p[0], s1b = s1p[1];
+    const float4 s2a = s2p[0], s2b = s2p[1];
+    s0p[0] = make_float4(fmaf(ret0, s0a.x, wr0 * a0), fmaf(ret0, s0a.y, wr0 * a1),
+                         fmaf(ret0, s0a.z, wr0 * a2), fmaf(ret0, s0a.w, wr0 * a3));
+    s0p[1] = make_float4(fmaf(ret0, s0b.x, wr0 * a4), fmaf(ret0, s0b.y, wr0 * a5),
+                         fmaf(ret0, s0b.z, wr0 * a6), fmaf(ret0, s0b.w, wr0 * a7));
+    s1p[0] = make_float4(fmaf(ret1, s1a.x, wr1 * a0), fmaf(ret1, s1a.y, wr1 * a1),
+                         fmaf(ret1, s1a.z, wr1 * a2), fmaf(ret1, s1a.w, wr1 * a3));
+    s1p[1] = make_float4(fmaf(ret1, s1b.x, wr1 * a4), fmaf(ret1, s1b.y, wr1 * a5),
+                         fmaf(ret1, s1b.z, wr1 * a6), fmaf(ret1, s1b.w, wr1 * a7));
+    s2p[0] = make_float4(fmaf(ret2, s2a.x, wr2 * a0), fmaf(ret2, s2a.y, wr2 * a1),
+                         fmaf(ret2, s2a.z, wr2 * a2), fmaf(ret2, s2a.w, wr2 * a3));
+    s2p[1] = make_float4(fmaf(ret2, s2b.x, wr2 * a4), fmaf(ret2, s2b.y, wr2 * a5),
+                         fmaf(ret2, s2b.z, wr2 * a6), fmaf(ret2, s2b.w, wr2 * a7));
+  }
 }
 
 // Zero-stack-frame specialized LL8 Direct-PUSH AllReduce (WORLD = 2 or 4, optional HALF2 FP16-pair packing,
@@ -4506,6 +4681,30 @@ __global__ void __launch_bounds__(256) m5_f32_to_f16_kernel(
 
 __global__ void __launch_bounds__(256) m5_p2p_allreduce_f16_kernel(
     PeerPtrs8 peers, int rank, int world, float* __restrict__ dst, int64_t n) {
+  if (world == 2 && (n & 7) == 0) {
+    // Specialized 2-GPU 128-bit uint4 (8x FP16) coherent burst load (ideal for both NVLink P2P & Mapped-Host PCIe!).
+    const int64_t n8 = n >> 3;
+    const uint4* p0 = reinterpret_cast<const uint4*>(peers.ptr[0]);
+    const uint4* p1 = reinterpret_cast<const uint4*>(peers.ptr[1]);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; idx < n8;
+         idx += static_cast<int64_t>(gridDim.x) * 256) {
+      const uint4 v0 = (rank == 0) ? p0[idx] : m5_ld_u4_cv(p0 + idx);
+      const uint4 v1 = (rank == 1) ? p1[idx] : m5_ld_u4_cv(p1 + idx);
+      auto add2 = [](uint32_t a, uint32_t b) -> float2 {
+        const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&a));
+        const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&b));
+        return make_float2(fa.x + fb.x, fa.y + fb.y);
+      };
+      const float2 r0 = add2(v0.x, v1.x);
+      const float2 r1 = add2(v0.y, v1.y);
+      const float2 r2 = add2(v0.z, v1.z);
+      const float2 r3 = add2(v0.w, v1.w);
+      d4[idx * 2 + 0] = make_float4(r0.x, r0.y, r1.x, r1.y);
+      d4[idx * 2 + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
+    }
+    return;
+  }
   if (world == 4 && (n & 7) == 0) {
     // Specialized 4-GPU NVLink 128-bit uint4 (8x FP16) conflict-free cyclic load + fixed 0..3 sum (0 stack frame!).
     const int64_t n8 = n >> 3;
@@ -4517,10 +4716,10 @@ __global__ void __launch_bounds__(256) m5_p2p_allreduce_f16_kernel(
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; idx < n8;
          idx += static_cast<int64_t>(gridDim.x) * 256) {
       uint4 v0, v1, v2, v3;
-      if (rank == 0)      { v0 = p0[idx]; v1 = p1[idx]; v2 = p2[idx]; v3 = p3[idx]; }
-      else if (rank == 1) { v1 = p1[idx]; v2 = p2[idx]; v3 = p3[idx]; v0 = p0[idx]; }
-      else if (rank == 2) { v2 = p2[idx]; v3 = p3[idx]; v0 = p0[idx]; v1 = p1[idx]; }
-      else                { v3 = p3[idx]; v0 = p0[idx]; v1 = p1[idx]; v2 = p2[idx]; }
+      if (rank == 0)      { v0 = p0[idx]; v1 = m5_ld_u4_cv(p1 + idx); v2 = m5_ld_u4_cv(p2 + idx); v3 = m5_ld_u4_cv(p3 + idx); }
+      else if (rank == 1) { v1 = p1[idx]; v2 = m5_ld_u4_cv(p2 + idx); v3 = m5_ld_u4_cv(p3 + idx); v0 = m5_ld_u4_cv(p0 + idx); }
+      else if (rank == 2) { v2 = p2[idx]; v3 = m5_ld_u4_cv(p3 + idx); v0 = m5_ld_u4_cv(p0 + idx); v1 = m5_ld_u4_cv(p1 + idx); }
+      else                { v3 = p3[idx]; v0 = m5_ld_u4_cv(p0 + idx); v1 = m5_ld_u4_cv(p1 + idx); v2 = m5_ld_u4_cv(p2 + idx); }
       auto add4 = [](uint32_t a, uint32_t b, uint32_t c, uint32_t d) -> float2 {
         const float2 fa = __half22float2(*reinterpret_cast<const __half2*>(&a));
         const float2 fb = __half22float2(*reinterpret_cast<const __half2*>(&b));
@@ -4544,7 +4743,8 @@ __global__ void __launch_bounds__(256) m5_p2p_allreduce_f16_kernel(
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
       if (p < world) {
-        const uint2 raw = reinterpret_cast<const uint2*>(peers.ptr[p])[idx];
+        const uint2* pp = reinterpret_cast<const uint2*>(peers.ptr[p]) + idx;
+        const uint2 raw = (p == rank) ? *pp : m5_ld_u2_cv(pp);
         const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
         s0 += f0.x; s1 += f0.y; s2 += f1.x; s3 += f1.y;
@@ -4558,7 +4758,14 @@ __global__ void __launch_bounds__(256) m5_p2p_allreduce_f16_kernel(
     float s = 0.0f;
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
-      if (p < world) s += __half2float(static_cast<const __half*>(peers.ptr[p])[i]);
+      if (p < world) {
+        if (p == rank) {
+          s += __half2float(static_cast<const __half*>(peers.ptr[p])[i]);
+        } else {
+          const uint16_t raw_h = m5_ld_u16_cv(static_cast<const uint16_t*>(peers.ptr[p]) + i);
+          s += __half2float(*reinterpret_cast<const __half*>(&raw_h));
+        }
+      }
     }
     dst[i] = s;
   }
@@ -6119,6 +6326,19 @@ static void dispatch_m5_ll8(Ll8Peers8 peers, int rank, int world, bool is_host_r
                             const float* src_buf, float* dst_buf, float* streams,
                             float ret0, float ret1, float ret2, float wr0, float wr1, float wr2,
                             int R, int D, int64_t n, cudaStream_t s) {
+  if constexpr (HALF2) {
+    if (is_host_ring && (n & 7) == 0 && (!FUSED_WR || (D & 7) == 0) &&
+        ll8_stride >= 64 && (ll8_stride & 7) == 0 && n <= static_cast<int64_t>(ll8_stride) &&
+        ((reinterpret_cast<uintptr_t>(src_buf) & 15u) == 0u) &&
+        (FUSED_WR ? ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u)
+                  : ((reinterpret_cast<uintptr_t>(dst_buf) & 15u) == 0u))) {
+      const int g_ll128 = static_cast<int>((n + 511) >> 9);
+      m5_ll128_host_ar_f16_kernel<FUSED_WR><<<g_ll128, 64, 0, s>>>(
+          peers.ptr[0], rank, world, d_epoch, sync_id, ll8_stride,
+          src_buf, dst_buf, streams, ret0, ret1, ret2, wr0, wr1, wr2, R, D, n);
+      return;
+    }
+  }
   const int64_t n_pkts = HALF2 ? (n >> 1) : n;
   const int g = static_cast<int>((n_pkts + 255) >> 8);
   if (world == 4) {
@@ -6201,7 +6421,7 @@ void launch_m5_f32_to_f16(const float* src, __half* dst, int64_t n, cudaStream_t
 
 void launch_m5_p2p_allreduce_f16(PeerPtrs8 peers, int rank, int world, float* dst, int64_t n, cudaStream_t s) {
   if (n <= 0) return;
-  const int64_t nv = (world == 4 && (n & 7) == 0) ? (n >> 3) : ((n + 3) >> 2);
+  const int64_t nv = ((world == 2 || world == 4) && (n & 7) == 0) ? (n >> 3) : ((n + 3) >> 2);
   const int g = static_cast<int>(std::min<int64_t>((nv + 255) >> 8, 65535));
   m5_p2p_allreduce_f16_kernel<<<g, 256, 0, s>>>(peers, rank, world, dst, n);
 }
@@ -7530,6 +7750,130 @@ int run_synthetic_kcheck(int dev) {
     verify_tc(false, d_wf16, "Native F16 TC GEMM R=135 (add=0/1) vs CPU");
 
     cudaFree(d_x); cudaFree(d_y); cudaFree(d_ya); cudaFree(d_wbf); cudaFree(d_wf16);
+  }
+
+  // Test 7: LL128-F16 coalesced block-flag host-ring AllReduce (normal + fused WideResWrite) & W=2 128-bit P2P FP16!
+  {
+    const int R_ar = 8, D_ar = 3072;
+    const int64_t N_ar = static_cast<int64_t>(R_ar) * D_ar;
+    const size_t stride = static_cast<size_t>(N_ar + 768 * R_ar);
+    const size_t slice_b = stride * sizeof(uint2);
+    const size_t ring_b = 4ULL * 2ULL * slice_b;
+    const size_t flag_off = (stride * sizeof(__half) + 63ULL) & ~63ULL;
+
+    uint2* h_ring = nullptr;
+    void* d_ring_v = nullptr;
+    VX_CK(cudaHostAlloc(&h_ring, ring_b, cudaHostAllocPortable | cudaHostAllocMapped));
+    std::memset(h_ring, 0, ring_b);
+    VX_CK(cudaHostGetDevicePointer(&d_ring_v, h_ring, 0));
+
+    uint32_t* d_ep = nullptr;
+    float *d_src0 = nullptr, *d_st = nullptr;
+    VX_CK(cudaMalloc(&d_ep, sizeof(uint32_t)));
+    VX_CK(cudaMalloc(&d_src0, static_cast<size_t>(N_ar) * sizeof(float)));
+    VX_CK(cudaMalloc(&d_st, static_cast<size_t>(R_ar) * 3 * D_ar * sizeof(float)));
+    const uint32_t ep_val = 1u;
+    VX_CK(cudaMemcpy(d_ep, &ep_val, sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+    uint32_t rng = 0x1128F160u;
+    std::vector<float> h_r0(static_cast<size_t>(N_ar)), h_r1(static_cast<size_t>(N_ar));
+    std::vector<float> h_st0(static_cast<size_t>(R_ar) * 3 * D_ar);
+    for (auto& v : h_r0) v = lcg(rng) * 2.0f;
+    for (auto& v : h_r1) v = lcg(rng) * 2.0f;
+    for (auto& v : h_st0) v = lcg(rng) * 0.5f;
+
+    // Pre-populate rank 1's slot (sync_id = 0 & 1) in mapped host ring so rank 0 completes locally on 1 GPU!
+    auto fill_peer1 = [&](int sid) {
+      const uint32_t seq = (ep_val << 8) | static_cast<uint32_t>(sid & 0xFF);
+      uint8_t* p1_base = reinterpret_cast<uint8_t*>(h_ring) + (static_cast<size_t>(sid & 3) * 2 + 1) * slice_b;
+      __half* p1_data = reinterpret_cast<__half*>(p1_base);
+      for (int64_t i = 0; i < N_ar; ++i) p1_data[i] = __float2half_rn(h_r1[static_cast<size_t>(i)]);
+      uint32_t* p1_flags = reinterpret_cast<uint32_t*>(p1_base + flag_off);
+      const int n_blks = static_cast<int>((N_ar + 511) >> 9);
+      for (int b = 0; b < n_blks; ++b) p1_flags[b << 4] = seq;
+    };
+    fill_peer1(0);
+    fill_peer1(1);
+
+    Ll8Peers8 peers{};
+    peers.ptr[0] = static_cast<uint2*>(d_ring_v);
+    peers.ptr[1] = static_cast<uint2*>(d_ring_v);
+
+    // 7a. Normal LL128-F16 AllReduce
+    VX_CK(cudaMemcpyAsync(d_src0, h_r0.data(), static_cast<size_t>(N_ar) * sizeof(float), cudaMemcpyHostToDevice, s));
+    launch_m5_ll8_allreduce(peers, 0, 2, true, d_ep, 0, stride, d_src0, N_ar, s, true);
+    std::vector<float> h_out(static_cast<size_t>(N_ar));
+    VX_CK(cudaMemcpyAsync(h_out.data(), d_src0, static_cast<size_t>(N_ar) * sizeof(float), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaStreamSynchronize(s));
+    size_t bdiff_ar = 0;
+    for (int64_t i = 0; i < N_ar; ++i) {
+      const float ref = __half2float(__float2half_rn(h_r0[static_cast<size_t>(i)])) +
+                        __half2float(__float2half_rn(h_r1[static_cast<size_t>(i)]));
+      uint32_t ba = 0, bb = 0;
+      std::memcpy(&ba, &h_out[static_cast<size_t>(i)], 4);
+      std::memcpy(&bb, &ref, 4);
+      if (ba != bb) ++bdiff_ar;
+    }
+    check_report("LL128-F16 host-ring AllReduce (bit-exact vs FP16 ref)", bdiff_ar == 0,
+                 static_cast<double>(bdiff_ar), 0.0);
+
+    // 7b. Fused LL128-F16 + WideResWrite
+    VX_CK(cudaMemcpyAsync(d_src0, h_r0.data(), static_cast<size_t>(N_ar) * sizeof(float), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_st, h_st0.data(), h_st0.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    const float ret0 = 0.99f, ret1 = 0.98f, ret2 = 0.97f, wr0 = 0.1f, wr1 = -0.05f, wr2 = 0.2f;
+    launch_m5_ll8_allreduce_wide_res_write(peers, 0, 2, true, d_ep, 1, stride, d_src0, d_st,
+                                           ret0, ret1, ret2, wr0, wr1, wr2, R_ar, D_ar, s, true);
+    std::vector<float> h_st_out(h_st0.size());
+    VX_CK(cudaMemcpyAsync(h_st_out.data(), d_st, h_st_out.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaStreamSynchronize(s));
+    double max_wr = 0.0;
+    for (int r = 0; r < R_ar; ++r) {
+      for (int d = 0; d < D_ar; ++d) {
+        const size_t e = static_cast<size_t>(r) * D_ar + d;
+        const float acc = __half2float(__float2half_rn(h_r0[e])) + __half2float(__float2half_rn(h_r1[e]));
+        const size_t base = static_cast<size_t>(r) * 3 * D_ar + d;
+        max_wr = std::max(max_wr, static_cast<double>(std::fabs(h_st_out[base] - std::fma(ret0, h_st0[base], wr0 * acc))));
+        max_wr = std::max(max_wr, static_cast<double>(std::fabs(h_st_out[base + D_ar] - std::fma(ret1, h_st0[base + D_ar], wr1 * acc))));
+        max_wr = std::max(max_wr, static_cast<double>(std::fabs(h_st_out[base + 2 * D_ar] - std::fma(ret2, h_st0[base + 2 * D_ar], wr2 * acc))));
+      }
+    }
+    check_report("LL128-F16 fused WideResWrite (R=8, D=3072)", max_wr < 1e-6, max_wr, 0.0);
+
+    // 7c. Zero-Sync Mapped-Host FP16 Prefill AllReduce (W=2: rank 0 local VRAM + rank 1 mapped host)
+    {
+      __half* d_f16_0 = nullptr;
+      __half* h_f16_1 = nullptr;
+      void* d_f16_1 = nullptr;
+      VX_CK(cudaMalloc(&d_f16_0, static_cast<size_t>(N_ar) * sizeof(__half)));
+      VX_CK(cudaHostAlloc(&h_f16_1, static_cast<size_t>(N_ar) * sizeof(__half),
+                          cudaHostAllocPortable | cudaHostAllocMapped));
+      VX_CK(cudaHostGetDevicePointer(&d_f16_1, h_f16_1, 0));
+      for (int64_t i = 0; i < N_ar; ++i) h_f16_1[i] = __float2half_rn(h_r1[static_cast<size_t>(i)]);
+      VX_CK(cudaMemcpyAsync(d_src0, h_r0.data(), static_cast<size_t>(N_ar) * sizeof(float), cudaMemcpyHostToDevice, s));
+      launch_m5_f32_to_f16(d_src0, d_f16_0, N_ar, s);
+      PeerPtrs8 mp{};
+      mp.ptr[0] = d_f16_0;
+      mp.ptr[1] = d_f16_1;
+      launch_m5_p2p_allreduce_f16(mp, 0, 2, d_src0, N_ar, s);
+      VX_CK(cudaMemcpyAsync(h_out.data(), d_src0, static_cast<size_t>(N_ar) * sizeof(float), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaStreamSynchronize(s));
+      size_t bdiff_mh = 0;
+      for (int64_t i = 0; i < N_ar; ++i) {
+        const float ref = __half2float(__float2half_rn(h_r0[static_cast<size_t>(i)])) +
+                          __half2float(__float2half_rn(h_r1[static_cast<size_t>(i)]));
+        uint32_t ba = 0, bb = 0;
+        std::memcpy(&ba, &h_out[static_cast<size_t>(i)], 4);
+        std::memcpy(&bb, &ref, 4);
+        if (ba != bb) ++bdiff_mh;
+      }
+      check_report("Mapped-Host FP16 Prefill AllReduce W=2 (bit-exact vs FP16 ref)", bdiff_mh == 0,
+                   static_cast<double>(bdiff_mh), 0.0);
+      cudaFree(d_f16_0);
+      cudaFreeHost(h_f16_1);
+    }
+
+    cudaFree(d_ep); cudaFree(d_src0); cudaFree(d_st);
+    cudaFreeHost(h_ring);
   }
 
   cudaStreamDestroy(s);

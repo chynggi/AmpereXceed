@@ -106,10 +106,10 @@ struct LogitShapeRow {
   }
 };
 
-// Tri-state parser for VX_M5_P2P (auto | 0 | 1).
+// Tri-state parser for Mistral 5 env policies (auto | 0 | 1).
 enum class M5P2pPolicy : uint8_t { Auto = 0, ForceOff = 1, ForceOn = 2 };
 
-inline M5P2pPolicy parse_m5_p2p_env(const char* raw) {
+inline M5P2pPolicy parse_m5_tri_env(const char* raw, const char* var_name) {
   if (!raw) return M5P2pPolicy::Auto;
   std::string_view sv(raw);
   while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
@@ -125,7 +125,23 @@ inline M5P2pPolicy parse_m5_p2p_env(const char* raw) {
   if (low == "auto") return M5P2pPolicy::Auto;
   if (low == "0" || low == "off" || low == "false" || low == "no") return M5P2pPolicy::ForceOff;
   if (low == "1" || low == "on" || low == "true" || low == "yes") return M5P2pPolicy::ForceOn;
-  fail("mistral5: invalid VX_M5_P2P='{}' (expected auto, 0, or 1)", raw);
+  fail("mistral5: invalid {}='{}' (expected auto, 0, or 1)", var_name, raw);
+}
+
+inline M5P2pPolicy parse_m5_p2p_env(const char* raw) { return parse_m5_tri_env(raw, "VX_M5_P2P"); }
+
+inline M5P2pPolicy parse_m5_ll8_f16_env(const char* raw) { return parse_m5_tri_env(raw, "VX_M5_LL8_F16"); }
+
+// Resolves whether multi-GPU LL8 AllReduce uses FP16 wire packing (LL128-F16 on PCIe host rings, FP16 LL8 on P2P).
+inline bool m5_resolve_ll8_f16(M5P2pPolicy policy, bool ll8_is_host, bool det_mode) {
+  if (det_mode) return false;
+  return (policy == M5P2pPolicy::ForceOn) || (policy == M5P2pPolicy::Auto && ll8_is_host);
+}
+
+// Resolves whether PCIe / non-P2P multi-GPU AllReduce enables zero-sync mapped-host FP16 buffers.
+// Honors VX_M5_LL8=0 (ll8_want=false) so VX_M5_P2P=0 + VX_M5_LL8=0 strictly falls back to host-pinned FP32 AllReduce.
+inline bool m5_resolve_mapped_host_ar_f16(int world, bool ll8_want, bool p2p_all, bool det_mode) {
+  return (world > 1) && ll8_want && !p2p_all && !det_mode;
 }
 
 // Host-side bit-exact equivalent of GPU m5_apply_logit_penalties + m5_argmax + m5_logits_topk.

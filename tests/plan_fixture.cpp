@@ -8077,6 +8077,31 @@ int main(int argc, char** argv) {
         expect_throws([&] { (void)vx::mistral5::parse_m5_p2p_env("bogus"); },
                       "PASS 59: parse_m5_p2p_env rejects invalid token");
 
+        // Tri-state VX_M5_LL8_F16 parser + PCIe mapped-host FP16 AllReduce policy (PR #45 P1 regression)
+        check(vx::mistral5::parse_m5_ll8_f16_env(nullptr) == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_ll8_f16_env("") == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_ll8_f16_env("auto") == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_ll8_f16_env(" AUTO ") == vx::mistral5::M5P2pPolicy::Auto &&
+                  vx::mistral5::parse_m5_ll8_f16_env("0") == vx::mistral5::M5P2pPolicy::ForceOff &&
+                  vx::mistral5::parse_m5_ll8_f16_env("off") == vx::mistral5::M5P2pPolicy::ForceOff &&
+                  vx::mistral5::parse_m5_ll8_f16_env("1") == vx::mistral5::M5P2pPolicy::ForceOn &&
+                  vx::mistral5::parse_m5_ll8_f16_env("on") == vx::mistral5::M5P2pPolicy::ForceOn,
+              "PASS 59: parse_m5_ll8_f16_env tri-state distinguishes auto, 0/off, and 1/on");
+        expect_throws([&] { (void)vx::mistral5::parse_m5_ll8_f16_env("bogus"); },
+                      "PASS 59: parse_m5_ll8_f16_env rejects invalid token");
+        check(vx::mistral5::m5_resolve_ll8_f16(vx::mistral5::M5P2pPolicy::Auto, /*ll8_is_host=*/true, /*det=*/false) &&
+                  !vx::mistral5::m5_resolve_ll8_f16(vx::mistral5::M5P2pPolicy::Auto, /*ll8_is_host=*/false, /*det=*/false) &&
+                  !vx::mistral5::m5_resolve_ll8_f16(vx::mistral5::M5P2pPolicy::ForceOff, /*ll8_is_host=*/true, /*det=*/false) &&
+                  vx::mistral5::m5_resolve_ll8_f16(vx::mistral5::M5P2pPolicy::ForceOn, /*ll8_is_host=*/false, /*det=*/false) &&
+                  !vx::mistral5::m5_resolve_ll8_f16(vx::mistral5::M5P2pPolicy::ForceOn, /*ll8_is_host=*/true, /*det=*/true),
+              "PASS 59: m5_resolve_ll8_f16 auto-enables PCIe host ring only and stays FP32 in det_mode");
+        check(vx::mistral5::m5_resolve_mapped_host_ar_f16(/*W=*/2, /*ll8_want=*/true, /*p2p_all=*/false, /*det=*/false) &&
+                  !vx::mistral5::m5_resolve_mapped_host_ar_f16(/*W=*/2, /*ll8_want=*/false, /*p2p_all=*/false, /*det=*/false) &&
+                  !vx::mistral5::m5_resolve_mapped_host_ar_f16(/*W=*/2, /*ll8_want=*/true, /*p2p_all=*/true, /*det=*/false) &&
+                  !vx::mistral5::m5_resolve_mapped_host_ar_f16(/*W=*/2, /*ll8_want=*/true, /*p2p_all=*/false, /*det=*/true) &&
+                  !vx::mistral5::m5_resolve_mapped_host_ar_f16(/*W=*/1, /*ll8_want=*/true, /*p2p_all=*/false, /*det=*/false),
+              "PASS 59: m5_resolve_mapped_host_ar_f16 honors VX_M5_LL8=0 FP32 fallback, P2P, and det_mode");
+
         // Mixed-batch host fallback shape + Top-K recovery (grammar mask, penalties, ties, NaN/Inf, all-masked -1)
         {
           const std::vector<float> lg = {
