@@ -234,6 +234,17 @@ std::array<uint32_t, 256> byte_alphabet() {
   return a;
 }
 
+const std::array<int16_t, 512>& byte_alphabet_inverse() {
+  static const std::array<int16_t, 512> inv = [] {
+    const auto a = byte_alphabet();
+    std::array<int16_t, 512> t{};
+    t.fill(-1);
+    for (uint32_t b = 0; b < 256; ++b) t[a[b]] = static_cast<int16_t>(b);
+    return t;
+  }();
+  return inv;
+}
+
 // ---------------------------------------------------------------- merges
 // (left id, right id) -> (rank, merged id), open addressing: the BPE inner loop's only lookup.
 class MergeMap {
@@ -779,10 +790,7 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
     if (!m.ids.emplace(d.tokens[i], static_cast<int32_t>(i)).second) fail("tokenizer: duplicate token {} '{}'", i, d.tokens[i]);
 
   const auto alphabet = byte_alphabet();
-  std::array<int16_t, 512> to_byte;  // alphabet code point (< 0x144) -> byte
-  to_byte.fill(-1);
   for (uint32_t b = 0; b < 256; ++b) {
-    to_byte[alphabet[b]] = static_cast<int16_t>(b);
     std::string ch;
     append_utf8(ch, alphabet[b]);
     m.byte_bpe[b] = ch;
@@ -809,25 +817,7 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
   // token bytes: specials are their literal text; others undo the byte alphabet (a character outside it is kept as text)
   m.bytes.resize(n);
   for (size_t i = 0; i < n; ++i) {
-    const std::string& t = d.tokens[i];
-    if (d.types[i] == kTokControl || d.types[i] == kTokUserDefined) {
-      m.bytes[i] = t;
-      continue;
-    }
-    std::string& b = m.bytes[i];
-    const auto* p = reinterpret_cast<const unsigned char*>(t.data());
-    for (size_t k = 0; k < t.size();) {
-      uint32_t cp = 0;
-      size_t sub = 1;
-      bool cut = false;
-      const size_t len = utf8_next(p + k, t.size() - k, cp, sub, cut);
-      if (len && cp < to_byte.size() && to_byte[cp] >= 0) {
-        b += static_cast<char>(to_byte[cp]);
-      } else {
-        b.append(t, k, len ? len : 1);
-      }
-      k += len ? len : 1;
-    }
+    m.bytes[i] = decode_token_bytes(d.tokens[i], d.types[i]);
   }
 
   for (size_t i = 0; i < n; ++i) {
@@ -844,6 +834,29 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
 }
 
 Tokenizer::~Tokenizer() = default;
+
+std::string decode_token_bytes(std::string_view token, int32_t token_type) {
+  if (token_type == kTokControl || token_type == kTokUserDefined) {
+    return std::string(token);
+  }
+  const auto& to_byte = byte_alphabet_inverse();
+  std::string out;
+  out.reserve(token.size());
+  const auto* p = reinterpret_cast<const unsigned char*>(token.data());
+  for (size_t k = 0; k < token.size();) {
+    uint32_t cp = 0;
+    size_t sub = 1;
+    bool cut = false;
+    const size_t len = utf8_next(p + k, token.size() - k, cp, sub, cut);
+    if (len && cp < to_byte.size() && to_byte[cp] >= 0) {
+      out += static_cast<char>(to_byte[cp]);
+    } else {
+      out.append(token.data() + k, len ? len : 1);
+    }
+    k += len ? len : 1;
+  }
+  return out;
+}
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text, bool parse_special) const {
   const Impl& m = *impl_;

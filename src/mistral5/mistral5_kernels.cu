@@ -1768,7 +1768,7 @@ __global__ void __launch_bounds__(256) m5_gdp_conv_decode_kernel(
 
 __global__ void __launch_bounds__(256) m5_gdp_conv_verify_kernel(
     const float* __restrict__ qkv_in, const float* __restrict__ conv_w,
-    const float* __restrict__ conv_pool, float* __restrict__ conv_ver_pool,
+    const float* __restrict__ conv_pool, float* __restrict__ qkv_ver_pool,
     const int32_t* __restrict__ chain_slots, const int32_t* __restrict__ chain_offs,
     const int32_t* __restrict__ chain_lens, int n_chains, int max_chain_len,
     int n_gdp, int gdp_l, int conv_C, float* __restrict__ qkv_out) {
@@ -1788,12 +1788,37 @@ __global__ void __launch_bounds__(256) m5_gdp_conv_verify_kernel(
     h0 = h1;
     h1 = h2;
     h2 = x;
-    float* vdst = conv_ver_pool +
-                  ((static_cast<int64_t>(ci) * max_chain_len + t) * n_gdp + gdp_l) * 3 * conv_C;
-    vdst[c] = h0;
-    vdst[conv_C + c] = h1;
-    vdst[2 * conv_C + c] = h2;
+    qkv_ver_pool[((static_cast<int64_t>(ci) * max_chain_len + t) * n_gdp + gdp_l) * conv_C + c] = x;
   }
+}
+
+__global__ void __launch_bounds__(256) m5_gdp_conv_commit_kernel(
+    float* __restrict__ conv_pool, const float* __restrict__ qkv_ver_pool,
+    int slot, int ci, int n_acc, int max_chain_len, int n_gdp, int conv_C) {
+  const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  const int gdp_l = static_cast<int>(blockIdx.y);
+  if (c >= conv_C || gdp_l >= n_gdp || n_acc <= 0) return;
+  float* hist = conv_pool + (static_cast<int64_t>(slot) * n_gdp + gdp_l) * 3 * conv_C;
+  auto qv = [&](int t) -> float {
+    return qkv_ver_pool[((static_cast<int64_t>(ci) * max_chain_len + t) * n_gdp + gdp_l) * conv_C + c];
+  };
+  float nh0, nh1, nh2;
+  if (n_acc >= 3) {
+    nh0 = qv(n_acc - 3);
+    nh1 = qv(n_acc - 2);
+    nh2 = qv(n_acc - 1);
+  } else if (n_acc == 2) {
+    nh0 = hist[2 * conv_C + c];
+    nh1 = qv(0);
+    nh2 = qv(1);
+  } else {
+    nh0 = hist[conv_C + c];
+    nh1 = hist[2 * conv_C + c];
+    nh2 = qv(0);
+  }
+  hist[c] = nh0;
+  hist[conv_C + c] = nh1;
+  hist[2 * conv_C + c] = nh2;
 }
 
 // Time-parallel GDP conv1d+SiLU prefill (dim3((conv_C+255)/256, (T+7)/8) = 2176 CTAs vs 17 CTAs -> 15x faster!).
@@ -1921,9 +1946,11 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_dvsplit_kernel(
     S_val.x *= dec; S_val.y *= dec; S_val.z *= dec; S_val.w *= dec;
 
     const float* bp = b_in + static_cast<int64_t>(row) * H_l * 3 + h * 3;
+    float betas[3];
 #pragma unroll
     for (int p = 0; p < 3; ++p) {
       const float beta = m5_sigmoid(__ldg(bp + p));
+      betas[p] = beta;
       const float4 kv = *reinterpret_cast<const float4*>(k_sm[p] + lane * 4);
       const float dot = m5_warp_sum(S_val.x * kv.x + S_val.y * kv.y + S_val.z * kv.z + S_val.w * kv.w);
       const float delta = beta * (v_sm[p][warp] - dot);
@@ -1939,10 +1966,27 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_dvsplit_kernel(
       u_out[static_cast<int64_t>(row) * H_l * 64 + h * 64 + dv] = o * m5_silu(z_sm[warp]);
     }
 
+    // Record compact 580-float replay entry (14.2x smaller than full 64x128 S snapshot!)
     if (S_ver_pool != nullptr) {
-      float* S_v = S_ver_pool +
-                   (((static_cast<int64_t>(ci) * max_chain_len + t) * n_gdp + gdp_l) * H_l + h) * kHeadElems;
-      *reinterpret_cast<float4*>(S_v + dv * 128 + lane * 4) = S_val;
+      float* rp = S_ver_pool +
+                  (((static_cast<int64_t>(ci) * max_chain_len + t) * n_gdp + gdp_l) * H_l + h) * kGdpReplayFloats;
+      if (dv_blk == 0) {
+        if (tid < 128) {
+          rp[tid] = k_sm[0][tid];
+          rp[128 + tid] = k_sm[1][tid];
+          rp[256 + tid] = k_sm[2][tid];
+        } else if (tid == 128) {
+          rp[576] = dec;
+          rp[577] = betas[0];
+          rp[578] = betas[1];
+          rp[579] = betas[2];
+        }
+      }
+      if (tid < 8) {
+        rp[384 + dv0 + tid] = v_sm[0][tid];
+        rp[448 + dv0 + tid] = v_sm[1][tid];
+        rp[512 + dv0 + tid] = v_sm[2][tid];
+      }
     }
     if (t + 1 < len) __syncthreads();
   }
@@ -1950,6 +1994,66 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_dvsplit_kernel(
   if (write_live) {
     *reinterpret_cast<float4*>(S_live + dv * 128 + lane * 4) = S_val;
   }
+}
+
+// Single-launch bit-exact GDP state replay commit across all n_gdp layers (replaces 96-384 MB d_gdp_S_ver!).
+// Grid: (H_l, 8, n_gdp), Block: 256.
+__global__ void __launch_bounds__(256) m5_gdp_commit_replay_kernel(
+    float* __restrict__ S_live_pool, const float* __restrict__ ver_replay_pool,
+    int slot, int ci, int n_acc, int max_chain_len, int n_gdp, int H_l) {
+  __shared__ alignas(16) float k_sm[3][128];
+  __shared__ float v_sm[3][8];
+  __shared__ float sc_sm[4];  // dec, beta[0..2]
+
+  const int h = static_cast<int>(blockIdx.x);
+  const int dv_blk = static_cast<int>(blockIdx.y);
+  const int gdp_l = static_cast<int>(blockIdx.z);
+  if (h >= H_l || dv_blk >= 8 || gdp_l >= n_gdp || n_acc <= 0) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int dv0 = dv_blk * 8;
+  const int dv = dv0 + warp;
+  constexpr int64_t kHeadElems = 64 * 128;
+
+  float* S_live = S_live_pool + ((static_cast<int64_t>(slot) * n_gdp + gdp_l) * H_l + h) * kHeadElems;
+  float4 S_val = *reinterpret_cast<const float4*>(S_live + dv * 128 + lane * 4);
+
+  for (int t = 0; t < n_acc; ++t) {
+    const float* rp = ver_replay_pool +
+                      (((static_cast<int64_t>(ci) * max_chain_len + t) * n_gdp + gdp_l) * H_l + h) * kGdpReplayFloats;
+    if (tid < 128) {
+      k_sm[0][tid] = __ldg(rp + tid);
+      k_sm[1][tid] = __ldg(rp + 128 + tid);
+      k_sm[2][tid] = __ldg(rp + 256 + tid);
+    } else if (tid < 136) {
+      const int u = tid - 128;
+      v_sm[0][u] = __ldg(rp + 384 + dv0 + u);
+      v_sm[1][u] = __ldg(rp + 448 + dv0 + u);
+      v_sm[2][u] = __ldg(rp + 512 + dv0 + u);
+    } else if (tid < 140) {
+      sc_sm[tid - 136] = __ldg(rp + 576 + (tid - 136));
+    }
+    __syncthreads();
+
+    const float dec = sc_sm[0];
+    S_val.x *= dec; S_val.y *= dec; S_val.z *= dec; S_val.w *= dec;
+#pragma unroll
+    for (int p = 0; p < 3; ++p) {
+      const float beta = sc_sm[1 + p];
+      const float4 kv = *reinterpret_cast<const float4*>(k_sm[p] + lane * 4);
+      const float dot = m5_warp_sum(S_val.x * kv.x + S_val.y * kv.y + S_val.z * kv.z + S_val.w * kv.w);
+      const float delta = beta * (v_sm[p][warp] - dot);
+      S_val.x = fmaf(delta, kv.x, S_val.x);
+      S_val.y = fmaf(delta, kv.y, S_val.y);
+      S_val.z = fmaf(delta, kv.z, S_val.z);
+      S_val.w = fmaf(delta, kv.w, S_val.w);
+    }
+    if (t + 1 < n_acc) __syncthreads();
+  }
+
+  *reinterpret_cast<float4*>(S_live + dv * 128 + lane * 4) = S_val;
 }
 
 // ---- Fused Register-Resident GDP Chain Kernel (Exact Sequential Prefill fallback) ----
@@ -2053,9 +2157,11 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_fused_kernel(
 
     // 3 Householder delta-rule updates p = 0, 1, 2 in registers!
     const float* bp = b_in + static_cast<int64_t>(row) * H_l * 3 + h * 3;
+    float betas[3];
 #pragma unroll
     for (int p = 0; p < 3; ++p) {
       const float beta = m5_sigmoid(bp[p]);
+      betas[p] = beta;
       const float4 kv = *reinterpret_cast<const float4*>(k_sm[p] + lane * 4);
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
@@ -2090,14 +2196,24 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_fused_kernel(
       u_out[static_cast<int64_t>(row) * H_l * 64 + h * 64 + tid] = u_sm[tid] * inv_u * norm_h[tid];
     }
 
-    // Save intermediate verify snapshot if requested.
+    // Record compact 580-float replay entry if requested.
     if (S_ver_pool != nullptr) {
-      float* S_v = S_ver_pool +
-                   (((static_cast<int64_t>(ci) * max_chain_len + t) * n_gdp + gdp_l) * H_l + h) * kHeadElems;
-#pragma unroll
-      for (int r = 0; r < 8; ++r) {
-        const int dv = warp * 8 + r;
-        *reinterpret_cast<float4*>(S_v + dv * 128 + lane * 4) = S_reg[r];
+      float* rp = S_ver_pool +
+                  (((static_cast<int64_t>(ci) * max_chain_len + t) * n_gdp + gdp_l) * H_l + h) * kGdpReplayFloats;
+      if (tid < 128) {
+        rp[tid] = k_sm[0][tid];
+        rp[128 + tid] = k_sm[1][tid];
+        rp[256 + tid] = k_sm[2][tid];
+      } else if (tid < 192) {
+        const int u = tid - 128;
+        rp[384 + u] = v_sm[0][u];
+        rp[448 + u] = v_sm[1][u];
+        rp[512 + u] = v_sm[2][u];
+      } else if (tid == 192) {
+        rp[576] = dec;
+        rp[577] = betas[0];
+        rp[578] = betas[1];
+        rp[579] = betas[2];
       }
     }
     __syncthreads();
@@ -4612,6 +4728,7 @@ __global__ void __launch_bounds__(256) m5_argmax_kernel(
 __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
     const float* __restrict__ logits, int R, int V_local, int v0, int K_req,
     const uint32_t* __restrict__ mask_words, int mask_stride_words,
+    const int32_t* __restrict__ id_map,
     float* __restrict__ topk_vals_out, int32_t* __restrict__ topk_ids_out,
     int32_t* __restrict__ topk_cnt_out) {
   __shared__ uint32_t hist[2048];
@@ -4630,12 +4747,14 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
   const uint32_t* mrow = mask_words ? (mask_words + static_cast<int64_t>(r) * mask_stride_words) : nullptr;
   float* out_v = topk_vals_out + static_cast<int64_t>(r) * K_req;
   int32_t* out_i = topk_ids_out + static_cast<int64_t>(r) * K_req;
+  auto row_gid = [&](int idx) -> int { return id_map ? __ldg(id_map + idx) : (v0 + idx); };
+  auto row_allowed = [&](int gid) -> bool { return (gid >= 0) && m5_tok_allowed(mrow, gid); };
 
   for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
   __syncthreads();
   uint32_t my_valid = 0u;
   for (int i = tid; i < V_local; i += 256) {
-    if (!m5_tok_allowed(mrow, v0 + i)) continue;
+    if (!row_allowed(row_gid(i))) continue;
     const float v = __ldg(row + i);
     if (isfinite(v)) {
       ++my_valid;
@@ -4665,10 +4784,14 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
     for (int base = 0; base < V_local; base += 256) {
       const int i = base + tid;
       float v = 0.0f;
+      int32_t gid = -1;
       bool ok = false;
-      if (i < V_local && m5_tok_allowed(mrow, v0 + i)) {
-        v = __ldg(row + i);
-        ok = isfinite(v);
+      if (i < V_local) {
+        gid = row_gid(i);
+        if (row_allowed(gid)) {
+          v = __ldg(row + i);
+          ok = isfinite(v);
+        }
       }
       if (!__syncthreads_or(ok ? 1 : 0)) continue;
       const unsigned mask = __ballot_sync(0xffffffffu, ok);
@@ -4679,7 +4802,7 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
       const int dst = sh_out_cnt + w_off + __popc(mask & ((1u << lane) - 1u));
       if (ok && dst < K_req) {
         out_v[dst] = v;
-        out_i[dst] = v0 + i;
+        out_i[dst] = gid;
       }
       __syncthreads();
       if (tid == 0) {
@@ -4699,7 +4822,7 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
   for (int i = tid; i < 2048; i += 256) hist[i] = 0u;
   __syncthreads();
   for (int i = tid; i < V_local; i += 256) {
-    if (!m5_tok_allowed(mrow, v0 + i)) continue;
+    if (!row_allowed(row_gid(i))) continue;
     const float v = __ldg(row + i);
     if (isfinite(v)) {
       const uint32_t k = float_to_ordered_u32(v);
@@ -4713,7 +4836,7 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
   for (int i = tid; i < 1024; i += 256) hist[i] = 0u;
   __syncthreads();
   for (int i = tid; i < V_local; i += 256) {
-    if (!m5_tok_allowed(mrow, v0 + i)) continue;
+    if (!row_allowed(row_gid(i))) continue;
     const float v = __ldg(row + i);
     if (isfinite(v)) {
       const uint32_t k = float_to_ordered_u32(v);
@@ -4735,10 +4858,14 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
   for (int base = 0; base < V_local; base += 256) {
     const int i = base + tid;
     float v = 0.0f;
+    int32_t gid = -1;
     bool gt = false;
-    if (i < V_local && m5_tok_allowed(mrow, v0 + i)) {
-      v = __ldg(row + i);
-      gt = isfinite(v) && (float_to_ordered_u32(v) > thresh);
+    if (i < V_local) {
+      gid = row_gid(i);
+      if (row_allowed(gid)) {
+        v = __ldg(row + i);
+        gt = isfinite(v) && (float_to_ordered_u32(v) > thresh);
+      }
     }
     if (!__syncthreads_or(gt ? 1 : 0)) continue;
     const unsigned mask = __ballot_sync(0xffffffffu, gt);
@@ -4749,7 +4876,7 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
     const int dst = sh_out_cnt + w_off + __popc(mask & ((1u << lane) - 1u));
     if (gt && dst < K_req) {
       out_v[dst] = v;
-      out_i[dst] = v0 + i;
+      out_i[dst] = gid;
     }
     __syncthreads();
     if (tid == 0) {
@@ -4764,10 +4891,14 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
     if (sh_eq_cnt >= need_eq) break;
     const int i = base + tid;
     float v = 0.0f;
+    int32_t gid = -1;
     bool eq = false;
-    if (i < V_local && m5_tok_allowed(mrow, v0 + i)) {
-      v = __ldg(row + i);
-      eq = isfinite(v) && (float_to_ordered_u32(v) == thresh);
+    if (i < V_local) {
+      gid = row_gid(i);
+      if (row_allowed(gid)) {
+        v = __ldg(row + i);
+        eq = isfinite(v) && (float_to_ordered_u32(v) == thresh);
+      }
     }
     if (!__syncthreads_or(eq ? 1 : 0)) continue;
     const unsigned mask = __ballot_sync(0xffffffffu, eq);
@@ -4780,7 +4911,7 @@ __global__ void __launch_bounds__(256) m5_logits_topk_kernel(
       const int dst = sh_out_cnt + eq_idx;
       if (dst < K_req) {
         out_v[dst] = v;
-        out_i[dst] = v0 + i;
+        out_i[dst] = gid;
       }
     }
     __syncthreads();
@@ -5566,15 +5697,24 @@ void launch_m5_gdp_conv_decode(const float* qkv_in, const float* conv_w, float* 
 }
 
 void launch_m5_gdp_conv_verify(const float* qkv_in, const float* conv_w,
-                               const float* conv_state_pool, float* conv_ver_pool,
+                               const float* conv_state_pool, float* qkv_ver_pool,
                                const int32_t* chain_slots, const int32_t* chain_offs,
                                const int32_t* chain_lens, int n_chains, int max_chain_len,
                                int n_gdp_layers, int gdp_l, int conv_C, float* qkv_out,
                                cudaStream_t s) {
   const dim3 grid(static_cast<unsigned>((conv_C + 255) >> 8), static_cast<unsigned>(n_chains));
   m5_gdp_conv_verify_kernel<<<grid, 256, 0, s>>>(
-      qkv_in, conv_w, conv_state_pool, conv_ver_pool, chain_slots, chain_offs, chain_lens,
+      qkv_in, conv_w, conv_state_pool, qkv_ver_pool, chain_slots, chain_offs, chain_lens,
       n_chains, max_chain_len, n_gdp_layers, gdp_l, conv_C, qkv_out);
+}
+
+void launch_m5_gdp_conv_commit(float* conv_state_pool, const float* qkv_ver_pool,
+                               int slot, int ci, int n_acc, int max_chain_len,
+                               int n_gdp_layers, int conv_C, cudaStream_t s) {
+  if (n_acc <= 0 || n_gdp_layers <= 0 || conv_C <= 0) return;
+  const dim3 grid(static_cast<unsigned>((conv_C + 255) >> 8), static_cast<unsigned>(n_gdp_layers));
+  m5_gdp_conv_commit_kernel<<<grid, 256, 0, s>>>(
+      conv_state_pool, qkv_ver_pool, slot, ci, n_acc, max_chain_len, n_gdp_layers, conv_C);
 }
 
 void launch_m5_gdp_conv_prefill(const float* qkv_in, const float* conv_w, float* conv_state_slot,
@@ -5591,7 +5731,7 @@ void launch_m5_gdp_chain_fused(const float* qkv_conv, const float* z_in,
                                const float* a_in, const float* b_in,
                                const float* ssm_a, const float* dt_bias, const float* ssm_norm,
                                float rms_eps, float decay_min, int H_l,
-                               float* S_live_pool, float* S_ver_pool,
+                               float* S_live_pool, float* ver_replay_pool,
                                const int32_t* chain_slots, const int32_t* chain_offs,
                                const int32_t* chain_lens, int n_chains, int max_chain_len,
                                int n_gdp_layers, int gdp_l, bool write_live,
@@ -5601,7 +5741,7 @@ void launch_m5_gdp_chain_fused(const float* qkv_conv, const float* z_in,
     const dim3 grid(static_cast<unsigned>(H_l), 8u, static_cast<unsigned>(n_chains));
     m5_gdp_chain_dvsplit_kernel<<<grid, 256, 0, s>>>(
         qkv_conv, z_in, a_in, b_in, ssm_a, dt_bias, decay_min, H_l,
-        S_live_pool, S_ver_pool, chain_slots, chain_offs, chain_lens, n_chains, max_chain_len,
+        S_live_pool, ver_replay_pool, chain_slots, chain_offs, chain_lens, n_chains, max_chain_len,
         n_gdp_layers, gdp_l, write_live, u_out);
     const int norm_blocks = (R_total * H_l + 7) >> 3;
     m5_gdp_rms_norm_kernel<<<norm_blocks, 256, 0, s>>>(u_out, ssm_norm, rms_eps, R_total, H_l);
@@ -5611,8 +5751,17 @@ void launch_m5_gdp_chain_fused(const float* qkv_conv, const float* z_in,
   const dim3 grid(static_cast<unsigned>(H_l), static_cast<unsigned>(n_chains));
   m5_gdp_chain_fused_kernel<<<grid, 256, 0, s>>>(
       qkv_conv, z_in, a_in, b_in, ssm_a, dt_bias, ssm_norm, rms_eps, decay_min, H_l,
-      S_live_pool, S_ver_pool, chain_slots, chain_offs, chain_lens, n_chains, max_chain_len,
+      S_live_pool, ver_replay_pool, chain_slots, chain_offs, chain_lens, n_chains, max_chain_len,
       n_gdp_layers, gdp_l, write_live, u_out);
+}
+
+void launch_m5_gdp_commit_replay(float* S_live_pool, const float* ver_replay_pool,
+                                 int slot, int ci, int n_acc, int max_chain_len,
+                                 int n_gdp_layers, int H_l, cudaStream_t s) {
+  if (n_acc <= 0 || n_gdp_layers <= 0 || H_l <= 0) return;
+  const dim3 grid(static_cast<unsigned>(H_l), 8u, static_cast<unsigned>(n_gdp_layers));
+  m5_gdp_commit_replay_kernel<<<grid, 256, 0, s>>>(
+      S_live_pool, ver_replay_pool, slot, ci, n_acc, max_chain_len, n_gdp_layers, H_l);
 }
 
 size_t m5_gdp_wy_workspace_floats(int T, int H_l) {
@@ -5688,7 +5837,8 @@ void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* 
                           int max_kv_len, KvMode kv_mode,
                           float* split_scratch, float* attn_out, cudaStream_t s,
                           int fixed_splits,
-                          const void* kv_k_scale_pool, const void* kv_v_scale_pool) {
+                          const void* kv_k_scale_pool, const void* kv_v_scale_pool,
+                          size_t split_scratch_slots) {
   if (Q_l > 32) {
     fail("mistral5: unsupported local MQA head count Q_l={} (max 32)", Q_l);
   }
@@ -5699,8 +5849,15 @@ void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* 
     fail("mistral5: launch_m5_mqa_decode missing scale pool for kv_mode={}", kv_mode_name(kv_mode));
   }
   const int eff_max = (sparse_idx && max_kv_len > topk) ? topk : max_kv_len;
-  const int n_splits = (fixed_splits > 0) ? std::clamp(fixed_splits, 1, 16)
-                                          : std::clamp((eff_max + 255) / 256, 1, 16);
+  int n_splits = (fixed_splits > 0) ? std::clamp(fixed_splits, 1, 16)
+                                    : std::clamp((eff_max + 255) / 256, 1, 16);
+  if (split_scratch_slots > 0) {
+    if (static_cast<size_t>(R) > split_scratch_slots) {
+      fail("mistral5: launch_m5_mqa_decode R={} exceeds split_scratch_slots={}", R, split_scratch_slots);
+    }
+    const int max_sp = static_cast<int>(std::min<size_t>(16ULL, split_scratch_slots / static_cast<size_t>(R)));
+    if (n_splits > max_sp) n_splits = std::max(1, max_sp);
+  }
   const dim3 sp_grid(static_cast<unsigned>(n_splits), static_cast<unsigned>(R));
   m5_mqa_decode_split_kernel<<<sp_grid, Q_l * 32, 0, s>>>(
       q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool, slot_ids, pos_ids, sparse_idx, topk,
@@ -6081,12 +6238,16 @@ void launch_m5_argmax(const float* logits, int R, int V_local, int v0,
 void launch_m5_logits_topk(const float* logits, int R, int V_local, int v0, int K_req,
                            const uint32_t* mask_words, int mask_stride_words,
                            float* topk_vals_out, int32_t* topk_ids_out, int32_t* topk_cnt_out,
-                           cudaStream_t s) {
-  if (R <= 0 || V_local <= 0 || K_req <= 0) return;
+                           cudaStream_t s, const int32_t* id_map) {
+  if (R <= 0 || K_req <= 0) return;
+  if (V_local <= 0) {
+    VX_CK(cudaMemsetAsync(topk_cnt_out, 0, static_cast<size_t>(R) * sizeof(int32_t), s));
+    return;
+  }
   if (K_req > 128) fail("mistral5: launch_m5_logits_topk K_req={} exceeds max 128", K_req);
   const uint32_t* mw = (mask_words != nullptr && mask_stride_words > 0) ? mask_words : nullptr;
   m5_logits_topk_kernel<<<R, 256, 0, s>>>(
-      logits, R, V_local, v0, K_req, mw, mask_stride_words, topk_vals_out, topk_ids_out, topk_cnt_out);
+      logits, R, V_local, v0, K_req, mw, mask_stride_words, id_map, topk_vals_out, topk_ids_out, topk_cnt_out);
 }
 
 void launch_m5_stream_trace(const float* streams, int D, float* out7, cudaStream_t s) {
@@ -6400,6 +6561,96 @@ int run_synthetic_kcheck(int dev) {
     }
     const double rl2_s = std::sqrt(e2_s / std::max(r2_s, 1e-12));
     check_report("GDP WY m16n8k16 state S vs FP32 chain", ma_s < 2e-2 && rl2_s < 2e-3, ma_s, rl2_s);
+
+    // 2b. Bit-exact GDP compact replay commit + conv commit vs sequential decode across n_acc in {1, 2, 3, 7}
+    {
+      constexpr int n_gdp_t = 2;
+      constexpr int max_ch = 12;
+      constexpr int ch_len = 10;
+      constexpr int conv_C_t = H_l * 704;
+      const size_t s_tot = static_cast<size_t>(n_gdp_t) * H_l * 64 * 128;
+      const size_t c_tot = static_cast<size_t>(n_gdp_t) * 3 * conv_C_t;
+      std::vector<float> h_conv_w(conv_C_t * 4), h_conv0(c_tot), h_S_init(s_tot);
+      std::vector<float> h_qkv_in(static_cast<size_t>(ch_len) * conv_C_t);
+      for (auto& v : h_conv_w) v = lcg(rng) * 0.3f;
+      for (auto& v : h_conv0) v = lcg(rng) * 0.25f;
+      for (auto& v : h_S_init) v = lcg(rng) * 0.1f;
+      for (auto& v : h_qkv_in) v = lcg(rng) * 0.4f;
+
+      float *d_cw = nullptr, *d_qi = nullptr, *d_qc = nullptr;
+      float *d_c_ref = nullptr, *d_c_ver = nullptr, *d_qv = nullptr;
+      float *d_Sr = nullptr, *d_Sv = nullptr, *d_rp = nullptr, *d_ut = nullptr;
+      int32_t *d_s1 = nullptr, *d_o1 = nullptr, *d_l1 = nullptr;
+      VX_CK(cudaMalloc(&d_cw, h_conv_w.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_qi, h_qkv_in.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_qc, h_qkv_in.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_c_ref, c_tot * sizeof(float)));
+      VX_CK(cudaMalloc(&d_c_ver, c_tot * sizeof(float)));
+      VX_CK(cudaMalloc(&d_qv, static_cast<size_t>(max_ch) * n_gdp_t * conv_C_t * sizeof(float)));
+      VX_CK(cudaMalloc(&d_Sr, s_tot * sizeof(float)));
+      VX_CK(cudaMalloc(&d_Sv, s_tot * sizeof(float)));
+      VX_CK(cudaMalloc(&d_rp, static_cast<size_t>(max_ch) * n_gdp_t * H_l * kGdpReplayFloats * sizeof(float)));
+      VX_CK(cudaMalloc(&d_ut, static_cast<size_t>(ch_len) * H_l * 64 * sizeof(float)));
+      VX_CK(cudaMalloc(&d_s1, sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_o1, sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_l1, sizeof(int32_t)));
+      VX_CK(cudaMemcpyAsync(d_cw, h_conv_w.data(), h_conv_w.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_qi, h_qkv_in.data(), h_qkv_in.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+
+      const int test_acc[4] = {1, 2, 3, 7};
+      size_t s_bit_diffs = 0, c_bit_diffs = 0;
+      std::vector<uint32_t> sr_u(s_tot), sv_u(s_tot), cr_u(c_tot), cv_u(c_tot);
+      for (int n_acc : test_acc) {
+        VX_CK(cudaMemcpyAsync(d_c_ref, h_conv0.data(), c_tot * sizeof(float), cudaMemcpyHostToDevice, s));
+        VX_CK(cudaMemcpyAsync(d_c_ver, h_conv0.data(), c_tot * sizeof(float), cudaMemcpyHostToDevice, s));
+        VX_CK(cudaMemcpyAsync(d_Sr, h_S_init.data(), s_tot * sizeof(float), cudaMemcpyHostToDevice, s));
+        VX_CK(cudaMemcpyAsync(d_Sv, h_S_init.data(), s_tot * sizeof(float), cudaMemcpyHostToDevice, s));
+
+        // Reference: n_acc sequential decode steps across both GDP layers
+        const int32_t zero = 0, one = 1;
+        VX_CK(cudaMemcpyAsync(d_s1, &zero, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        VX_CK(cudaMemcpyAsync(d_o1, &zero, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        VX_CK(cudaMemcpyAsync(d_l1, &one, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        for (int gl = 0; gl < n_gdp_t; ++gl) {
+          for (int t = 0; t < n_acc; ++t) {
+            launch_m5_gdp_conv_decode(d_qi + static_cast<size_t>(t) * conv_C_t, d_cw, d_c_ref, d_s1,
+                                      n_gdp_t, gl, 1, conv_C_t, d_qc, s);
+            launch_m5_gdp_chain_fused(d_qc, d_z + static_cast<size_t>(t) * H_l * 64,
+                                      d_a + static_cast<size_t>(t) * H_l, d_b + static_cast<size_t>(t) * H_l * 3,
+                                      d_sa, d_dt, d_sn, 1e-5f, -5.0f, H_l,
+                                      d_Sr, nullptr, d_s1, d_o1, d_l1, 1, 1, n_gdp_t, gl, true, d_ut, s, 1);
+          }
+        }
+
+        // Candidate: 10-token verify + compact replay commit of n_acc tokens across both GDP layers
+        const int32_t cl_t = ch_len;
+        VX_CK(cudaMemcpyAsync(d_l1, &cl_t, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        for (int gl = 0; gl < n_gdp_t; ++gl) {
+          launch_m5_gdp_conv_verify(d_qi, d_cw, d_c_ver, d_qv, d_s1, d_o1, d_l1,
+                                    1, max_ch, n_gdp_t, gl, conv_C_t, d_qc, s);
+          launch_m5_gdp_chain_fused(d_qc, d_z, d_a, d_b, d_sa, d_dt, d_sn, 1e-5f, -5.0f, H_l,
+                                    d_Sv, d_rp, d_s1, d_o1, d_l1, 1, max_ch, n_gdp_t, gl, false, d_ut, s, ch_len);
+        }
+        launch_m5_gdp_commit_replay(d_Sv, d_rp, 0, 0, n_acc, max_ch, n_gdp_t, H_l, s);
+        launch_m5_gdp_conv_commit(d_c_ver, d_qv, 0, 0, n_acc, max_ch, n_gdp_t, conv_C_t, s);
+
+        VX_CK(cudaMemcpyAsync(sr_u.data(), d_Sr, s_tot * sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(sv_u.data(), d_Sv, s_tot * sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(cr_u.data(), d_c_ref, c_tot * sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(cv_u.data(), d_c_ver, c_tot * sizeof(uint32_t), cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaStreamSynchronize(s));
+        for (size_t i = 0; i < s_tot; ++i) if (sr_u[i] != sv_u[i]) ++s_bit_diffs;
+        for (size_t i = 0; i < c_tot; ++i) if (cr_u[i] != cv_u[i]) ++c_bit_diffs;
+      }
+      check_report("GDP compact replay & conv commit bit-exact (n_acc=1,2,3,7)",
+                   s_bit_diffs == 0 && c_bit_diffs == 0,
+                   static_cast<double>(s_bit_diffs), static_cast<double>(c_bit_diffs));
+
+      cudaFree(d_cw); cudaFree(d_qi); cudaFree(d_qc);
+      cudaFree(d_c_ref); cudaFree(d_c_ver); cudaFree(d_qv);
+      cudaFree(d_Sr); cudaFree(d_Sv); cudaFree(d_rp); cudaFree(d_ut);
+      cudaFree(d_s1); cudaFree(d_o1); cudaFree(d_l1);
+    }
 
     cudaFree(d_qkv); cudaFree(d_z); cudaFree(d_a); cudaFree(d_b);
     cudaFree(d_sa); cudaFree(d_dt); cudaFree(d_sn);

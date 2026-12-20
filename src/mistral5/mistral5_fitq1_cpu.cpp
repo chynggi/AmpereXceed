@@ -400,9 +400,10 @@ inline void load_tile_circular_avx2(const uint32_t* tile, uint32_t* tmp) {
   }
 }
 
-// Decode 2 consecutive rows (8 steps = 32 uint8 weights: row 2*r2 in low 128b, row 2*r2+1 in high 128b).
-template <int CODE>
-inline __m256i decode_tile_rowpair_avx2(const uint32_t* tile, const uint32_t* tmp, int r2) {
+// Decode 2 consecutive rows (8 steps = 32 uint8 weights: row 2*R2 in low 128b, row 2*R2+1 in high 128b).
+// Compile-time R2 eliminates all per-row-pair branches, shuffle selects, and address arithmetic in the hot inner loop!
+template <int CODE, int R2>
+inline __m256i decode_tile_rowpair_avx2(const uint32_t* tile, const uint32_t* tmp) {
   using T = CodeTraits<CODE>;
   __m256i state;
   if constexpr (T::kS == 8 && T::L == 32) {
@@ -412,48 +413,43 @@ inline __m256i decode_tile_rowpair_avx2(const uint32_t* tile, const uint32_t* tm
         7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
         11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11);
     __m128i raw;
-    if (r2 == 0) {
+    if constexpr (R2 == 0) {
       raw = _mm_setr_epi32(static_cast<int>(tile[15]), static_cast<int>(tile[0]), static_cast<int>(tile[1]), 0);
+    } else if constexpr (T::W == T::W_c && R2 == 7) {
+      raw = _mm_setr_epi32(static_cast<int>(tile[13]), static_cast<int>(tile[14]), static_cast<int>(tile[15]), 0);
     } else {
-      if constexpr (T::W == T::W_c) {
-        if (r2 == 7) {
-          raw = _mm_setr_epi32(static_cast<int>(tile[13]), static_cast<int>(tile[14]), static_cast<int>(tile[15]), 0);
-        } else {
-          raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + (r2 << 1) - 1));
-        }
-      } else {
-        raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + (r2 << 1) - 1));
-      }
+      raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + (R2 << 1) - 1));
     }
     state = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(raw), kShuf);
   } else if constexpr (T::kS == 6 && T::L == 24) {
     (void)tmp;
-    // Verified 64/64 exact 3-cycle direct-from-tile shuffle + shift for t3p5 (ZERO copy!)
-    const int k = r2 >> 1;
-    const int p = r2 & 1;
+    // Verified 64/64 exact 3-cycle direct-from-tile shuffle + shift for t3p5 (ZERO copy, ZERO branch!)
+    constexpr int k = R2 >> 1;
+    constexpr int p = R2 & 1;
     __m128i raw;
-    if (r2 == 0) {
+    if constexpr (R2 == 0) {
       raw = _mm_setr_epi32(static_cast<int>(tile[11]), static_cast<int>(tile[0]),
                            static_cast<int>(tile[1]), static_cast<int>(tile[2]));
-    } else if (r2 == 7) {
+    } else if constexpr (R2 == 7) {
       raw = _mm_setr_epi32(static_cast<int>(tile[9]), static_cast<int>(tile[10]),
                            static_cast<int>(tile[11]), static_cast<int>(tile[0]));
     } else {
       raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + 3 * k + p - 1));
     }
-    const __m256i kShufE = _mm256_setr_epi8(
-        7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
-        4, 5, 6, 7, 11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4);
-    const __m256i kShufO = _mm256_setr_epi8(
-        5, 6, 7, 0, 4, 5, 6, 7, 11, 4, 5, 6, 10, 11, 4, 5,
-        10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11, 15, 8, 9, 10);
+    const __m256i kShuf = p
+        ? _mm256_setr_epi8(
+              5, 6, 7, 0, 4, 5, 6, 7, 11, 4, 5, 6, 10, 11, 4, 5,
+              10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11, 15, 8, 9, 10)
+        : _mm256_setr_epi8(
+              7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
+              4, 5, 6, 7, 11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4);
     const __m256i kShift = _mm256_setr_epi32(2, 4, 6, 8, 2, 4, 6, 8);
-    const __m256i v = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(raw), p ? kShufO : kShufE);
+    const __m256i v = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(raw), kShuf);
     state = _mm256_and_si256(_mm256_srlv_epi32(v, kShift), _mm256_set1_epi32(0x00FFFFFF));
   } else {
     // kS == 10 (t2p5) or kS == 12 (t3): exact tmp[rb>>5] extraction for 8 steps
     alignas(32) uint32_t st_arr[8];
-    const int base_step = r2 << 3;
+    constexpr int base_step = R2 << 3;
     for (int s = 0; s < 8; ++s) {
       const int rb = (base_step + s + 1) * T::kS;
       const int w = rb >> 5;
@@ -478,22 +474,22 @@ inline __m256i decode_tile_rowpair_avx2(const uint32_t* tile, const uint32_t* tm
     const uint32_t* wf = tile + T::W_c;
     __m256i f;
     if constexpr (T::f_bits == 2) {
-      const __m128i lo = _mm_set1_epi32(static_cast<int>(wf[2 * r2]));
-      const __m128i hi = _mm_set1_epi32(static_cast<int>(wf[2 * r2 + 1]));
+      const __m128i lo = _mm_set1_epi32(static_cast<int>(wf[2 * R2]));
+      const __m128i hi = _mm_set1_epi32(static_cast<int>(wf[2 * R2 + 1]));
       const __m256i fw = _mm256_set_m128i(hi, lo);
       const __m256i sh = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
       f = _mm256_and_si256(_mm256_srlv_epi32(fw, sh), _mm256_set1_epi32(0x03030303));
     } else if constexpr (T::f_bits == 4) {
-      const __m128i v4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wf + 4 * r2));
+      const __m128i v4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wf + 4 * R2));
       const __m128i lo = _mm_unpacklo_epi32(v4, v4);
       const __m128i hi = _mm_unpackhi_epi32(v4, v4);
       const __m256i fw = _mm256_set_m128i(hi, lo);
       const __m256i sh = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4);
       f = _mm256_and_si256(_mm256_srlv_epi32(fw, sh), _mm256_set1_epi32(0x0F0F0F0F));
     } else {
-      const uint32_t w0 = wf[3 * r2];
-      const uint32_t w1 = wf[3 * r2 + 1];
-      const uint32_t w2 = wf[3 * r2 + 2];
+      const uint32_t w0 = wf[3 * R2];
+      const uint32_t w1 = wf[3 * R2 + 1];
+      const uint32_t w2 = wf[3 * R2 + 2];
       alignas(32) uint32_t fa[8] = {
           w0 & 0x07070707u,
           (w0 >> 3) & 0x07070707u,
@@ -526,9 +522,8 @@ inline __m256i decode_tile_rowpair_avx2(const uint32_t* tile, const uint32_t* tm
     }
 
     if constexpr (T::sc == 1 && T::delta == 4) {
-      // f <= 3 so f<<2 never bleeds across bytes; c <= 45, q <= 57
-      const __m256i f4 = _mm256_add_epi8(_mm256_add_epi8(f, f), _mm256_add_epi8(f, f));
-      return _mm256_add_epi8(c, f4);
+      // f <= 3 in every byte, so 16-bit << 2 never bleeds across bytes (1 inst instead of 3 add_epi8!)
+      return _mm256_add_epi8(c, _mm256_slli_epi16(f, 2));
     } else if constexpr (T::sc == 4 && T::delta == 7) {
       // c <= 45 -> 4*c <= 180; f <= 7 -> 7*f <= 49; sum <= 229
       const __m256i c2 = _mm256_add_epi8(c, c);
@@ -614,38 +609,38 @@ void gemm_rows_t1_avx2(const uint32_t* streams, const uint16_t* s_row, float uni
         load_tile_circular_avx2<CODE>(t0, tmp);
         load_tile_circular_avx2<CODE>(t1, tmp1);
 
-        auto step_pair = [&](int r2, __m256i& acc) {
-          const __m256i q0 = decode_tile_rowpair_avx2<CODE>(t0, tmp, r2);
-          const __m256i q1 = decode_tile_rowpair_avx2<CODE>(t1, tmp1, r2);
+        auto step_pair = [&]<int R2>(__m256i& acc) {
+          const __m256i q0 = decode_tile_rowpair_avx2<CODE, R2>(t0, tmp);
+          const __m256i q1 = decode_tile_rowpair_avx2<CODE, R2>(t1, tmp1);
           const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(q0, xv0), _mm256_maddubs_epi16(q1, xv1));
           acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones16));
         };
-        step_pair(0, acc0);
-        step_pair(1, acc1);
-        step_pair(2, acc2);
-        step_pair(3, acc3);
-        step_pair(4, acc4);
-        step_pair(5, acc5);
-        step_pair(6, acc6);
-        step_pair(7, acc7);
+        step_pair.template operator()<0>(acc0);
+        step_pair.template operator()<1>(acc1);
+        step_pair.template operator()<2>(acc2);
+        step_pair.template operator()<3>(acc3);
+        step_pair.template operator()<4>(acc4);
+        step_pair.template operator()<5>(acc5);
+        step_pair.template operator()<6>(acc6);
+        step_pair.template operator()<7>(acc7);
       }
       if (tc < tc_n) {
         const uint32_t* t0 = row_tiles + static_cast<int64_t>(tc) * T::W;
         const __m256i xv0 = _mm256_broadcastsi128_si256(
             _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_i8 + (tc << 4))));
         load_tile_circular_avx2<CODE>(t0, tmp);
-        auto step_one = [&](int r2, __m256i& acc) {
-          const __m256i q0 = decode_tile_rowpair_avx2<CODE>(t0, tmp, r2);
+        auto step_one = [&]<int R2>(__m256i& acc) {
+          const __m256i q0 = decode_tile_rowpair_avx2<CODE, R2>(t0, tmp);
           acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(q0, xv0), ones16));
         };
-        step_one(0, acc0);
-        step_one(1, acc1);
-        step_one(2, acc2);
-        step_one(3, acc3);
-        step_one(4, acc4);
-        step_one(5, acc5);
-        step_one(6, acc6);
-        step_one(7, acc7);
+        step_one.template operator()<0>(acc0);
+        step_one.template operator()<1>(acc1);
+        step_one.template operator()<2>(acc2);
+        step_one.template operator()<3>(acc3);
+        step_one.template operator()<4>(acc4);
+        step_one.template operator()<5>(acc5);
+        step_one.template operator()<6>(acc6);
+        step_one.template operator()<7>(acc7);
       }
 
       int32_t sums[16];
@@ -681,13 +676,21 @@ void gemm_rows_t1_avx2(const uint32_t* streams, const uint16_t* s_row, float uni
         }
         const __m256i xv16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_i16 + (tc << 4)));
         load_tile_circular_avx2<CODE>(t0, tmp);
-        for (int r2 = 0; r2 < 8; ++r2) {
-          const __m256i q = decode_tile_rowpair_avx2<CODE>(t0, tmp, r2);
+        auto step_i16 = [&]<int R2>() {
+          const __m256i q = decode_tile_rowpair_avx2<CODE, R2>(t0, tmp);
           const __m256i q0 = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(q));
           const __m256i q1 = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(q, 1));
-          acc[2 * r2 + 0] = _mm256_add_epi32(acc[2 * r2 + 0], _mm256_madd_epi16(q0, xv16));
-          acc[2 * r2 + 1] = _mm256_add_epi32(acc[2 * r2 + 1], _mm256_madd_epi16(q1, xv16));
-        }
+          acc[2 * R2 + 0] = _mm256_add_epi32(acc[2 * R2 + 0], _mm256_madd_epi16(q0, xv16));
+          acc[2 * R2 + 1] = _mm256_add_epi32(acc[2 * R2 + 1], _mm256_madd_epi16(q1, xv16));
+        };
+        step_i16.template operator()<0>();
+        step_i16.template operator()<1>();
+        step_i16.template operator()<2>();
+        step_i16.template operator()<3>();
+        step_i16.template operator()<4>();
+        step_i16.template operator()<5>();
+        step_i16.template operator()<6>();
+        step_i16.template operator()<7>();
       }
       const int base_row = tr << 4;
       const __m256 sr0 = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s_row + base_row))),
@@ -744,14 +747,18 @@ void gemm_rows_multi_avx2(const uint32_t* streams, const uint16_t* s_row, float 
                      _MM_HINT_T0);
       }
 
-      // 1. Decode `kn` 16x16 tiles ONCE into L1D `q_buf[r2][k][32]`.
+      // 1. Decode `kn` 16x16 tiles ONCE into L1D `q_buf[r2][k][32]` (fully unrolled compile-time R2!).
       for (int k = 0; k < kn; ++k) {
         const uint32_t* tile = row_tiles + static_cast<int64_t>(tc0 + k) * TTraits::W;
         load_tile_circular_avx2<CODE>(tile, tmp);
-        for (int r2 = 0; r2 < 8; ++r2) {
-          const __m256i q = decode_tile_rowpair_avx2<CODE>(tile, tmp, r2);
-          _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[r2][k]), q);
-        }
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[0][k]), decode_tile_rowpair_avx2<CODE, 0>(tile, tmp));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[1][k]), decode_tile_rowpair_avx2<CODE, 1>(tile, tmp));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[2][k]), decode_tile_rowpair_avx2<CODE, 2>(tile, tmp));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[3][k]), decode_tile_rowpair_avx2<CODE, 3>(tile, tmp));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[4][k]), decode_tile_rowpair_avx2<CODE, 4>(tile, tmp));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[5][k]), decode_tile_rowpair_avx2<CODE, 5>(tile, tmp));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[6][k]), decode_tile_rowpair_avx2<CODE, 6>(tile, tmp));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(q_buf[7][k]), decode_tile_rowpair_avx2<CODE, 7>(tile, tmp));
       }
 
       const int col_base = tc0 << 4;

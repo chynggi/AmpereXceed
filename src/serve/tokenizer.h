@@ -45,6 +45,10 @@ VocabData load_vocab_gguf(const gguf::ModelFiles& mf);
 VocabData load_vocab_dir(const std::filesystem::path& dir);
 VocabData load_vocab_tekken_json(const std::filesystem::path& tekken_path, const std::filesystem::path& folder_dir = {});
 
+// Undoes GPT-2 byte-level alphabet encoding on a single vocab token string into raw UTF-8/bytes
+// (control and user-defined specials are returned verbatim). Matches Tokenizer::token_bytes().
+std::string decode_token_bytes(std::string_view token, int32_t token_type = kTokNormal);
+
 class Tokenizer {
  public:
   explicit Tokenizer(VocabData v);

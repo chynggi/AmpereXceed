@@ -41,6 +41,7 @@
 #include "serve/tokenizer.h"
 #include "spec/philox.h"
 #include "spec/sampler.h"
+#include "spec/suffix_drafter.h"
 #include "spec/tree.h"
 
 namespace vx::mistral5 {
@@ -486,6 +487,55 @@ class Mistral5GpuBackend final : public serve::Backend {
       }
     }
 
+    // Load vocabulary before constructing Mistral5Engine so we can supply a compact, Hangul-inclusive
+    // priority shortlist for the optional Q4 MTP draft lm_head (target verify always uses full vocab!).
+    serve::VocabData vd{};
+    bool vd_ok = false;
+    try {
+      vd = serve::load_vocab_gguf(mf);
+      vd_ok = !vd.tokens.empty();
+    } catch (const std::exception&) {
+    }
+    if (vd_ok && !cfg_.exact_mode && !cfg_.reproducible && vd.tokens.size() >= 65536u) {
+      const size_t nv = vd.tokens.size();
+      std::vector<uint8_t> seen(nv, 0u);
+      cfg_.draft_vocab_ids.reserve(65536u);
+      auto add_id = [&](size_t id) {
+        if (id < nv && !seen[id] && cfg_.draft_vocab_ids.size() < 65536u) {
+          seen[id] = 1u;
+          cfg_.draft_vocab_ids.push_back(static_cast<int32_t>(id));
+        }
+      };
+      // 1. Special / control tokens
+      const size_t ctrl_n = std::min<size_t>(1000u, nv);
+      for (size_t i = 0; i < ctrl_n; ++i) add_id(i);
+      for (size_t i = 0; i < vd.types.size(); ++i) {
+        if (vd.types[i] != serve::kTokNormal) add_id(i);
+      }
+      // 2. All Hangul syllables / Jamo (only ~4.4K tokens in Tekken, ensures 100% Korean draft coverage!)
+      auto has_hangul_utf8 = [](const std::string& s) -> bool {
+        for (size_t j = 0; j + 2 < s.size(); ++j) {
+          const unsigned char b0 = static_cast<unsigned char>(s[j]);
+          const unsigned char b1 = static_cast<unsigned char>(s[j + 1]);
+          const unsigned char b2 = static_cast<unsigned char>(s[j + 2]);
+          if (b0 >= 0xEA && b0 <= 0xED && (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+            const uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+            if (cp >= 0xAC00u && cp <= 0xD7A3u) return true;
+          } else if (b0 == 0xE3 && b1 >= 0x84 && b1 <= 0x86 && (b2 & 0xC0) == 0x80) {
+            return true;
+          }
+        }
+        return false;
+      };
+      for (size_t i = 0; i < nv; ++i) {
+        const int32_t tty = (i < vd.types.size()) ? vd.types[i] : serve::kTokNormal;
+        const std::string raw = serve::decode_token_bytes(vd.tokens[i], tty);
+        if (has_hangul_utf8(raw)) add_id(i);
+      }
+      // 3. Fill remaining shortlist with lowest BPE rank tokens (English, Code, JSON, Numbers, Math, Common CJK)
+      for (size_t i = 0; i < nv && cfg_.draft_vocab_ids.size() < 65536u; ++i) add_id(i);
+    }
+
     eng_ = std::make_unique<Mistral5Engine>(mf, mb, cfg_);
     const EngineInfo& ei = eng_->info();
 
@@ -501,7 +551,17 @@ class Mistral5GpuBackend final : public serve::Backend {
     info_.device_sampler = gpu_topk_enabled_;
     info_.drafter = ei.has_mtp;
     info_.drafter_path = ei.drafter_path;
-    info_.auto_draft_nodes = ei.has_mtp ? ei.mtp_depth : 0;
+    base_mtp_depth_ = ei.has_mtp ? ei.mtp_depth : 0;
+    const int max_ver_cap = std::max(0, eng_->max_verify_chain_len() - 1);
+    if (!ei.has_mtp) {
+      info_.auto_draft_nodes = 0;
+    } else if (cfg_.draft_depth_explicit) {
+      info_.auto_draft_nodes = std::min(cfg_.draft_depth, max_ver_cap);
+    } else if (cfg_.reproducible || cfg_.exact_mode) {
+      info_.auto_draft_nodes = std::min(ei.mtp_depth, max_ver_cap);
+    } else {
+      info_.auto_draft_nodes = max_ver_cap;
+    }
     info_.auto_draft_conf = 0.0f;
     info_.snapshots = true;
     info_.snapshot_bytes = ei.snapshot_bytes;
@@ -531,8 +591,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     };
     const int32_t ctrl_limit = std::min<int32_t>(1000, info_.n_vocab);
     for (int32_t id = 0; id < ctrl_limit; ++id) mark_protected(id);
-    try {
-      const serve::VocabData vd = serve::load_vocab_gguf(mf);
+    if (vd_ok) {
       if (vd.bos >= 0) mark_protected(vd.bos);
       if (vd.eos >= 0) {
         info_.eos.push_back(vd.eos);
@@ -549,13 +608,13 @@ class Mistral5GpuBackend final : public serve::Backend {
           mark_protected(id);
         }
       }
-    } catch (const std::exception&) {
     }
     if (info_.eos.empty()) info_.eos.push_back(2);
     for (int32_t id : info_.eos) mark_protected(id);
 
-    slot_p_acc_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), 0.90);
+    slot_p_acc_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), 0.85);
     slot_probe_skip_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), 0u);
+    slot_hist_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), {});
     notes += ei.load_report;
   }
 
@@ -565,8 +624,9 @@ class Mistral5GpuBackend final : public serve::Backend {
     std::lock_guard<std::mutex> lk(mu_);
     const int sl = eng_->open_slot();
     if (sl >= 0 && static_cast<size_t>(sl) < slot_p_acc_.size()) {
-      slot_p_acc_[static_cast<size_t>(sl)] = 0.90;
+      slot_p_acc_[static_cast<size_t>(sl)] = 0.85;
       slot_probe_skip_[static_cast<size_t>(sl)] = 0u;
+      slot_hist_[static_cast<size_t>(sl)].clear();
     }
     return sl;
   }
@@ -574,8 +634,9 @@ class Mistral5GpuBackend final : public serve::Backend {
   void close(int slot) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (slot >= 0 && static_cast<size_t>(slot) < slot_p_acc_.size()) {
-      slot_p_acc_[static_cast<size_t>(slot)] = 0.90;
+      slot_p_acc_[static_cast<size_t>(slot)] = 0.85;
       slot_probe_skip_[static_cast<size_t>(slot)] = 0u;
+      slot_hist_[static_cast<size_t>(slot)].clear();
     }
     eng_->close_slot(slot);
   }
@@ -594,11 +655,12 @@ class Mistral5GpuBackend final : public serve::Backend {
       }
       if (it.tokens.empty()) continue;
       if (it.slot >= 0 && static_cast<size_t>(it.slot) < slot_p_acc_.size()) {
-        slot_p_acc_[static_cast<size_t>(it.slot)] = 0.90;
+        slot_p_acc_[static_cast<size_t>(it.slot)] = 0.85;
         slot_probe_skip_[static_cast<size_t>(it.slot)] = 0u;
       }
       eng_->prefill(it.slot, it.tokens, it.want_logits, it.want_logits ? &it.logits : nullptr,
                     nullptr, false, nullptr);
+      append_slot_hist(it.slot, it.tokens.data(), it.tokens.size());
       st_.prefill_tokens += it.tokens.size();
     }
     st_.prefill_ms += (now_sec() - t0) * 1e3;
@@ -609,9 +671,14 @@ class Mistral5GpuBackend final : public serve::Backend {
     if (items.empty()) return;
     const double t0 = now_sec();
 
-    // Partition items into speculative (MTP eligible & policy allows) vs plain 1-token decode
+    const bool suffix_on = (spec::env_suffix_draft_mode() != 0) && !cfg_.exact_mode && !cfg_.reproducible;
+    const int32_t eos_tok = info_.eos.empty() ? -1 : info_.eos[0];
+    const int max_ver_d = std::max(1, eng_->max_verify_chain_len() - 1);
+
+    // Partition items into speculative (MTP / Suffix / Grammar-Jump eligible) vs plain 1-token decode
     std::vector<size_t> spec_idx;
     std::vector<int> spec_depth;
+    std::vector<int> spec_cap;
     std::vector<size_t> plain_idx;
     for (size_t i = 0; i < items.size(); ++i) {
       auto& it = items[i];
@@ -625,16 +692,41 @@ class Mistral5GpuBackend final : public serve::Backend {
 
       const bool greedy = it.cfg ? it.cfg->greedy() : true;
       const bool repro_block_spec = cfg_.reproducible && !greedy;
-      const int want_d_cap = repro_block_spec ? 0 : std::min({it.policy.max_nodes, it.policy.max_depth, info_.auto_draft_nodes});
       const int rem_ctx = info_.max_context - eng_->position(it.slot);
-      if (want_d_cap > 0 && rem_ctx >= 2 && eng_->can_draft(it.slot)) {
-        const int max_fit = std::min(want_d_cap, rem_ctx - 1);
+      const int rem_tok = (it.max_tokens_rem >= 0) ? it.max_tokens_rem : rem_ctx;
+      const int rem_draft = std::max(0, std::min(rem_ctx, rem_tok) - 1);
+      // Authoritative per-request + scheduler draft cap obeyed by ALL expansion paths (MTP, Adaptive, Grammar Jump, Suffix).
+      const int req_cap = repro_block_spec
+                              ? 0
+                              : std::max(0, std::min({it.policy.max_nodes, it.policy.max_depth, rem_draft, max_ver_d}));
+      if (req_cap > 0 && base_mtp_depth_ > 0 && eng_->can_draft(it.slot)) {
         const bool has_grammar = (it.cfg && it.cfg->grammar != nullptr);
-        const int d = has_grammar ? std::max(1, adaptive_offload_depth(it.slot, max_fit, false))
-                                  : adaptive_offload_depth(it.slot, max_fit, true);
+        const double p_cur =
+            (it.slot >= 0 && static_cast<size_t>(it.slot) < slot_p_acc_.size()) ? slot_p_acc_[static_cast<size_t>(it.slot)] : 0.90;
+        const bool auto_boost_ok = (!cfg_.reproducible && !cfg_.exact_mode && !has_grammar &&
+                                    it.policy.q_conf <= 0.0f && base_mtp_depth_ >= 3 &&
+                                    req_cap > base_mtp_depth_);
+        int mtp_max_d = std::min(req_cap, base_mtp_depth_);
+        if (auto_boost_ok) {
+          if (p_cur >= 0.96) mtp_max_d = std::min(7, req_cap);
+          else if (p_cur >= 0.93) mtp_max_d = std::min(6, req_cap);
+          else if (p_cur >= 0.89) mtp_max_d = std::min(5, req_cap);
+          else if (p_cur >= 0.84) mtp_max_d = std::min(4, req_cap);
+        }
+        int d = has_grammar ? std::max(1, adaptive_offload_depth(it.slot, mtp_max_d, false))
+                            : adaptive_offload_depth(it.slot, mtp_max_d, true);
+        if (d == 0 && suffix_on && !has_grammar && it.policy.q_conf <= 0.0f && req_cap >= 3 &&
+            (!it.cfg || is_unconstrained_greedy(*it.cfg)) &&
+            it.slot >= 0 && static_cast<size_t>(it.slot) < slot_hist_.size()) {
+          const spec::SuffixMatch sm =
+              spec::find_longest_suffix(slot_hist_[static_cast<size_t>(it.slot)], &it.root, 1,
+                                        req_cap, info_.n_vocab, eos_tok, 4);
+          if (sm.m >= 4 && sm.len >= 3) d = 1;
+        }
         if (d > 0) {
           spec_idx.push_back(i);
-          spec_depth.push_back(d);
+          spec_depth.push_back(std::min(d, req_cap));
+          spec_cap.push_back(req_cap);
         } else {
           plain_idx.push_back(i);
         }
@@ -761,12 +853,15 @@ class Mistral5GpuBackend final : public serve::Backend {
             it.logprobs.push_back(serve::compute_token_logprob(z_lp.data(), z_lp.size(), next_tok, it.want_top_logprobs));
           }
           commit_sampler_state(it.st, cfg, it.root, {});
+          append_slot_hist(it.slot, &it.root, 1);
           it.out.push_back(next_tok);
           it.flags = check_eos_flags(it, it.out);
         } catch (const RequestError& re) {
+          append_slot_hist(it.slot, &it.root, 1);
           it.error_status = re.http_status;
           it.error_msg = re.what();
         } catch (const std::exception& e) {
+          append_slot_hist(it.slot, &it.root, 1);
           it.error_status = 400;
           it.error_msg = e.what();
         }
@@ -781,8 +876,16 @@ class Mistral5GpuBackend final : public serve::Backend {
         return !s || !*s || std::atoi(s) != 0;
       }();
       const int max_wave = std::max(1, eng_->max_verify_chains());
-      for (size_t w0 = 0; w0 < spec_idx.size(); w0 += static_cast<size_t>(max_wave)) {
-        const size_t wb = std::min(static_cast<size_t>(max_wave), spec_idx.size() - w0);
+      const int max_wave_rows = std::max(max_ver_d + 1, info_.max_rows);
+      for (size_t w0 = 0; w0 < spec_idx.size();) {
+        size_t wb = 0;
+        int wave_rows = 0;
+        while (w0 + wb < spec_idx.size() && static_cast<int>(wb) < max_wave) {
+          const int item_rows = 1 + spec_cap[w0 + wb];
+          if (wb > 0 && wave_rows + item_rows > max_wave_rows) break;
+          wave_rows += item_rows;
+          ++wb;
+        }
 
         // Initialize per-item DraftTree & TreeBuilder (deterministic chain for greedy, sampled chain for T > 0!)
         std::vector<spec::SamplerConfig> cfgs(wb);
@@ -793,6 +896,9 @@ class Mistral5GpuBackend final : public serve::Backend {
         std::vector<uint8_t> draft_gpu_shaped(wb, 0);
         std::vector<int> draft_topk(wb, 0);
         std::vector<uint8_t> used_forced_jump(wb, 0);
+        std::vector<uint8_t> used_suffix_takeover(wb, 0);
+        std::vector<int> mtp_planned_d(wb, 0);
+        std::vector<int> max_chain_d_vec(wb, 0);
         std::vector<int> wave_slots(wb);
         int max_d = 0;
 
@@ -810,27 +916,65 @@ class Mistral5GpuBackend final : public serve::Backend {
           decs.emplace_back(it.seed);
 
           spec::TreePolicy pol = it.policy;
-          const int rem_ctx = std::max(1, info_.max_context - eng_->position(it.slot) - 1);
-          const int d_cap = std::min({pol.max_nodes, pol.max_depth, info_.auto_draft_nodes, rem_ctx});
-          const int d = std::min(spec_depth[w0 + k], d_cap);
+          const int max_chain_d = spec_cap[w0 + k];
+          max_chain_d_vec[k] = max_chain_d;
+          const int d = std::max(1, std::min(spec_depth[w0 + k], std::max(1, max_chain_d)));
           pol.max_nodes = d;
           pol.max_depth = d;
           pol.branch = 1;
           pol.kind = cfgs[k].greedy() ? spec::ProposalMode::Deterministic : spec::ProposalMode::Sampled;
+          mtp_planned_d[k] = d;
 
-          // Lossless Grammar Jump: when the grammar forces a deterministic literal span of >=2 (or ==d_cap) tokens,
-          // feed the forced tokens directly into TreeBuilder with ZERO MTP GPU draft calls!
+          // Lossless Grammar Jump: when the grammar forces a deterministic literal span of >= d tokens
+          // (never truncating below d!), feed up to max_chain_d forced tokens directly with ZERO MTP GPU calls!
           std::vector<int32_t> forced_jump;
-          if (grammar_jump_on && cfgs[k].grammar != nullptr && d_cap > 0) {
+          if (grammar_jump_on && cfgs[k].grammar != nullptr && max_chain_d > 0) {
             const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
             const spec::SamplerState s_root = spec::advance(base_st, cfgs[k], it.root);
-            std::vector<int32_t> fseq = cfgs[k].grammar->forced_tokens(s_root.grammar_state, d_cap);
-            if (!fseq.empty() && (static_cast<int>(fseq.size()) >= d_cap || static_cast<int>(fseq.size()) >= 2)) {
+            std::vector<int32_t> fseq = cfgs[k].grammar->forced_tokens(s_root.grammar_state, max_chain_d);
+            if (!fseq.empty() && static_cast<int>(fseq.size()) >= d) {
               forced_jump = std::move(fseq);
               used_forced_jump[k] = 1;
               pol.max_nodes = static_cast<int>(forced_jump.size());
               pol.max_depth = static_cast<int>(forced_jump.size());
               pol.kind = spec::ProposalMode::Deterministic;
+            }
+          }
+
+          // Suffix Decoding 2.0 (Pre-MTP 0-ms Takeover): strong suffix match (unconstrained OR grammar-validated!)
+          // skips ALL MTP GPU calls! Offload GPUs use tighter match/cap bounds to avoid rejected MoE miss waste.
+          const int min_take_m = info_.offloading ? 5 : 4;
+          const bool sfx_takeover_ok = suffix_on && !used_forced_jump[k] && cfgs[k].greedy() && !need_q_conf &&
+                                       max_chain_d >= 3 &&
+                                       (fast_greedy[k] || (cfgs[k].grammar != nullptr && cfgs[k].logit_bias.empty() &&
+                                                           cfgs[k].dry_multiplier <= 0.0f));
+          if (sfx_takeover_ok && it.slot >= 0 && static_cast<size_t>(it.slot) < slot_hist_.size()) {
+            const spec::SuffixMatch sm =
+                spec::find_longest_suffix(slot_hist_[static_cast<size_t>(it.slot)], &it.root, 1,
+                                          max_chain_d, info_.n_vocab, eos_tok, min_take_m);
+            if (sm.m >= min_take_m && sm.len >= 3) {
+              const int cap = info_.offloading
+                                  ? std::min(max_chain_d, (sm.m >= 8) ? 7 : ((sm.m >= 6) ? 5 : 4))
+                                  : ((sm.m >= 6) ? max_chain_d : ((sm.m == 5) ? std::min(max_chain_d, 7) : std::min(max_chain_d, 5)));
+              int use_len = std::min(sm.len, cap);
+              if (cfgs[k].grammar != nullptr) {
+                spec::SamplerState gs = it.st ? *it.st : spec::SamplerState{};
+                gs = spec::advance(gs, cfgs[k], it.root);
+                int valid = 0;
+                for (; valid < use_len; ++valid) {
+                  const int32_t tk = sm.toks[static_cast<size_t>(valid)];
+                  if (!cfgs[k].grammar->is_allowed(gs.grammar_state, tk)) break;
+                  gs = spec::advance(gs, cfgs[k], tk);
+                }
+                use_len = valid;
+              }
+              if (use_len >= 3) {
+                forced_jump.assign(sm.toks.begin(), sm.toks.begin() + use_len);
+                used_suffix_takeover[k] = 1;
+                pol.max_nodes = use_len;
+                pol.max_depth = use_len;
+                pol.kind = spec::ProposalMode::Deterministic;
+              }
             }
           }
 
@@ -958,6 +1102,54 @@ class Mistral5GpuBackend final : public serve::Backend {
           trees[k] = builders[k]->take();
           vin[k].slot = wave_slots[k];
           const auto& it = items[spec_idx[w0 + k]];
+          // Post-Draft 0-ms Suffix Extension + Grammar-Jump Tail Extension (works after MTP, Grammar-Jump, or Suffix!)
+          if (cfgs[k].greedy() && it.policy.q_conf <= 0.0f && trees[k].nodes.size() > 1) {
+            const int cur_drafts = static_cast<int>(trees[k].nodes.size()) - 1;
+            int ext_room = max_chain_d_vec[k] - cur_drafts;
+            if (ext_room > 0) {
+              std::array<int32_t, 48> chain_buf{};
+              const int chain_len = spec::extract_chain_tokens(trees[k], chain_buf, false);
+              if (chain_len >= 2) {
+                spec::SamplerState gs = it.st ? *it.st : spec::SamplerState{};
+                const bool has_g = (cfgs[k].grammar != nullptr);
+                if (has_g) {
+                  for (int j = 0; j < chain_len; ++j) gs = spec::advance(gs, cfgs[k], chain_buf[static_cast<size_t>(j)]);
+                }
+                if (suffix_on && !used_suffix_takeover[k] &&
+                    wave_slots[k] >= 0 && static_cast<size_t>(wave_slots[k]) < slot_hist_.size()) {
+                  const int min_ext_m = info_.offloading ? 4 : 3;
+                  const spec::SuffixMatch sm = spec::find_longest_suffix(
+                      slot_hist_[static_cast<size_t>(wave_slots[k])], chain_buf.data(), chain_len,
+                      ext_room, info_.n_vocab, eos_tok, min_ext_m);
+                  if (sm.m >= min_ext_m && sm.len >= 1) {
+                    const int ecap = info_.offloading
+                                         ? std::min(ext_room, (sm.m >= 6) ? 3 : 2)
+                                         : ((sm.m >= 5) ? ext_room : ((sm.m == 4) ? std::min(ext_room, 4) : std::min(ext_room, 2)));
+                    int elen = std::min(sm.len, ecap);
+                    if (has_g) {
+                      int valid = 0;
+                      for (; valid < elen; ++valid) {
+                        const int32_t tk = sm.toks[static_cast<size_t>(valid)];
+                        if (!cfgs[k].grammar->is_allowed(gs.grammar_state, tk)) break;
+                        gs = spec::advance(gs, cfgs[k], tk);
+                      }
+                      elen = valid;
+                    }
+                    if (elen > 0) {
+                      spec::append_chain_suffix(trees[k], sm.toks.data(), elen);
+                      ext_room -= elen;
+                    }
+                  }
+                }
+                if (grammar_jump_on && has_g && ext_room > 0) {
+                  const std::vector<int32_t> tail_forced = cfgs[k].grammar->forced_tokens(gs.grammar_state, ext_room);
+                  if (!tail_forced.empty()) {
+                    spec::append_chain_suffix(trees[k], tail_forced.data(), static_cast<int>(tail_forced.size()));
+                  }
+                }
+              }
+            }
+          }
           const bool use_relax = cfgs[k].greedy() && it.relax_r > 0.0f && !cfg_.exact_mode && !cfg_.reproducible;
           const bool want_lp = (it.want_top_logprobs >= 0);
           vin[k].tokens.reserve(trees[k].nodes.size());
@@ -1090,6 +1282,10 @@ class Mistral5GpuBackend final : public serve::Backend {
             std::vector<int32_t> acc_draft_toks;
             for (int32_t v : ar.path) acc_draft_toks.push_back(t.nodes[static_cast<size_t>(v)].token);
             commit_sampler_state(it.st, cfgs[k], it.root, acc_draft_toks);
+            append_slot_hist(wave_slots[k], &it.root, 1);
+            if (!acc_draft_toks.empty()) {
+              append_slot_hist(wave_slots[k], acc_draft_toks.data(), acc_draft_toks.size());
+            }
 
             commits[k].slot = wave_slots[k];
             commits[k].tokens = vin[k].tokens;
@@ -1098,21 +1294,25 @@ class Mistral5GpuBackend final : public serve::Backend {
             it.out = std::move(ar.tokens);
             it.drafted = t.draft_nodes();
             it.flags = check_eos_flags(it, it.out);
-            if (!used_forced_jump[k] && it.drafted > 0 && wave_slots[k] >= 0 &&
-                static_cast<size_t>(wave_slots[k]) < slot_p_acc_.size()) {
-              const int acc = static_cast<int>(ar.path.size());
-              const int trials = std::min(it.drafted, acc + 1);
+            if (!used_forced_jump[k] && !used_suffix_takeover[k] && mtp_planned_d[k] > 0 && it.drafted > 0 &&
+                wave_slots[k] >= 0 && static_cast<size_t>(wave_slots[k]) < slot_p_acc_.size()) {
+              const int mtp_d = std::min(it.drafted, mtp_planned_d[k]);
+              const int acc = std::min(static_cast<int>(ar.path.size()), mtp_d);
+              const int trials = std::min(mtp_d, acc + 1);
               const double p_obs = static_cast<double>(acc) / static_cast<double>(std::max(1, trials));
               double& p_ema = slot_p_acc_[static_cast<size_t>(wave_slots[k])];
-              p_ema = 0.70 * p_ema + 0.30 * p_obs;
+              const double alpha = (p_obs < p_ema && p_ema >= 0.90) ? 0.25 : 0.40;
+              p_ema = (1.0 - alpha) * p_ema + alpha * p_obs;
             }
           } catch (const RequestError& re) {
+            append_slot_hist(wave_slots[k], &it.root, 1);
             it.error_status = re.http_status;
             it.error_msg = re.what();
             commits[k].slot = wave_slots[k];
             commits[k].tokens = vin[k].tokens;
             commits[k].n_accept_total = 1;
           } catch (const std::exception& e) {
+            append_slot_hist(wave_slots[k], &it.root, 1);
             it.error_status = 400;
             it.error_msg = e.what();
             commits[k].slot = wave_slots[k];
@@ -1121,6 +1321,7 @@ class Mistral5GpuBackend final : public serve::Backend {
           }
         }
         eng_->commit_chains(commits);
+        w0 += wb;
       }
     }
 
@@ -1136,6 +1337,9 @@ class Mistral5GpuBackend final : public serve::Backend {
     const double t0 = now_sec();
     const int64_t id = eng_->snapshot_slot(slot);
     if (id >= 0) {
+      if (slot >= 0 && static_cast<size_t>(slot) < slot_hist_.size()) {
+        snap_hist_[id] = slot_hist_[static_cast<size_t>(slot)];
+      }
       st_.snapshots += 1;
       st_.snapshot_ms += (now_sec() - t0) * 1e3;
     }
@@ -1150,6 +1354,9 @@ class Mistral5GpuBackend final : public serve::Backend {
       if (slot >= 0 && static_cast<size_t>(slot) < slot_p_acc_.size()) {
         slot_p_acc_[static_cast<size_t>(slot)] = 0.90;
         slot_probe_skip_[static_cast<size_t>(slot)] = 0u;
+        const auto it = snap_hist_.find(id);
+        if (it != snap_hist_.end()) slot_hist_[static_cast<size_t>(slot)] = it->second;
+        else slot_hist_[static_cast<size_t>(slot)].clear();
       }
       st_.restores += 1;
       st_.restore_ms += (now_sec() - t0) * 1e3;
@@ -1159,6 +1366,7 @@ class Mistral5GpuBackend final : public serve::Backend {
 
   void drop(serve::SnapshotId id) override {
     std::lock_guard<std::mutex> lk(mu_);
+    snap_hist_.erase(id);
     eng_->drop_snapshot(id);
   }
 
@@ -1193,17 +1401,42 @@ class Mistral5GpuBackend final : public serve::Backend {
   }
 
  private:
+  void append_slot_hist(int slot, const int32_t* toks, size_t n) {
+    if (slot < 0 || static_cast<size_t>(slot) >= slot_hist_.size() || !toks || n == 0) return;
+    auto& h = slot_hist_[static_cast<size_t>(slot)];
+    if (n >= 4096u) {
+      h.assign(toks + (n - 4096u), toks + n);
+      return;
+    }
+    h.insert(h.end(), toks, toks + n);
+    if (h.size() > 6144u) {
+      h.erase(h.begin(), h.begin() + static_cast<std::ptrdiff_t>(h.size() - 4096u));
+    }
+  }
+
   int adaptive_offload_depth(int slot, int max_d, bool allow_zero) {
     static const bool adaptive_on = [] {
       const char* s = std::getenv("VX_M5_ADAPTIVE_DEPTH");
       return !s || !*s || std::atoi(s) != 0;
     }();
-    if (!adaptive_on || cfg_.reproducible || max_d < 1 || !info_.offloading || info_.expert_residency >= 0.45) {
-      return max_d;
+    const int base_d = std::min(max_d, std::max(1, base_mtp_depth_));
+    if (!adaptive_on || cfg_.reproducible || max_d < 1) {
+      return base_d;
     }
     const bool valid_slot = (slot >= 0 && static_cast<size_t>(slot) < slot_p_acc_.size());
     const double p = valid_slot ? std::clamp(slot_p_acc_[static_cast<size_t>(slot)], 0.05, 0.99) : 0.90;
-    const double alpha = 0.65 * std::clamp(1.0 - info_.expert_residency, 0.0, 1.0);
+    if (!info_.offloading || info_.expert_residency >= 0.45) {
+      // High-VRAM / resident GPUs: keep base depth on normal streams and ramp up to 4..7 (R<=8 1-pass dp4a) on ultra-high confidence!
+      if (max_d > base_d && p >= 0.95) return max_d;
+      if (max_d > base_d && p >= 0.91) return std::min(max_d, 5);
+      if (max_d > base_d && p >= 0.86) return std::min(max_d, 4);
+      return base_d;
+    }
+    // Smooth offload depth selector (bounded up to R=8 1-pass dp4a<8> when p>=0.96):
+    // - Prose / low-confidence (p < 0.45): drops cleanly to d=0 (c = 0.48*(1-res))
+    // - Code / JSON (p in 0.70..0.90): selects d=2..5
+    // - Ultra-predictable lists/templates (p >= 0.94): scales smoothly to d=6..7!
+    const double c = 0.48 * std::clamp(1.0 - info_.expert_residency, 0.0, 1.0);
     int best_d = allow_zero ? 0 : 1;
     double best_score = allow_zero ? 1.0 : -1.0;
     double etau = 1.0;
@@ -1211,7 +1444,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     for (int d = 1; d <= max_d; ++d) {
       p_pow *= p;
       etau += p_pow;
-      const double score = etau / (1.0 + alpha * static_cast<double>(d));
+      const double score = etau / (1.0 + c * std::pow(static_cast<double>(d), 0.80));
       if (score > best_score) {
         best_score = score;
         best_d = d;
@@ -1222,7 +1455,7 @@ class Mistral5GpuBackend final : public serve::Backend {
         uint8_t& sk = slot_probe_skip_[static_cast<size_t>(slot)];
         if (sk >= 4u) {
           sk = 0u;
-          return 1;  // Periodic 1-token lossless probe so transitions back to code/JSON recover d=2..3 immediately
+          return 1;  // Periodic 1-token lossless probe so transitions back to code/JSON recover d=2..5 immediately
         }
         ++sk;
       }
@@ -1247,10 +1480,13 @@ class Mistral5GpuBackend final : public serve::Backend {
   Mistral5Config cfg_;
   std::unique_ptr<Mistral5Engine> eng_;
   serve::BackendInfo info_;
+  int base_mtp_depth_ = 0;
   bool gpu_topk_enabled_ = true;
   std::vector<uint8_t> protected_tokens_;
   std::vector<double> slot_p_acc_;
   std::vector<uint8_t> slot_probe_skip_;
+  std::vector<std::vector<int32_t>> slot_hist_;
+  std::map<int64_t, std::vector<int32_t>> snap_hist_;
   mutable std::mutex mu_;
   serve::BackendStats st_{};
 };
@@ -1425,10 +1661,16 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   c.draft_depth = default_draft_depth;
   if (has_opt(norm, "draft")) {
     const std::optional<int> parsed = plan::parse_cli_draft_nodes(get_opt(norm, "draft"));
-    if (parsed.has_value()) c.draft_depth = std::min(*parsed, std::max(3, default_draft_depth));
+    if (parsed.has_value()) {
+      c.draft_depth = std::min(*parsed, std::max(11, default_draft_depth));
+      c.draft_depth_explicit = true;
+    }
   } else if (has_opt(norm, "draft-depth")) {
     const std::optional<int> parsed = plan::parse_cli_draft_nodes(get_opt(norm, "draft-depth"));
-    if (parsed.has_value()) c.draft_depth = std::min(*parsed, std::max(3, default_draft_depth));
+    if (parsed.has_value()) {
+      c.draft_depth = std::min(*parsed, std::max(11, default_draft_depth));
+      c.draft_depth_explicit = true;
+    }
   }
   const bool no_draft = flag_on(norm, "no-spec") || flag_on(norm, "no-mtp") || flag_on(norm, "no-drafter");
   if (no_draft || c.draft_depth == 0) {

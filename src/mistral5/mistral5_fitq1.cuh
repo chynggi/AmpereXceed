@@ -132,6 +132,29 @@ bool launch_m5_fitq1_plain8_lm_argmax(const uint8_t* u8_w, const uint16_t* s_row
                                       float* max_val_out, int32_t* argmax_out, cudaStream_t s,
                                       const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
 
+// ---- Draft-Only Compact Group-32 Q4 Shortlist LM Head (MTP drafting only; target verify stays full Plain8!) ----
+
+// Quantizes `V_draft` rows of `u8_w` (indexed by `d_ids[i] - v0`) into group-32 symmetric 4-bit nibbles + FP16 scales.
+// Entries with `d_ids[i] < 0` are skipped (unused dynamic tail slots).
+void launch_m5_fitq1_build_q4_draft_lm(const uint8_t* u8_w, const uint16_t* s_row,
+                                       const int32_t* d_ids, int V_draft, int v0, int K,
+                                       uint8_t* q4_out, uint16_t* sblk_out, cudaStream_t s);
+
+// Fused Q4 Draft LM Head + 2-stage Masked Argmax (outputs global token IDs from `d_ids`; skips `d_ids[i] < 0`).
+// Handles V_draft == 0 cleanly (emits -FLT_MAX / -1 on ranks without shortlist rows).
+bool launch_m5_fitq1_q4_draft_lm_argmax(const uint8_t* q4_w, const uint16_t* s_blk, const int32_t* d_ids,
+                                        const int8_t* x_i8, const float* x_scale,
+                                        int R, int V_draft, int K,
+                                        float* blk_val_scratch, int32_t* blk_idx_scratch,
+                                        float* max_val_out, int32_t* argmax_out, cudaStream_t s,
+                                        const uint32_t* mask_words = nullptr, int mask_stride_words = 0);
+
+// Q4 Draft LM Head mapped logits [R, V_draft] for GPU Top-K sampling / grammar-guided drafting (emits -INF for d_ids[i] < 0).
+bool launch_m5_fitq1_q4_draft_lm_logits(const uint8_t* q4_w, const uint16_t* s_blk, const int32_t* d_ids,
+                                        const int8_t* x_i8, const float* x_scale,
+                                        int R, int V_draft, int K,
+                                        float* logits_out, cudaStream_t s);
+
 // ---- Grouped MoE FITQ 1.0 Up & Down (Mixed-Code + CUDA-Graph Safe) ----
 
 // Fused Router Top-K + GPU-side Resident FITQ 1.0 Expert Bucketing (zero host sync, CUDA-Graph safe!).

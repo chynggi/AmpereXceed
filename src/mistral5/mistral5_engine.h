@@ -43,6 +43,8 @@ struct Mistral5Config {
   bool vram_margin_explicit = false; // true when --vram-margin-gb was passed explicitly
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
   int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
+  bool draft_depth_explicit = false;// true when --draft / --draft-depth was explicitly provided
+  std::vector<int32_t> draft_vocab_ids;  // optional priority-ordered vocab shortlist for Q4 draft lm_head
   int load_threads = 0;             // 0 = auto CPU thread count for parallel loading
   bool exact_mode = false;          // FP32 KV, FP32 FITQ/Q8_0 dequant, FP32 AllReduce, sequential GDP
   bool reproducible = false;        // deterministic reductions and exact greedy/sampling replay
@@ -54,6 +56,38 @@ struct Mistral5Config {
 struct TopKRow {
   std::vector<int32_t> ids;
   std::vector<float> vals;
+};
+
+// Per-slot isolated FIFO ring for out-of-shortlist Q4 draft LM tail candidates (snapshot/restore preserves cursor).
+struct DraftDynRing {
+  std::vector<int32_t> ids;
+  int cursor = 0;
+
+  void clear() {
+    ids.clear();
+    cursor = 0;
+  }
+
+  bool record(const int32_t* toks, size_t n, int v0, int V_l,
+              const std::vector<uint8_t>& in_base, int cap) {
+    if (!toks || n == 0 || cap <= 0) return false;
+    bool wrapped = false;
+    for (size_t i = 0; i < n; ++i) {
+      const int32_t gid = toks[i];
+      if (gid < v0 || gid >= v0 + V_l) continue;
+      if (static_cast<size_t>(gid - v0) < in_base.size() && in_base[static_cast<size_t>(gid - v0)]) continue;
+      if (std::find(ids.begin(), ids.end(), gid) != ids.end()) continue;
+      if (static_cast<int>(ids.size()) < cap) {
+        ids.push_back(gid);
+      } else {
+        const int idx = (cursor >= 0 && cursor < cap) ? cursor : 0;
+        ids[static_cast<size_t>(idx)] = gid;
+        cursor = (idx + 1) % cap;
+        wrapped = true;
+      }
+    }
+    return wrapped;
+  }
 };
 
 // Optional per-row GPU logit shaping (grammar bitmask + <=64 token repeat/presence/frequency penalties)
@@ -286,6 +320,7 @@ class Mistral5Engine {
   // Native mistral5_mtp speculative drafting + batched target verification + exact rollback.
   bool can_draft(int slot) const;
   int max_verify_chains() const;
+  int max_verify_chain_len() const;
   void mtp_draft_batch(const std::vector<int>& slots, const std::vector<int32_t>& tokens,
                        bool use_trunk_h, bool want_logits,
                        std::vector<std::vector<float>>& logits_out,

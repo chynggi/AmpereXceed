@@ -99,15 +99,21 @@ void launch_m5_add2(float* dst, const float* a, const float* b, const float* c_o
 void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s);
 
 // ---- GDP (Gated Delta Product, H_l local heads, P=3, Dk=128, Dv=64, conv_K=4) ----
+// Compact verify state-replay record per (chain, step, gdp_l, head): k_norm[3*128] + v[3*64] + dec + beta[3] = 580 floats.
+constexpr int kGdpReplayFloats = 580;
+
 void launch_m5_gdp_conv_decode(const float* qkv_in, const float* conv_w, float* conv_state_pool,
                                const int32_t* slot_ids, int n_gdp_layers, int gdp_l,
                                int R, int conv_C, float* qkv_out, cudaStream_t s);
 void launch_m5_gdp_conv_verify(const float* qkv_in, const float* conv_w,
-                               const float* conv_state_pool, float* conv_ver_pool,
+                               const float* conv_state_pool, float* qkv_ver_pool,
                                const int32_t* chain_slots, const int32_t* chain_offs,
                                const int32_t* chain_lens, int n_chains, int max_chain_len,
                                int n_gdp_layers, int gdp_l, int conv_C, float* qkv_out,
                                cudaStream_t s);
+void launch_m5_gdp_conv_commit(float* conv_state_pool, const float* qkv_ver_pool,
+                               int slot, int ci, int n_acc, int max_chain_len,
+                               int n_gdp_layers, int conv_C, cudaStream_t s);
 void launch_m5_gdp_conv_prefill(const float* qkv_in, const float* conv_w, float* conv_state_slot,
                                 int T, int conv_C, float* qkv_out, cudaStream_t s);
 
@@ -115,11 +121,14 @@ void launch_m5_gdp_chain_fused(const float* qkv_conv, const float* z_in,
                                const float* a_in, const float* b_in,
                                const float* ssm_a, const float* dt_bias, const float* ssm_norm,
                                float rms_eps, float decay_min, int H_l,
-                               float* S_live_pool, float* S_ver_pool,
+                               float* S_live_pool, float* ver_replay_pool,
                                const int32_t* chain_slots, const int32_t* chain_offs,
                                const int32_t* chain_lens, int n_chains, int max_chain_len,
                                int n_gdp_layers, int gdp_l, bool write_live,
                                float* u_out, cudaStream_t s, int R_total = 0);
+void launch_m5_gdp_commit_replay(float* S_live_pool, const float* ver_replay_pool,
+                                 int slot, int ci, int n_acc, int max_chain_len,
+                                 int n_gdp_layers, int H_l, cudaStream_t s);
 
 // Native Ampere sm_80+ mma.m16n8k16.f32.f16 chunked parallel WY prefill for GDP (M=16, C=48, exact FP32 S).
 size_t m5_gdp_wy_workspace_floats(int T, int H_l);
@@ -153,7 +162,8 @@ void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* 
                           int max_kv_len, KvMode kv_mode,
                           float* split_scratch, float* attn_out, cudaStream_t s,
                           int fixed_splits = 0,
-                          const void* kv_k_scale_pool = nullptr, const void* kv_v_scale_pool = nullptr);
+                          const void* kv_k_scale_pool = nullptr, const void* kv_v_scale_pool = nullptr,
+                          size_t split_scratch_slots = 0);
 
 void launch_m5_mqa_prefill(const float* q_in, const void* kv_k_slot, const void* kv_v_slot,
                            const int32_t* sparse_idx, int topk,
@@ -272,10 +282,11 @@ void launch_m5_argmax(const float* logits, int R, int V_local, int v0,
 
 // Extracts exact local Top-K (1 <= K_req <= 128) finite allowed (val, global_id) pairs per row
 // using 3-pass 11-11-10 radix histogram (deterministic lowest-id tie-break, zero full-vocab D2H).
+// When `id_map` is non-null (ascending global IDs), entry `i` maps to global token ID `id_map[i]` instead of `v0 + i`.
 void launch_m5_logits_topk(const float* logits, int R, int V_local, int v0, int K_req,
                            const uint32_t* mask_words, int mask_stride_words,
                            float* topk_vals_out, int32_t* topk_ids_out, int32_t* topk_cnt_out,
-                           cudaStream_t s);
+                           cudaStream_t s, const int32_t* id_map = nullptr);
 
 void launch_m5_stream_trace(const float* streams, int D, float* out7, cudaStream_t s);
 
