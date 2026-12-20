@@ -9,9 +9,9 @@
 
 **AmpereXceed**는 **CUDAXceed**에서 분기된 **NVIDIA Ampere (`sm_80` + `sm_86`) 전용** C++20/CUDA 추론 엔진입니다. **NVIDIA A100 (40/80 GB PCIe·SXM4 NVLink)**, **풀언락 NVIDIA CMP 170HX (64/80 GB HBM2e)**, 그리고 **소비자/워크스테이션 RTX 30시리즈 · A40 · A6000**에서 **`qwen4exp` 계열 MoE 모델**(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**) 및 **`mistral5` 모델**(**Mistral 5 / NemoChonk-Nano-95B-A7B-Preview**)을 **자체 양자화 `FITQ-128` (`FITQ_T2..T5`)**, **Native MTP · `mistral5_mtp` · DFlash2 · DMTP** 투기 디코딩, 오프로드용 **AVX2 회전 활성화 CPU 전문가 레인**, 프롬프트 인지형 `--lang-guard`, OpenAI/Anthropic/Ollama 호환 HTTP 서버와 함께 구동합니다.
 
-> **v0.6.0 신기능 (Mistral 5 / NemoChonk-Nano-95B 네이티브 Ampere 지원)**: `general.architecture == "mistral5"` (`40`블록: `30 GDP + 10 Sparse MQA+DSA`, `4 Dense ReLU² + 28 Latent Shortcut MoE [512E/10A] + 8 Mixer-only`) 전용 `sm_80`/`sm_86` 네이티브 엔진을 추가했습니다. 로드 타임 리패킹 없는 **GGUF FITQ-128 (`58..63`) + 표준 GGUF (`Q8_0`/`BF16`/`F16`/`F32`)**, `mma.m16n8k16` WY GDP 프리필, `mma.m16n8k32` FITQ IMMA 프리필, 2-stage `cp.async.cg.16B`+`dp4a` 디코드, 퓨즈드 `Q8_0` LM 헤드 argmax, 핀드/제로카피 `mmap` 오프로드(`VX_M5_MMAP_OFFLOAD`), 멀티 GPU `TP+EP` (`LL8` AllReduce + CUDA Graphs), `mistral5_mtp` 투기 디코딩, 및 **Tekken v15** rank-BPE + `[THINK]`/`[TOOL_CALLS]`/`strict:true` 서빙을 완비했습니다.
+> **v0.6.0 신기능 (Mistral 5 / NemoChonk-Nano-95B 네이티브 Ampere 지원 + FITQ 1.0 + PCIe `TP+EP` Track 5)**: `general.architecture == "mistral5"` (`40`블록: `32 GDP + 8 Sparse MQA+DSA`, `4 Dense ReLU² + 28 Latent Shortcut MoE [512E/10A] + 8 Mixer-only`) 전용 `sm_80`/`sm_86` 네이티브 엔진을 추가했습니다. 로드 타임 리패킹 없는 **네이티브 FITQ 1.0 (`.fitq`) + GGUF FITQ-128 (`58..63`) + 표준 GGUF (`Q8_0`/`BF16`/`F16`/`F32`)**, Layer-First 슈퍼청크 프리필, `128×128` IMMA + 핫-엑스퍼트 `n_splits=2..4`, 워프셔플 FWHT-256/512/1024, GPU+CPU AVX2 하이브리드 오프로드, **Zero-Sync Mapped-Host FP16 프리필 AllReduce**(`2× RTX 3090` PCIe **4K `4,247.5 tok/s`**, `3.46×`), **Coalesced `LL128-F16` 호스트링 AllReduce**(엄격 무손실 MTP 피크 **`222.8 tok/s`**, 10종 평균 **`162.5 tok/s`**), `Q4` 드래프트 LM 쇼트리스트, CUDA Graphs, Suffix 2.0, 및 **Tekken v15** rank-BPE + `[THINK]`/`[TOOL_CALLS]`/`strict:true` 서빙을 완비했습니다.
 >
-> **실기 검증 완료 (`v0.5.2` → `v0.6.0`)**: **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **1× NVIDIA RTX 3090 24GB (350 W, Linux, CUDA 12.9 `sm_80+sm_86`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, 및 **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** 실기 검증 통과 — `gpu-kcheck 0 failure(s)` (7종 KV + Mistral 5 합성 스위트 전수 통과), CTest `13/13 PASS` (`-DVX_WERROR=ON`, `PASS 59`), `invariance_mismatches = 0`, 실시간 한국어·영문 OOB 외국어 혼입 **`0건`**.
+> **실기 검증 완료 (`v0.6.0`)**: **1× & 2× NVIDIA A100-SXM4-80GB (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)**, **1× & 2× NVIDIA RTX 3090 24GB (PCIe Gen4 x16, Linux, CUDA 12.9 `sm_80+sm_86`)**, **2× RTX 3080 Ti (Pure-PCIe Auto-TP + DFlash2)**, 및 **RTX 3060 12GB (Windows WDDM + Threadripper 2970WX 64GB RAM, CUDA 13.5 `sm_86`)** 실기 검증 통과 — `gpu-kcheck 0 failure(s)` (7종 KV + 실모델 95B `8/8 PASS` `bit_diffs=0, kl=0`), CTest `14/14 PASS` (`-DVX_WERROR=ON`, `PASS 59`), `invariance_mismatches = 0`, 실시간 한국어·영문 OOB 외국어 혼입 **`0건`**.
 >
 > **v0.5.0 신기능 (M1–M6 통합 마일스톤)**: **Suffix Decoding 2.0** (`SharedSuffixPool` 256K 링, `--no-drafter` 코드 편집 **`+43.5%` `T=0.0` / `+41.2%` `T=0.7`**, 드래프터 VRAM 0 MB), **비대칭 KV (`--kv k16v8` `-23%`, `--kv k8v4` `-57%`) + `Q4` TurboQuant 1-bit QJL 잔차 보정** (3.4K 문서 탐색 **F16과 100% 일치**), **Radix `HiCache` L2 RAM 강등 + L3 NVMe 영속 프리픽스 캐시 (`--prefix-cache-dir`)** (서버 재시작 후에도 3.4K TTFT **`5.4×`** 가속, 100% 무손실 일치), **단일 GPU 비동기 CPU 오버랩 스케줄러 (`VX_ASYNC_OVERLAP`)**, **S3 VRAM L1 `S3-FIFO`/`LRFU` & S4 프리필 캐시 재사용**, 그리고 **HOBBIT 혼합정밀 오프로딩 (`--opt-in hobbit`) + 런타임 GGUF LoRA (`--lora`, `/v1/lora`) + 무중단 모델 Hot-Swap (`POST /v1/models/swap`, `vx ctl swap`)**.
 >
@@ -74,6 +74,17 @@
 | **다중 요청 `C2 / C4 / C8` 구조화** | **907.2 / 895.5 / 832.6 tok/s** | **716.4 / 741.6** *(C2/C4)* | Overlap-dec (`4.2bpw` `C2` steady **`863.0`**, **`+6.8%`**; 전 구간 신기록!) |
 | **순수 프리필 `4K` OOB (`Q8→FP16` / `MODE=2`)** | **7,715** *(9,163)* tok/s *(0.53 s)* | **6,904** *(8,005)* tok/s *(0.59 s)* | `v0.3.2` OOB 대비 **`2.64× / 2.54×`** (FWHT 대비 KL `2×` 정밀) |
 | **순수 프리필 `16K` / `32K` OOB** | **6,992 / 6,819 tok/s** *(8,160 / 7,909)* | **6,377 / 6,248 tok/s** *(7,302)* | `vx-prefill`, `f16 KV`, `0 failure(s)` |
+
+#### Mistral 5 — `NemoChonk-Nano-95B-A7B-Preview` (`FITQ-4.0bpw` `.fitq`, `43.5 GB` / MTP `45.3 GB`, `f16 KV`, 엄격 무손실 `--no-relax`, `v0.6.0`)
+| 워크로드 (`sparkDash EN / KO`, Best-of-3) | `2× RTX 3090` PCIe `TP+EP` *(VRAM 91%, NVLink 없음)* | `1× RTX 3090` *(VRAM 40% + AVX2 하이브리드)* | 비고 |
+|---|---:|---:|---|
+| **순수 프리필 `4K` / `16K` / `32K`** | **4,247.5 / 4,111.9 / 3,649.3 tok/s** | **3,143.0 / 3,092.9 / 2,979.7 tok/s** | `vx-prefill --chunk 2048` (`2×` `3.46×`) |
+| **MTP 무손실 `T=0.0` (10종 평균)** | **162.5 tok/s** *(EN 180.7 / KO 144.2)* | **111.3 tok/s** *(EN 127.9)* | 기본 `host-ll128-f16` (`2×` `+28.5%`) |
+| **EN / KO 구조화 (`T=0.0`, `--no-relax`)** | **222.8 / 211.0 tok/s** | **176.4 / 133.0 tok/s** | `E[τ] = 5.08` (EN) / `4.38` (KO) |
+| **EN / KO 코드 (`T=0.0`, `--no-relax`)** | **188.0 / 184.7 tok/s** | **135.9 / 124.1 tok/s** | `E[τ] = 3.85` (EN) / `3.74` (KO) |
+| **EN 자유 JSON / EN·KO Grammar JSON (`T=0.0`)** | **206.9** / **159.7 · 117.7 tok/s** | **137.3** / **116.2 · 73.2 tok/s** | 엄격 JSON Schema GBNF 무손실 |
+| **MTP 무손실 `T=0.7` (10종 평균)** | **140.7 tok/s** *(EN 151.1 / KO 130.3)* | **101.3 tok/s** *(EN 107.6 / KO 95.0)* | 피크 EN 구조화 `199.9` (`2×`) / `153.5` (`1×`) |
+| **AR 단독 (`T=0.0`, 투기 OFF)** | **94.7 tok/s** *(EN 95.6 / KO 93.9)* | **69.2 tok/s** *(EN 69.9 / KO 68.5)* | 실모델 `gpu-kcheck` `8/8 PASS` (`bit_diffs=0`) |
 
 ### 3. 소비자 Ampere 오프로드 — RTX 3060 12GB (`sm_86`, Windows WDDM, PCIe 3.0 x16 + 64 GB RAM)
 
