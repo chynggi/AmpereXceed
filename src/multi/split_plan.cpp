@@ -2801,7 +2801,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
 #else
       const bool d2_build_live = (d2m_opt && !d2m_opt->empty());
 #endif
-      const bool d2_eligible = !mb.hp.is_mistral5() && caller_allows_d2 && d2_build_live && d2m_opt && !d2m_opt->empty() &&
+      const bool d2_eligible = !mb.hp.is_mistral5() && !mb.hp.is_gemma4() && caller_allows_d2 && d2_build_live && d2m_opt && !d2m_opt->empty() &&
                                !o.count("no-drafter") && get("draft", "auto") != "0" &&
                                get("policies", "") != "none" &&
                                (pc.base.sel.mode == kern::Mode::Default || pc.base.sel.lossless_preset) &&

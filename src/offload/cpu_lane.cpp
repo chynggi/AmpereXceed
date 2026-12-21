@@ -491,8 +491,12 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     f.slab_down = static_cast<int64_t>(H_) * f.down_row;
     f.blob = 2 * f.slab_gu + f.slab_down;
   }
-  if (!he.blob)
+  const bool has_split_slabs = (he.gate_slab != nullptr && he.up_slab != nullptr && he.down_slab != nullptr);
+  if (!he.blob && !has_split_slabs)
     fail("cpu_lane: null expert blob for layer {} expert {}", layer, expert);
+  const uint8_t* gate_base = has_split_slabs ? he.gate_slab : he.blob;
+  const uint8_t* up_base = has_split_slabs ? he.up_slab : (he.blob + f.slab_gu);
+  const uint8_t* down_base = has_split_slabs ? he.down_slab : (he.blob + 2 * f.slab_gu);
   const int n0 = f.cb[chunk], nn = f.cb[chunk + 1] - n0;  // the chunk's neurons (ChunkGeom)
   const bool l4_gu = kern::lane::is_lane(static_cast<int>(f.t_gu));
   const bool nl_gu = kern::lane::is_nl3(static_cast<int>(f.t_gu)) || kern::lane::is_nl4(static_cast<int>(f.t_gu));
@@ -502,15 +506,15 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
        (l4_gu && f.gu_row != 10LL * kern::lane::block_bytes(static_cast<int>(base_gu)))))
     fail("cpu_lane: lane/NL3/NL4 compute_chunk invalid geometry (type={}, H={}, n0={}, nn={}, gu_row={})",
          f.t_gu, H_, n0, nn, f.gu_row);
-  const uint8_t* raw_gate = he.blob + static_cast<size_t>(n0) * f.gu_row;
-  const uint8_t* raw_up = he.blob + f.slab_gu + static_cast<size_t>(n0) * f.gu_row;
+  const uint8_t* raw_gate = gate_base + static_cast<size_t>(n0) * f.gu_row;
+  const uint8_t* raw_up = up_base + static_cast<size_t>(n0) * f.gu_row;
   if (!he.r4_codes && l4_gu) {
     thread_local std::vector<uint8_t> l4_canon;
     const size_t rb = static_cast<size_t>(f.gu_row);
     l4_canon.resize(2 * static_cast<size_t>(nn) * rb);
     for (int r = 0; r < nn; ++r) {
-      kern::lane::canonical_row(static_cast<int>(base_gu), he.blob, n0 + r, l4_canon.data() + static_cast<size_t>(r) * rb);
-      kern::lane::canonical_row(static_cast<int>(base_gu), he.blob + f.slab_gu, n0 + r,
+      kern::lane::canonical_row(static_cast<int>(base_gu), gate_base, n0 + r, l4_canon.data() + static_cast<size_t>(r) * rb);
+      kern::lane::canonical_row(static_cast<int>(base_gu), up_base, n0 + r,
                                 l4_canon.data() + static_cast<size_t>(nn + r) * rb);
     }
     raw_gate = l4_canon.data();
@@ -521,7 +525,7 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
   const long dcol = cpu::down_col_offset(f.t_down, n0), dslice = cpu::down_col_offset(f.t_down, nn);
   if (dcol < 0 || dslice < 0)
     fail("cpu_lane: unaligned down chunk offset (type {}, n0 {}, nn {})", f.t_down, n0, nn);
-  const uint8_t* down = he.down_cc ? he.down_cc + static_cast<size_t>(H_) * static_cast<size_t>(dcol) : he.blob + 2 * f.slab_gu + dcol;
+  const uint8_t* down = he.down_cc ? he.down_cc + static_cast<size_t>(H_) * static_cast<size_t>(dcol) : down_base + dcol;
   const size_t drb = he.down_cc ? static_cast<size_t>(dslice) : static_cast<size_t>(f.down_row);
   int path = he.down_cc ? kPathCc : 0;
 #if defined(VX_E2_Q8)
@@ -588,7 +592,7 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     gw.gate = raw_gate;
     gw.up = raw_up;
     gw.rb = static_cast<size_t>(f.gu_row);
-    gw.gate_mat = he.blob, gw.up_mat = he.blob + f.slab_gu, gw.row0 = n0;  // NL3: L4 rows by index (gu_scalar)
+    gw.gate_mat = gate_base, gw.up_mat = up_base, gw.row0 = n0;  // NL3: L4 rows by index (gu_scalar)
   }
   const bool fitq_i8_allowed =
       cfg_.act_q8_fitq && fitq_cpu_i8_env_on() && cfg_.accum == cpu::Accum::F32 && cpu::is_x86_simd(isa_);

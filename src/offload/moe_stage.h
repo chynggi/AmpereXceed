@@ -584,6 +584,7 @@ class MoeStage {
     uint8_t* pool_dev = nullptr;
     size_t pool_bytes = 0;
     std::vector<const uint8_t*> host_blobs;
+    bool mmap_offload = false;
   };
   Placement placement() const;
   void hold(bool on);

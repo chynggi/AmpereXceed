@@ -105,6 +105,46 @@ StateShape state_shape(const model::ModelBinding& mb) {
   s.key_len = hp.key_length;
   s.value_len = hp.value_length > 0 ? hp.value_length : hp.key_length;
   s.ix_dim = hp.indexer_key_length;
+  if (hp.is_gemma4()) {
+    s.n_qsa = 0;
+    s.n_gdn = 0;
+    s.n_swa = 0;
+    int swa_kvh = 0, glob_kvh = 0;
+    for (int l = 0; l < hp.n_layer; ++l) {
+      const bool swa = (static_cast<size_t>(l) < hp.layer_is_swa.size()) ? (hp.layer_is_swa[static_cast<size_t>(l)] != 0) : false;
+      const int kvh = (static_cast<size_t>(l) < hp.head_count_kv_arr.size()) ? hp.head_count_kv_arr[static_cast<size_t>(l)] : hp.n_head_kv;
+      if (swa) {
+        ++s.n_swa;
+        swa_kvh = std::max(swa_kvh, kvh);
+      } else {
+        ++s.n_qsa;
+        glob_kvh = std::max(glob_kvh, kvh);
+      }
+    }
+    s.kv_heads = glob_kvh > 0 ? glob_kvh : hp.n_head_kv;
+    s.key_len = hp.key_length;
+    s.value_len = hp.value_length > 0 ? hp.value_length : hp.key_length;
+    s.swa_kv_heads = swa_kvh;
+    s.swa_key_len = hp.key_length_swa > 0 ? hp.key_length_swa : hp.key_length;
+    s.swa_value_len = hp.value_length_swa > 0 ? hp.value_length_swa : s.swa_key_len;
+    s.swa_window = hp.sliding_window > 0 ? hp.sliding_window : 1024;
+    s.ix_dim = 0;
+    s.ix_ratio = 1;
+    s.ix_matches_kv_dtype = true;  // no TurboQuant QJL sidecar on Gemma 4 Q4 KV
+    s.has_ix_ring = false;
+    s.ple_slots = 0;
+    const uint64_t H = static_cast<uint64_t>(hp.n_embd);
+    const uint64_t max_hd = static_cast<uint64_t>(std::max(s.key_len, s.swa_key_len));
+    const uint64_t qq = static_cast<uint64_t>(hp.n_head) * max_hd;
+    const uint64_t kvd = static_cast<uint64_t>(std::max(s.kv_heads, s.swa_kv_heads)) * max_hd;
+    const uint64_t K = static_cast<uint64_t>(hp.n_expert_used);
+    const uint64_t ff = static_cast<uint64_t>(hp.expert_ff);
+    const uint64_t fs = static_cast<uint64_t>(hp.shared_ff);
+    s.act_floats_per_row = 8 * H + 2 * qq + 2 * kvd + 3 * fs + K * (2 * ff + H) +
+                           static_cast<uint64_t>(hp.n_expert) + 64;
+    s.vocab = hp.effective_vocab();
+    return s;
+  }
   if (hp.is_mistral5()) {
     s.ix_ratio = 1;
     s.ple_slots = 0;
@@ -170,19 +210,22 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   uint64_t kv_per_head = 0;
   // Mistral 5 (ix_matches_kv_dtype) uses NVFP4 + 256-pt Hadamard for Q4 KV without TurboQuant QJL sidecar.
   const bool qjl_on = !s.ix_matches_kv_dtype && kv_qjl_env_enabled();
-  if (c.kv_mode.has_value()) {
-    kv_per_head = kv_k_span_bytes(*c.kv_mode, kl) + kv_v_span_bytes(*c.kv_mode, vl) +
-                  kv_k_scale_span_bytes(*c.kv_mode, kl) + kv_v_scale_span_bytes(*c.kv_mode, vl) +
-                  (qjl_on ? kv_qjl_span_bytes(*c.kv_mode, kl) : 0ULL);
-  } else if (c.kv_k_bytes == 0 && c.kv_v_bytes == 0 && c.kv_group_scale_bytes == 4) {
-    kv_per_head = kv_k_span_bytes(KvMode::Q4, kl) + kv_v_span_bytes(KvMode::Q4, vl) +
-                  kv_k_scale_span_bytes(KvMode::Q4, kl) + kv_v_scale_span_bytes(KvMode::Q4, vl) +
-                  (qjl_on ? kv_qjl_span_bytes(KvMode::Q4, kl) : 0ULL);
-  } else {
-    kv_per_head = kl * static_cast<uint64_t>(std::max(c.kv_k_bytes, 0)) +
-                  vl * static_cast<uint64_t>(std::max(c.kv_v_bytes, 0)) +
-                  (kl + vl) / 64 * static_cast<uint64_t>(std::max(c.kv_group_scale_bytes, 0));
-  }
+  auto kv_head_bytes = [&](uint64_t klen, uint64_t vlen) -> uint64_t {
+    if (c.kv_mode.has_value()) {
+      return kv_k_span_bytes(*c.kv_mode, klen) + kv_v_span_bytes(*c.kv_mode, vlen) +
+             kv_k_scale_span_bytes(*c.kv_mode, klen) + kv_v_scale_span_bytes(*c.kv_mode, vlen) +
+             (qjl_on ? kv_qjl_span_bytes(*c.kv_mode, klen) : 0ULL);
+    }
+    if (c.kv_k_bytes == 0 && c.kv_v_bytes == 0 && c.kv_group_scale_bytes == 4) {
+      return kv_k_span_bytes(KvMode::Q4, klen) + kv_v_span_bytes(KvMode::Q4, vlen) +
+             kv_k_scale_span_bytes(KvMode::Q4, klen) + kv_v_scale_span_bytes(KvMode::Q4, vlen) +
+             (qjl_on ? kv_qjl_span_bytes(KvMode::Q4, klen) : 0ULL);
+    }
+    return klen * static_cast<uint64_t>(std::max(c.kv_k_bytes, 0)) +
+           vlen * static_cast<uint64_t>(std::max(c.kv_v_bytes, 0)) +
+           (klen + vlen) / 64 * static_cast<uint64_t>(std::max(c.kv_group_scale_bytes, 0));
+  };
+  kv_per_head = kv_head_bytes(kl, vl);
   const uint64_t kv = q * static_cast<uint64_t>(std::max(s.kv_heads, 0)) * kv_per_head;
   uint64_t ix = 0;
   if (s.ix_matches_kv_dtype) {
@@ -202,7 +245,20 @@ StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   b.conv_per_request = static_cast<uint64_t>(std::max(s.n_gdn, 0)) * static_cast<uint64_t>(std::max(s.conv_hist, 0)) *
                        static_cast<uint64_t>(std::max(s.conv_dim, 0)) * 4;
   b.ple_per_request = static_cast<uint64_t>(std::max(s.ple_slots, 0)) * static_cast<uint64_t>(std::max(s.hch, 0)) * 4;
-  b.ring_per_request = s.has_ix_ring ? (q * ix_ratio * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4) : 0ULL;  // raw keys of the open indexer block
+  uint64_t swa_ring_b = 0;
+  if (s.n_swa > 0 && s.swa_kv_heads > 0 && s.swa_window > 0) {
+    // SWA ring allocates sliding_window + prefill_chunk/verify headroom (528) when ctx > sliding_window so
+    // chunked prefill & speculative chains never overwrite live window positions before attention reads them.
+    const uint64_t swa_with_headroom = static_cast<uint64_t>(s.swa_window) + 528ULL;
+    const uint64_t swa_cap = (ctx > 0) ? std::min<uint64_t>(ctx + 48ULL, swa_with_headroom) : swa_with_headroom;
+    const uint64_t swa_per_tok =
+        static_cast<uint64_t>(s.n_swa) * static_cast<uint64_t>(s.swa_kv_heads) *
+        kv_head_bytes(static_cast<uint64_t>(std::max(s.swa_key_len, 0)),
+                      static_cast<uint64_t>(std::max(s.swa_value_len, 0)));
+    swa_ring_b = swa_cap * swa_per_tok;
+  }
+  b.ring_per_request =
+      (s.has_ix_ring ? (q * ix_ratio * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4) : 0ULL) + swa_ring_b;
   b.per_request = b.kv_per_request + b.gdn_per_request + b.conv_per_request + b.ple_per_request + b.ring_per_request;
   b.frontier = static_cast<uint64_t>(std::max(c.frontier_nodes, 0)) * static_cast<uint64_t>(std::max(s.v_heads, 0)) *
                static_cast<uint64_t>(std::max(s.kd, 0)) * static_cast<uint64_t>(std::max(s.vd, 0)) *

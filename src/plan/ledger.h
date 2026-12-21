@@ -139,9 +139,11 @@ enum class IndexerStore : uint8_t {
 };
 struct StateShape {
   int n_qsa = 0, n_gdn = 0, kv_heads = 0, key_len = 0, value_len = 0, ix_dim = 0, ix_ratio = 4;
+  // Gemma 4 fixed-window SWA ring KV geometry (allocated per-request capped at min(ctx, swa_window))
+  int n_swa = 0, swa_kv_heads = 0, swa_key_len = 0, swa_value_len = 0, swa_window = 0;
   int v_heads = 0, kd = 0, vd = 0, k_heads = 0, conv_dim = 0, conv_hist = 3, hch = 0, ple_slots = 9;
   bool ix_matches_kv_dtype = false;  // Mistral 5 stores indexer keys in KV dtype (F16/F32) instead of PooledF32
-  bool has_ix_ring = true;           // false on Mistral 5 (unpooled per-token indexer, zero ring scratch)
+  bool has_ix_ring = true;           // false on Mistral 5 / Gemma 4 (no pooled indexer ring scratch)
   // activations of one window row (the engine's per-row buffers: HC streams, GDN / QSA / MoE scratch, routed cells)
   uint64_t act_floats_per_row = 0;
   int vocab = 0;             // logits per row

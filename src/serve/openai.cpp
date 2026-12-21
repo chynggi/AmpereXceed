@@ -220,10 +220,12 @@ class Router {
 
   Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs,
          bool mistral_dialect = false, bool strict_tools = false, int32_t require_tool_token_id = -1,
-         int32_t require_think_end_token_id = -1)
+         int32_t require_think_end_token_id = -1, bool gemma4_dialect = false)
       : state_(reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content)),
         tools_(tools),
         mistral_dialect_(mistral_dialect),
+        gemma4_dialect_(gemma4_dialect),
+        strip_think_leading_nl_(reasoning && gemma4_dialect),
         strict_tools_(strict_tools),
         require_tool_token_id_(require_tool_token_id),
         require_think_end_token_id_(require_think_end_token_id),
@@ -340,22 +342,26 @@ class Router {
     Json,
     MistralHeader,
     MistralArgs,
+    Gemma4Call,
   };
 
   const std::string& think_open_tag() const {
     static const std::string kQ = "<think>";
     static const std::string kM = "[THINK]";
-    return mistral_dialect_ ? kM : kQ;
+    static const std::string kG = "<|channel>thought";
+    return gemma4_dialect_ ? kG : (mistral_dialect_ ? kM : kQ);
   }
   const std::string& think_close_tag() const {
     static const std::string kQ = "</think>";
     static const std::string kM = "[/THINK]";
-    return mistral_dialect_ ? kM : kQ;
+    static const std::string kG = "<channel|>";
+    return gemma4_dialect_ ? kG : (mistral_dialect_ ? kM : kQ);
   }
   const std::string& tool_open_tag() const {
     static const std::string kQ = "<tool_call>";
     static const std::string kM = "[TOOL_CALLS]";
-    return mistral_dialect_ ? kM : kQ;
+    static const std::string kG = "<|tool_call>";
+    return gemma4_dialect_ ? kG : (mistral_dialect_ ? kM : kQ);
   }
 
   static std::string trim_ws(std::string_view sv) {
@@ -407,11 +413,103 @@ class Router {
     if (!strict_tools_ && on_tool_arg) on_tool_arg(cur_tc_idx_, s);
   }
 
+  const json* find_tool_fn(const std::string& name) const {
+    if (!defs_.is_array()) return nullptr;
+    for (const auto& t : defs_) {
+      if (!t.is_object()) continue;
+      const json& fn = t.contains("function") ? t["function"] : t;
+      if (!fn.is_object() || !fn.contains("name") || !fn["name"].is_string()) continue;
+      if (fn["name"].get<std::string>() == name) return &fn;
+    }
+    return nullptr;
+  }
+
+  static bool validate_json_schema_val(const json& val, const json& schema, int depth = 0) {
+    if (depth > 32) return false;
+    if (schema.is_boolean()) return schema.get<bool>();
+    if (!schema.is_object()) return true;
+    if (schema.contains("const") && val != schema["const"]) return false;
+    if (schema.contains("enum") && schema["enum"].is_array()) {
+      bool matched = false;
+      for (const auto& e : schema["enum"]) {
+        if (val == e) { matched = true; break; }
+      }
+      if (!matched) return false;
+    }
+    auto match_single_type = [&](const std::string& tp) -> bool {
+      if (tp == "object") return val.is_object();
+      if (tp == "array") return val.is_array();
+      if (tp == "string") return val.is_string();
+      if (tp == "integer") return val.is_number_integer();
+      if (tp == "number") return val.is_number();
+      if (tp == "boolean") return val.is_boolean();
+      if (tp == "null") return val.is_null();
+      return false;
+    };
+    if (schema.contains("type")) {
+      const json& t = schema["type"];
+      if (t.is_string()) {
+        if (!match_single_type(t.get<std::string>())) return false;
+      } else if (t.is_array()) {
+        bool any = false;
+        for (const auto& ti : t) {
+          if (ti.is_string() && match_single_type(ti.get<std::string>())) { any = true; break; }
+        }
+        if (!any) return false;
+      }
+    }
+    if (val.is_object()) {
+      if (schema.contains("required") && schema["required"].is_array()) {
+        for (const auto& r : schema["required"]) {
+          if (r.is_string() && !val.contains(r.get<std::string>())) return false;
+        }
+      }
+      const json* props = (schema.contains("properties") && schema["properties"].is_object()) ? &schema["properties"] : nullptr;
+      const bool has_ap = schema.contains("additionalProperties");
+      for (const auto& [k, v] : val.items()) {
+        if (props && props->contains(k)) {
+          if (!validate_json_schema_val(v, (*props)[k], depth + 1)) return false;
+        } else if (has_ap) {
+          const json& ap = schema["additionalProperties"];
+          if (ap.is_boolean()) {
+            if (!ap.get<bool>()) return false;
+          } else if (ap.is_object()) {
+            if (!validate_json_schema_val(v, ap, depth + 1)) return false;
+          }
+        }
+      }
+    } else if (val.is_array() && schema.contains("items")) {
+      const json& it = schema["items"];
+      if (it.is_boolean()) {
+        if (!it.get<bool>() && !val.empty()) return false;
+      } else if (it.is_object()) {
+        for (const auto& el : val) {
+          if (!validate_json_schema_val(el, it, depth + 1)) return false;
+        }
+      }
+    }
+    return true;
+  }
+
   void finish_tool_call() {
     if (strict_tools_) {
       bool valid_obj = false;
       try {
-        valid_obj = parse_json_bounded(cur_tc_.args).is_object();
+        const json parsed = parse_json_bounded(cur_tc_.args);
+        valid_obj = parsed.is_object();
+        if (valid_obj) {
+          const json* fn = find_tool_fn(cur_tc_.name);
+          if (!fn) {
+            valid_obj = false;
+          } else if (fn->contains("parameters") && !(*fn)["parameters"].is_null()) {
+            json pschema = (*fn)["parameters"];
+            if (pschema.is_object() && !pschema.empty() && !pschema.contains("type") &&
+                !pschema.contains("enum") && !pschema.contains("const")) {
+              pschema["type"] = "object";
+            }
+            valid_obj = validate_json_schema_val(parsed, pschema);
+          }
+        }
       } catch (const std::exception&) {
         valid_obj = false;
       }
@@ -422,6 +520,8 @@ class Router {
         if (on_tool) on_tool(cur_tc_);
       } else if (mistral_dialect_) {
         emit(Part::Content, "[TOOL_CALLS]" + m_raw_hdr_ + "[ARGS]" + cur_tc_.args);
+      } else if (gemma4_dialect_) {
+        emit(Part::Content, "<|tool_call>" + g4_raw_body_ + "<tool_call|>");
       }
     } else {
       ++n_tools_;
@@ -435,10 +535,12 @@ class Router {
     cur_param_type_.clear();
     cur_strip_leading_nl_ = false;
     cur_param_saw_open_tc_ = false;
+    g4_raw_body_.clear();
   }
 
   void reset_tool_state() {
-    tool_phase_ = mistral_dialect_ ? ToolPhase::MistralHeader : ToolPhase::Header;
+    tool_phase_ = gemma4_dialect_ ? ToolPhase::Gemma4Call
+                                  : (mistral_dialect_ ? ToolPhase::MistralHeader : ToolPhase::Header);
     tool_started_ = false;
     cur_tc_ = ToolCall{};
     cur_props_ = nullptr;
@@ -452,6 +554,7 @@ class Router {
     m_json_in_str_ = false;
     m_json_esc_ = false;
     m_raw_hdr_.clear();
+    g4_raw_body_.clear();
   }
 
   void emit_non_string_value(std::string v) {
@@ -498,6 +601,169 @@ class Router {
     } catch (const std::exception&) {
       return false;
     }
+  }
+
+  // Recursive-descent parser for Gemma 4 native tool-call DSL:
+  //   call:NAME{k:<|"|>v<|"|>,n:42,b:true,arr:[1,2],obj:{x:<|"|>y<|"|>}}
+  static bool parse_gemma4_tool_call(const std::string& body, ToolCall& tc) {
+    static constexpr std::string_view kQuote = "<|\"|>";
+    const size_t n = body.size();
+    size_t i = 0;
+    auto skip_ws = [&]() {
+      while (i < n && (body[i] == ' ' || body[i] == '\t' || body[i] == '\r' || body[i] == '\n')) ++i;
+    };
+    skip_ws();
+    if (i < n && body[i] == '{') return parse_json_call(body, tc);
+    if (n - i >= 5 && body.compare(i, 5, "call:") == 0) i += 5;
+    skip_ws();
+    const size_t name_start = i;
+    while (i < n && body[i] != '{' && body[i] != ' ' && body[i] != '\t' && body[i] != '\r' && body[i] != '\n') ++i;
+    const std::string name = body.substr(name_start, i - name_start);
+    if (name.empty()) return false;
+    skip_ws();
+    if (i >= n) {
+      tc.name = name;
+      tc.args = "{}";
+      return true;
+    }
+    if (body[i] != '{') return false;
+
+    int depth = 0;
+    constexpr int kMaxDepth = 64;
+    std::function<bool(json&)> parse_val;
+    std::function<bool(std::string&)> parse_str = [&](std::string& out) -> bool {
+      if (n - i >= kQuote.size() && body.compare(i, kQuote.size(), kQuote) == 0) {
+        i += kQuote.size();
+        const size_t end = body.find(kQuote, i);
+        if (end == std::string::npos) return false;
+        out.assign(body.data() + i, end - i);
+        i = end + kQuote.size();
+        return true;
+      }
+      if (i < n && body[i] == '"') {
+        const size_t st = i++;
+        bool esc = false;
+        while (i < n) {
+          const char ch = body[i++];
+          if (esc) { esc = false; continue; }
+          if (ch == '\\') { esc = true; continue; }
+          if (ch == '"') {
+            try {
+              out = json::parse(body.data() + st, body.data() + i).get<std::string>();
+              return true;
+            } catch (const std::exception&) {
+              return false;
+            }
+          }
+        }
+        return false;
+      }
+      return false;
+    };
+
+    auto parse_obj = [&](json& out) -> bool {
+      if (i >= n || body[i] != '{' || ++depth > kMaxDepth) return false;
+      ++i;
+      out = json::object();
+      skip_ws();
+      if (i < n && body[i] == '}') {
+        ++i;
+        --depth;
+        return true;
+      }
+      for (;;) {
+        skip_ws();
+        std::string key;
+        if (!parse_str(key)) {
+          const size_t ks = i;
+          while (i < n && body[i] != ':' && body[i] != '}' && body[i] != ',') ++i;
+          key = trim_ws(std::string_view(body.data() + ks, i - ks));
+        }
+        if (key.empty()) return false;
+        skip_ws();
+        if (i >= n || body[i] != ':') return false;
+        ++i;
+        json val;
+        if (!parse_val(val)) return false;
+        out[std::move(key)] = std::move(val);
+        skip_ws();
+        if (i < n && body[i] == ',') {
+          ++i;
+          continue;
+        }
+        if (i < n && body[i] == '}') {
+          ++i;
+          --depth;
+          return true;
+        }
+        return false;
+      }
+    };
+
+    auto parse_arr = [&](json& out) -> bool {
+      if (i >= n || body[i] != '[' || ++depth > kMaxDepth) return false;
+      ++i;
+      out = json::array();
+      skip_ws();
+      if (i < n && body[i] == ']') {
+        ++i;
+        --depth;
+        return true;
+      }
+      for (;;) {
+        json elem;
+        if (!parse_val(elem)) return false;
+        out.push_back(std::move(elem));
+        skip_ws();
+        if (i < n && body[i] == ',') {
+          ++i;
+          continue;
+        }
+        if (i < n && body[i] == ']') {
+          ++i;
+          --depth;
+          return true;
+        }
+        return false;
+      }
+    };
+
+    parse_val = [&](json& out) -> bool {
+      skip_ws();
+      if (i >= n) return false;
+      std::string s;
+      if (parse_str(s)) {
+        out = std::move(s);
+        return true;
+      }
+      if (body[i] == '{') return parse_obj(out);
+      if (body[i] == '[') return parse_arr(out);
+      const size_t st = i;
+      while (i < n && body[i] != ',' && body[i] != '}' && body[i] != ']') ++i;
+      const std::string tok = trim_ws(std::string_view(body.data() + st, i - st));
+      if (tok.empty()) return false;
+      if (tok == "true") { out = true; return true; }
+      if (tok == "false") { out = false; return true; }
+      if (tok == "null") { out = nullptr; return true; }
+      try {
+        const json parsed = json::parse(tok);
+        if (parsed.is_number()) {
+          out = parsed;
+          return true;
+        }
+      } catch (const std::exception&) {
+      }
+      out = tok;
+      return true;
+    };
+
+    json args;
+    if (!parse_obj(args)) return false;
+    skip_ws();
+    if (i != n) return false;
+    tc.name = name;
+    tc.args = args.dump(-1, ' ', false, json::error_handler_t::replace);
+    return true;
   }
 
   enum class ParamCloseKind : uint8_t { None, ParamTag, OuterClose };
@@ -603,6 +869,18 @@ class Router {
   }
 
   void flush_tool() {
+    if (tool_phase_ == ToolPhase::Gemma4Call) {
+      ToolCall tc;
+      if (!strict_tools_ && parse_gemma4_tool_call(rb_, tc)) {
+        start_tool_call(tc.name);
+        emit_tool_arg_delta(tc.args);
+        finish_tool_call();
+      } else {
+        emit(Part::Content, "<|tool_call>" + rb_);
+      }
+      reset_tool_state();
+      return;
+    }
     if (tool_phase_ == ToolPhase::MistralHeader) {
       emit(Part::Content, "[TOOL_CALLS]" + rb_);
       reset_tool_state();
@@ -702,6 +980,19 @@ class Router {
           }
           if (rb_.empty()) return;
           const std::string& open_think = think_open_tag();
+          if (gemma4_dialect_) {
+            static const std::string kG4Empty = "<|channel><channel|>";
+            if (rb_.size() < kG4Empty.size() && kG4Empty.compare(0, rb_.size(), rb_) == 0 &&
+                rb_.size() > 10 && open_think.compare(0, rb_.size(), rb_) != 0) {
+              return;
+            }
+            if (rb_.size() >= kG4Empty.size() && rb_.compare(0, kG4Empty.size(), kG4Empty) == 0) {
+              think_ws_.clear();
+              rb_.erase(0, kG4Empty.size());
+              state_ = State::ContentStart;
+              continue;
+            }
+          }
           if (rb_.size() < open_think.size()) {
             if (open_think.compare(0, rb_.size(), rb_) == 0) return;  // wait for full <think> / [THINK]
             rb_.insert(0, think_ws_);
@@ -712,6 +1003,7 @@ class Router {
           if (rb_.compare(0, open_think.size(), open_think) == 0) {
             think_ws_.clear();
             rb_.erase(0, open_think.size());
+            strip_think_leading_nl_ = gemma4_dialect_;
             state_ = State::Reasoning;
             continue;
           }
@@ -721,6 +1013,17 @@ class Router {
           continue;
         }
         case State::Reasoning: {
+          if (strip_think_leading_nl_ && !rb_.empty()) {
+            if (rb_[0] == '\r') {
+              if (rb_.size() == 1) return;
+              if (rb_[1] == '\n') rb_.erase(0, 2);
+              else rb_.erase(0, 1);
+            } else if (rb_[0] == '\n') {
+              rb_.erase(0, 1);
+            }
+            strip_think_leading_nl_ = false;
+            if (rb_.empty()) return;
+          }
           if (require_think_end_token_id_ >= 0) {
             emit(Part::Reasoning, rb_);
             rb_.clear();
@@ -1109,6 +1412,25 @@ class Router {
               }
               return;
             }
+            case ToolPhase::Gemma4Call: {
+              static const std::string close_g4 = "<tool_call|>";
+              const size_t p_close = rb_.find(close_g4);
+              if (p_close == std::string::npos) return;
+              const std::string body = rb_.substr(0, p_close);
+              rb_.erase(0, p_close + close_g4.size());
+              ToolCall tc;
+              if (parse_gemma4_tool_call(body, tc)) {
+                g4_raw_body_ = body;
+                start_tool_call(tc.name);
+                emit_tool_arg_delta(tc.args);
+                finish_tool_call();
+              } else {
+                emit(Part::Content, "<|tool_call>" + body + close_g4);
+              }
+              reset_tool_state();
+              state_ = State::ContentStart;
+              continue;
+            }
           }
           return;
         }
@@ -1119,6 +1441,8 @@ class Router {
   State state_;
   bool tools_;
   bool mistral_dialect_ = false;
+  bool gemma4_dialect_ = false;
+  bool strip_think_leading_nl_ = false;
   bool strict_tools_ = false;
   int32_t require_tool_token_id_ = -1;
   int32_t require_think_end_token_id_ = -1;
@@ -1141,6 +1465,7 @@ class Router {
   bool m_json_in_str_ = false;
   bool m_json_esc_ = false;
   std::string m_raw_hdr_;
+  std::string g4_raw_body_;
   int n_tools_ = 0;
   bool stopped_ = false;
 };
@@ -1764,8 +2089,10 @@ struct Api::Impl {
   std::shared_ptr<const VocabTrie> trie;
   ApiConfig c;
   int32_t think_start = -1;
+  int32_t think_header = -1;
   int32_t think_end = -1;
   bool mistral_dialect = false;
+  bool gemma4_dialect = false;
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
 
   int32_t active_vocab() const {
@@ -1796,9 +2123,14 @@ struct Api::Impl {
     const int32_t m_think_s = find_active("[THINK]");
     const int32_t m_think_e = find_active("[/THINK]");
     const int32_t m_tool = find_active("[TOOL_CALLS]");
+    const int32_t g_think_s = find_active("<|channel>");
+    const int32_t g_think_e = find_active("<channel|>");
+    const int32_t g_tool = find_active("<|tool_call>");
     mistral_dialect = (m_think_s >= 0 || m_tool >= 0) && q_think_s < 0 && q_tool < 0;
-    think_start = (q_think_s >= 0) ? q_think_s : m_think_s;
-    think_end = (q_think_e >= 0) ? q_think_e : m_think_e;
+    gemma4_dialect = !mistral_dialect && (g_think_e >= 0 || g_tool >= 0) && q_think_s < 0 && q_tool < 0;
+    think_start = (q_think_s >= 0) ? q_think_s : (m_think_s >= 0 ? m_think_s : g_think_s);
+    think_header = gemma4_dialect ? find_active("thought") : -1;
+    think_end = (q_think_e >= 0) ? q_think_e : (m_think_e >= 0 ? m_think_e : g_think_e);
     auto ws = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(std::max<int32_t>(0, nv)), 0);
     for (int32_t id = 0; id < nv; ++id) {
       if (tok.is_special(id) || tok.type(id) == kTokUnused) continue;
@@ -2114,11 +2446,353 @@ struct Api::Impl {
     return false;
   }
 
+  static bool is_g4_bare_key(const std::string& k) {
+    if (k.empty() || k.size() > 64) return false;
+    auto is_alpha = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
+    auto is_alnum = [&](char c) { return is_alpha(c) || (c >= '0' && c <= '9') || c == '-'; };
+    if (!is_alpha(k[0])) return false;
+    for (size_t i = 1; i < k.size(); ++i) {
+      if (!is_alnum(k[i])) return false;
+    }
+    return true;
+  }
+
+  static std::string g4_const_expr(const json& v, int depth = 0) {
+    if (depth > 16) throw std::runtime_error("const/enum nesting depth exceeded");
+    if (v.is_string()) {
+      const std::string s = v.get<std::string>();
+      if (s.find("<|\"|>") != std::string::npos) {
+        throw std::runtime_error("Gemma 4 DSL string literal cannot contain <|\"|>");
+      }
+      return gbnf_literal("<|\"|>" + s + "<|\"|>");
+    }
+    if (v.is_boolean()) return v.get<bool>() ? "\"true\"" : "\"false\"";
+    if (v.is_null()) return "\"null\"";
+    if (v.is_number()) return gbnf_literal(v.dump());
+    if (v.is_array()) {
+      std::string out = "\"[\" vxws";
+      for (size_t i = 0; i < v.size(); ++i) {
+        if (i > 0) out += " vxws \",\" vxws";
+        out += " " + g4_const_expr(v[i], depth + 1);
+      }
+      out += " vxws \"]\"";
+      return out;
+    }
+    if (v.is_object()) {
+      std::string out = "\"{\" vxws";
+      size_t idx = 0;
+      for (const auto& [k, val] : v.items()) {
+        if (idx++ > 0) out += " vxws \",\" vxws";
+        const std::string kl = is_g4_bare_key(k) ? gbnf_literal(k) : gbnf_literal("<|\"|>" + k + "<|\"|>");
+        out += " " + kl + " vxws \":\" vxws " + g4_const_expr(val, depth + 1);
+      }
+      out += " vxws \"}\"";
+      return out;
+    }
+    throw std::runtime_error("unsupported const/enum value type");
+  }
+
+  // Compiles a JSON Schema object into Gemma 4 tool-call DSL GBNF rules rooted at `root_name`.
+  // Under `strict == true`, any unsupported JSON Schema constraint throws std::runtime_error (surfaced as HTTP 400).
+  static void build_gemma4_schema_gbnf(const json& raw_schema, const std::string& pfx,
+                                       bool strict, std::string& out_rules, std::string& out_rule_name) {
+    int seq = 0;
+    auto fresh = [&](const char* tag) -> std::string {
+      return std::format("{}-{}-{}", pfx, tag, seq++);
+    };
+    auto join_seq = [](const std::string& a, const std::string& b) -> std::string {
+      if (a.empty()) return b;
+      if (b.empty()) return a;
+      return a + " " + b;
+    };
+
+    static const std::unordered_set<std::string> kUnsupportedStrict = {
+        "anyOf", "oneOf", "allOf", "not", "$ref", "$defs", "definitions",
+        "pattern", "format", "minLength", "maxLength",
+        "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+        "minItems", "maxItems", "uniqueItems",
+        "minProperties", "maxProperties", "patternProperties",
+        "dependencies", "dependentRequired", "dependentSchemas",
+        "if", "then", "else", "prefixItems", "contains", "propertyNames",
+        "unevaluatedProperties", "unevaluatedItems",
+    };
+
+    std::function<std::string(const json&, int)> compile = [&](const json& s, int depth) -> std::string {
+      if (depth > 24) throw std::runtime_error("JSON Schema nesting depth exceeded");
+      if (s.is_boolean()) {
+        if (!s.get<bool>()) throw std::runtime_error("unsatisfiable boolean false schema");
+        return "vxg4val";
+      }
+      if (!s.is_object()) throw std::runtime_error("schema node must be a JSON object or boolean");
+      if (strict) {
+        for (auto it = s.begin(); it != s.end(); ++it) {
+          const std::string& k = it.key();
+          if (kUnsupportedStrict.count(k)) {
+            throw std::runtime_error(std::format("unsupported JSON Schema keyword '{}' for Gemma 4 strict tool calling", k));
+          }
+        }
+      }
+      if (s.contains("const")) {
+        const std::string rn = fresh("c");
+        out_rules += rn + " ::= " + g4_const_expr(s["const"]) + "\n";
+        return rn;
+      }
+      if (s.contains("enum")) {
+        if (!s["enum"].is_array() || s["enum"].empty()) {
+          throw std::runtime_error("enum must be a non-empty array");
+        }
+        std::string alts;
+        for (const auto& ev : s["enum"]) {
+          alts += (alts.empty() ? "" : " | ") + g4_const_expr(ev);
+        }
+        const std::string rn = fresh("e");
+        out_rules += rn + " ::= " + alts + "\n";
+        return rn;
+      }
+
+      auto compile_object = [&]() -> std::string {
+        std::unordered_set<std::string> req_set;
+        std::vector<std::string> req_order;
+        if (s.contains("required")) {
+          if (!s["required"].is_array()) throw std::runtime_error("required must be an array of strings");
+          for (const auto& rq : s["required"]) {
+            if (!rq.is_string()) throw std::runtime_error("required entries must be strings");
+            const std::string k = rq.get<std::string>();
+            if (req_set.insert(k).second) req_order.push_back(k);
+          }
+        }
+
+        bool allow_extra = true;
+        std::string extra_val_rule = "vxg4val";
+        if (s.contains("additionalProperties")) {
+          const json& ap = s["additionalProperties"];
+          if (ap.is_boolean()) {
+            allow_extra = ap.get<bool>();
+          } else if (ap.is_object()) {
+            allow_extra = true;
+            extra_val_rule = compile(ap, depth + 1);
+          } else {
+            throw std::runtime_error("additionalProperties must be a boolean or schema object");
+          }
+        }
+
+        struct PropEntry {
+          std::string prop_rule;
+          bool required = false;
+        };
+        std::vector<PropEntry> entries;
+        std::unordered_set<std::string> seen_props;
+        auto add_prop = [&](const std::string& k, const std::string& vr, bool is_req) {
+          if (!is_g4_bare_key(k) && k.find("<|\"|>") != std::string::npos) {
+            throw std::runtime_error("property name cannot contain <|\"|>");
+          }
+          const std::string kl = is_g4_bare_key(k) ? gbnf_literal(k) : gbnf_literal("<|\"|>" + k + "<|\"|>");
+          const std::string pr = fresh("p");
+          out_rules += pr + " ::= " + kl + " vxws \":\" vxws " + vr + "\n";
+          entries.push_back({pr, is_req});
+        };
+
+        if (s.contains("properties")) {
+          if (!s["properties"].is_object()) throw std::runtime_error("properties must be an object");
+          for (const auto& [k, ps] : s["properties"].items()) {
+            seen_props.insert(k);
+            const std::string vr = compile(ps, depth + 1);
+            add_prop(k, vr, req_set.count(k) > 0);
+          }
+        }
+        for (const auto& rk : req_order) {
+          if (!seen_props.count(rk)) {
+            if (!allow_extra) {
+              throw std::runtime_error(std::format("required property '{}' is not declared and additionalProperties is false", rk));
+            }
+            add_prop(rk, extra_val_rule, true);
+          }
+        }
+
+        if (strict && !entries.empty() && allow_extra) {
+          throw std::runtime_error(
+              "Gemma 4 strict tool schema with declared properties requires additionalProperties: false");
+        }
+
+        std::string extra_pair;
+        if (allow_extra) {
+          if (extra_val_rule == "vxg4val") {
+            extra_pair = "vxg4pair";
+          } else {
+            extra_pair = fresh("ap");
+            out_rules += extra_pair + " ::= vxg4key vxws \":\" vxws " + extra_val_rule + "\n";
+          }
+        }
+
+        const std::string obj_r = fresh("obj");
+        if (entries.empty()) {
+          if (!allow_extra) {
+            out_rules += obj_r + " ::= \"{\" vxws \"}\"\n";
+          } else if (extra_pair == "vxg4pair") {
+            return "vxg4obj";
+          } else {
+            out_rules += obj_r + " ::= \"{\" vxws (" + extra_pair + " (vxws \",\" vxws " + extra_pair + ")*)? vxws \"}\"\n";
+          }
+          return obj_r;
+        }
+
+        const size_t M = entries.size();
+        std::vector<uint8_t> need_f(M + 1, 0);
+        need_f[0] = 1;
+        for (size_t i = 0; i < M; ++i) {
+          if (need_f[i] && !entries[i].required) need_f[i + 1] = 1;
+        }
+        std::vector<std::string> tail_f(M + 1), tail_t(M + 1);
+        if (!extra_pair.empty()) {
+          if (need_f[M]) {
+            tail_f[M] = fresh("ef");
+            out_rules += tail_f[M] + " ::= (" + extra_pair + " (vxws \",\" vxws " + extra_pair + ")*)?\n";
+          }
+          tail_t[M] = fresh("et");
+          out_rules += tail_t[M] + " ::= (vxws \",\" vxws " + extra_pair + ")*\n";
+        }
+        for (size_t i = M; i-- > 0;) {
+          const auto& e = entries[i];
+          if (i > 0) {
+            tail_t[i] = fresh("tt");
+            if (e.required) {
+              out_rules += tail_t[i] + " ::= " + join_seq("vxws \",\" vxws " + e.prop_rule, tail_t[i + 1]) + "\n";
+            } else {
+              out_rules += tail_t[i] + " ::= " + join_seq("(vxws \",\" vxws " + e.prop_rule + ")?", tail_t[i + 1]) + "\n";
+            }
+          }
+          if (need_f[i]) {
+            tail_f[i] = fresh("tf");
+            const std::string take = join_seq(e.prop_rule, tail_t[i + 1]);
+            if (e.required) {
+              out_rules += tail_f[i] + " ::= " + take + "\n";
+            } else if (tail_f[i + 1].empty()) {
+              out_rules += tail_f[i] + " ::= (" + take + ")?\n";
+            } else {
+              out_rules += tail_f[i] + " ::= " + take + " | " + tail_f[i + 1] + "\n";
+            }
+          }
+        }
+        out_rules += obj_r + " ::= \"{\" vxws " + tail_f[0] + " vxws \"}\"\n";
+        return obj_r;
+      };
+
+      auto compile_array = [&]() -> std::string {
+        if (!s.contains("items")) return "vxg4arr";
+        const json& it = s["items"];
+        if (it.is_boolean()) {
+          if (!it.get<bool>()) {
+            const std::string rn = fresh("arr");
+            out_rules += rn + " ::= \"[\" vxws \"]\"\n";
+            return rn;
+          }
+          return "vxg4arr";
+        }
+        const std::string el = compile(it, depth + 1);
+        const std::string rn = fresh("arr");
+        out_rules += rn + " ::= \"[\" vxws (" + el + " (vxws \",\" vxws " + el + ")*)? vxws \"]\"\n";
+        return rn;
+      };
+
+      auto compile_type = [&](const std::string& tp) -> std::string {
+        if (tp == "object") return compile_object();
+        if (tp == "array") return compile_array();
+        if (tp == "string") return "vxg4str";
+        if (tp == "integer") return "vxg4int";
+        if (tp == "number") return "vxg4num";
+        if (tp == "boolean") return "vxg4bool";
+        if (tp == "null") return "vxg4null";
+        throw std::runtime_error(std::format("unsupported JSON Schema type '{}'", tp));
+      };
+
+      if (s.contains("type")) {
+        const json& t = s["type"];
+        if (t.is_string()) return compile_type(t.get<std::string>());
+        if (t.is_array() && !t.empty()) {
+          std::string alts;
+          for (const auto& ti : t) {
+            if (!ti.is_string()) throw std::runtime_error("type array entries must be strings");
+            alts += (alts.empty() ? "" : " | ") + compile_type(ti.get<std::string>());
+          }
+          const std::string rn = fresh("u");
+          out_rules += rn + " ::= " + alts + "\n";
+          return rn;
+        }
+        throw std::runtime_error("type must be a string or non-empty array of strings");
+      }
+      if (s.contains("properties") || s.contains("required") || s.contains("additionalProperties")) {
+        return compile_object();
+      }
+      if (s.contains("items")) return compile_array();
+      return "vxg4val";
+    };
+
+    const json norm = normalize_tool_param_schema(raw_schema);
+    if (strict && norm.is_object() && norm.contains("type") && norm["type"].is_string() &&
+        norm["type"].get<std::string>() != "object") {
+      throw std::runtime_error("strict tool parameters root schema must have type \"object\"");
+    }
+    out_rule_name = compile(norm, 0);
+  }
+
   // The Qwen3.8/Qwen4 template's call form as a grammar: per declared function its own parameter names (required
   // parameters enforced in schema order, optional parameters freely allowed) and values typed by its JSON schema
   // (integer / number / boolean / string enum exact; other strings and objects as multi-line free text allowing
   // HTML/JSX/XML/C++ '<' lines and excluding only the exact '</parameter>' closing tag line).
   std::string tool_gbnf(const json& tools, const std::string& only, bool parallel, bool after_trigger = false) const {
+    if (gemma4_dialect) {
+      std::string g, alts, schema_rules;
+      int n_fn = 0;
+      for (const auto& t : tools) {
+        const json& fn = t.contains("function") ? t["function"] : t;
+        const std::string name = fn.value("name", std::string());
+        if (name.empty() || (!only.empty() && name != only)) continue;
+        const bool strict = fn.contains("strict") && fn["strict"].is_boolean() && fn["strict"].get<bool>();
+        std::string args_rule = "vxg4obj";
+        if (fn.contains("parameters") && !fn["parameters"].is_null()) {
+          const json& params = fn["parameters"];
+          if (params.is_boolean()) {
+            if (!params.get<bool>()) {
+              throw ApiError(400, std::format("tool '{}' parameters schema is false (unsatisfiable)", name),
+                             "invalid_request_error", "tools");
+            }
+          } else if (params.is_object() && !params.empty()) {
+            const std::string pfx = std::format("vxg4s{}", n_fn);
+            try {
+              std::string sub_rules, sub_root;
+              build_gemma4_schema_gbnf(params, pfx, strict, sub_rules, sub_root);
+              schema_rules += sub_rules;
+              args_rule = sub_root;
+            } catch (const std::exception& e) {
+              if (strict) {
+                throw ApiError(400, std::format("tool '{}' strict parameters schema: {}", name, e.what()),
+                               "invalid_request_error", "tools");
+              }
+            }
+          }
+        }
+        const std::string rf = std::format("vxf{}", n_fn);
+        g += rf + " ::= " + gbnf_literal(name) + " " + args_rule + "\n";
+        alts += (alts.empty() ? "" : " | ") + rf;
+        ++n_fn;
+      }
+      if (n_fn == 0) throw ApiError(400, "tool_choice names no declared function", "invalid_request_error", "tool_choice");
+      g += parallel ? "root ::= vxcall (vxws vxcall)*\n" : "root ::= vxcall\n";
+      g += "vxcall ::= \"<|tool_call>call:\" (" + alts + ") \"<tool_call|>\"\n";
+      if (!schema_rules.empty()) g += schema_rules;
+      g += "vxws ::= [ \\t\\n]{0,4}\n";
+      g += "vxg4obj ::= \"{\" vxws (vxg4pair (vxws \",\" vxws vxg4pair)*)? vxws \"}\"\n";
+      g += "vxg4pair ::= vxg4key vxws \":\" vxws vxg4val\n";
+      g += "vxg4key ::= [A-Za-z_][A-Za-z0-9_-]{0,63}\n";
+      g += "vxg4arr ::= \"[\" vxws (vxg4val (vxws \",\" vxws vxg4val)*)? vxws \"]\"\n";
+      g += "vxg4val ::= vxg4obj | vxg4arr | vxg4str | vxg4num | vxg4bool | vxg4null\n";
+      g += "vxg4str ::= \"<|\\\"|>\" [^<]* \"<|\\\"|>\"\n";
+      g += "vxg4int ::= \"-\"? (\"0\" | [1-9] [0-9]{0,15})\n";
+      g += "vxg4num ::= \"-\"? (\"0\" | [1-9] [0-9]{0,15}) (\".\" [0-9]{1,16})? ([eE] [+-]? [0-9]{1,4})?\n";
+      g += "vxg4bool ::= \"true\" | \"false\"\n";
+      g += "vxg4null ::= \"null\"\n";
+      return g;
+    }
     if (mistral_dialect) {
       std::string g, alts, schema_rules;
       bool need_generic_obj = false;
@@ -2456,15 +3130,15 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     // Inspect only the final assistant generation prompt suffix for an unclosed template-prefilled <think>/[THINK],
     // so earlier turns never cause a false positive.
     size_t tail_pos = std::string::npos;
-    for (const std::string_view marker : {"<|im_start|>", "<|start_header_id|>", "[/INST]", "[/TOOL_RESULTS]"}) {
+    for (const std::string_view marker : {"<|im_start|>", "<|start_header_id|>", "[/INST]", "[/TOOL_RESULTS]", "<|turn>model"}) {
       const size_t p = rendered_raw.rfind(marker);
       if (p != std::string::npos && (tail_pos == std::string::npos || p > tail_pos)) tail_pos = p;
     }
     const std::string_view tail = (tail_pos != std::string::npos)
         ? std::string_view(rendered_raw).substr(tail_pos)
         : std::string_view(rendered_raw);
-    const std::string_view open_tag = mistral_dialect ? "[THINK]" : "<think>";
-    const std::string_view close_tag = mistral_dialect ? "[/THINK]" : "</think>";
+    const std::string_view open_tag = gemma4_dialect ? "<|channel>" : (mistral_dialect ? "[THINK]" : "<think>");
+    const std::string_view close_tag = gemma4_dialect ? "<channel|>" : (mistral_dialect ? "[/THINK]" : "</think>");
     const size_t o = tail.rfind(open_tag), cl = tail.rfind(close_tag);
     reasoning_start = o != std::string_view::npos && (cl == std::string_view::npos || cl < o);
     std::vector<std::pair<size_t, size_t>> literal_spans;
@@ -2635,6 +3309,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     g.shared_prefix = g.reuse ? shared : 0;
     g.start_in_think = reasoning;
     g.think_start_id = think_start;
+    g.think_header_id = think_header;
     g.think_end_id = think_end;
     g.ws_tokens = ws_tokens;
     const json tools = validate_tools(j);
@@ -2742,7 +3417,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
         (g.sampler.grammar != nullptr && reasoning && think_end >= 0 && gbnf_trigger == -2) ? think_end : -1;
     g.has_tools = tools_active;
     Router router(reasoning, allow_think_open, tools_active, std::move(stops), tools, mistral_dialect,
-                  strict_tools_active, require_tool_tok, require_think_end_tok);
+                  strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect);
     const bool want_lp = g.want_top_logprobs >= 0;
     auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                           "chatcmpl-" + random_hex(8), c.model_id, want_lp, std::max(0, g.want_top_logprobs));

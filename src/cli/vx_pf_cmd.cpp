@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "gemma4/gemma4_engine.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -383,6 +384,7 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_kcheck(mf, mb, o);
   gpu::Config c = engine_config(o, 256, 1);
   gpu::PfConfig pc = pf_config(o, c.sel, c.card);
   pc.chunk = std::min(pc.chunk, 4096);
@@ -419,6 +421,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_prefill(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_prefill(mf, mb, o);
   struct P {
     std::string name;
     std::vector<int32_t> ids;
@@ -1056,6 +1059,7 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) fail("pf-oomtest is for qwen4exp; for mistral5 use `vx-prefill prefill`");
+  if (mb.hp.is_gemma4()) fail("pf-oomtest is for qwen4exp; for gemma4 use `vx-prefill prefill`");
   std::vector<std::string> names;
   std::vector<std::vector<int32_t>> ids;
   size_t longest = 0;

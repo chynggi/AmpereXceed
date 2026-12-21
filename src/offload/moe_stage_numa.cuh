@@ -228,6 +228,12 @@ struct MoeStage::Impl {
   bool pool_host_alloc = false;
   std::vector<void*> pool_fallback_chunks;
   bool static_excl_active = false;
+  bool mmap_offload_active = false;
+  gpu::PullJob* mmap_pulls_host = nullptr;
+  int32_t* mmap_npulls_host = nullptr;
+  uint8_t* mmap_bounce_host = nullptr;
+  uint64_t mmap_bounce_bytes = 0;
+  int mmap_bounce_slots = 0;
   int static_excl_mode_used = -1;
   uint64_t static_excl_usable_ram_b = 0;
   bool uniform_prior = false;
@@ -739,6 +745,11 @@ struct MoeStage::Impl {
     }
     if (ctl) { (void)cudaFreeHost(ctl); ctl = nullptr; }
     if (rep) { (void)cudaFreeHost(rep); rep = nullptr; }
+    if (mmap_pulls_host) { (void)cudaFreeHost(mmap_pulls_host); mmap_pulls_host = nullptr; }
+    if (mmap_npulls_host) { (void)cudaFreeHost(mmap_npulls_host); mmap_npulls_host = nullptr; }
+    if (mmap_bounce_host) { (void)cudaFreeHost(mmap_bounce_host); mmap_bounce_host = nullptr; }
+    mmap_bounce_bytes = 0;
+    mmap_bounce_slots = 0;
     if (p1_ready_host) { (void)cudaFreeHost(p1_ready_host); p1_ready_host = nullptr; }
     if (ev_main) { (void)cudaEventDestroy(ev_main); ev_main = nullptr; }
     if (ev_side) { (void)cudaEventDestroy(ev_side); ev_side = nullptr; }
@@ -1160,7 +1171,8 @@ struct MoeStage::Impl {
     std::vector<std::pair<int, int>> pick;  // the experts the new slots take, in value order
     for (size_t i : order) {
       const size_t c = static_cast<size_t>(cls_of_layer[i / E]);
-      if (cls_bytes[c] > room || !host_ptr[i]) continue;  // no RAM copy (static zone): never a dynamic slot
+      const bool has_host = (host_ptr[i] != 0) || (mmap_offload_active && i < hex.size() && hex[i].gate_slab != nullptr);
+      if (cls_bytes[c] > room || !has_host) continue;  // no RAM/mmap copy (static zone): never a dynamic slot
       room -= cls_bytes[c];
       ++more[c];
       pick.push_back({static_cast<int>(i / E), static_cast<int>(i % E)});
@@ -1217,9 +1229,16 @@ struct MoeStage::Impl {
       VX_CK(cudaStreamCreateWithFlags(&sg.s, cudaStreamNonBlocking));
       for (const Landing& d : landed) {
         const size_t i = static_cast<size_t>(d.layer) * E + d.expert;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(mk->ptr(d.layer, d.expert));
         const uint8_t* src = hex[i].blob;
-        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, static_cast<size_t>(L[d.layer].blob),
-                              cudaMemcpyHostToDevice, sg.s));
+        if (src) {
+          VX_CK(cudaMemcpyAsync(dst, src, static_cast<size_t>(L[d.layer].blob), cudaMemcpyHostToDevice, sg.s));
+        } else if (hex[i].gate_slab && hex[i].up_slab && hex[i].down_slab) {
+          const auto& lw = L[d.layer];
+          VX_CK(cudaMemcpyAsync(dst, hex[i].gate_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
+          VX_CK(cudaMemcpyAsync(dst + lw.slab_gu, hex[i].up_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
+          VX_CK(cudaMemcpyAsync(dst + 2 * lw.slab_gu, hex[i].down_slab, static_cast<size_t>(lw.slab_down), cudaMemcpyHostToDevice, sg.s));
+        }
       }
       VX_CK(cudaStreamSynchronize(sg.s));
       VX_CK(cudaStreamDestroy(sg.s));

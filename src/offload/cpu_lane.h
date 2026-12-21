@@ -41,6 +41,11 @@ struct LayerFmt {
 // Where an expert's weights are in host RAM (nullptr = not in RAM: a VRAM-only static item, never a CPU item).
 struct HostExpert {
   const uint8_t* blob = nullptr;       // [gate | up | down]
+  // Optional zero-copy mmap split slabs (when VX_MMAP_OFFLOAD is active: blob stays nullptr so DMA/prefill paths
+  // never read past gate_slab, while CPU workers read directly from the mapped read-only GGUF slabs at 1x RAM).
+  const uint8_t* gate_slab = nullptr;
+  const uint8_t* up_slab = nullptr;
+  const uint8_t* down_slab = nullptr;
   const uint8_t* r4_codes = nullptr;   // [gate codes | up codes] (R4), nullptr = raw only
   const uint8_t* r4_hdr = nullptr;     // [gate hdr | up hdr]
   // CPU copy of down, chunk-contiguous (s3:dn_cc=1): chunk c = its column slice of every down row, rows back to back

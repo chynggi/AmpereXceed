@@ -8,6 +8,7 @@
 #include "plan/vram_budget.h"
 #include "plan/vram_plan_cli.h"
 #include "kern/registry.h"
+#include "kern/rq_cache.h"
 #include "lora/lora.h"
 #include "offload/cpu_lane.h"
 #include "offload/hobbit.h"
@@ -42,6 +43,7 @@
 #include "spec/spec_engine.h"
 #include "probe/probe.h"
 #include "mistral5/mistral5_engine.h"
+#include "gemma4/gemma4_engine.h"
 #if defined(VX_HAVE_CUDA)
 #include <cuda_runtime.h>
 #include "gpu/arch_policy.cuh"
@@ -900,9 +902,10 @@ int main(int argc, char** argv) {
         // hw_profile.h: unified hardware tier predicates and recommended serving defaults
         check(vx::plan::is_ultra_low_vram_card(6'000'000'000ULL) &&
               vx::plan::recommended_serve_slots(6'000'000'000ULL) == 1 &&
+              vx::plan::recommended_serve_context(6'000'000'000ULL) == 4096 &&
               vx::plan::is_small_vram_card(8'000'000'000ULL) &&
-              vx::plan::recommended_serve_slots(8'000'000'000ULL) == 2 &&
-              vx::plan::recommended_serve_context(8'000'000'000ULL) == 4096 &&
+              vx::plan::recommended_serve_slots(8'000'000'000ULL) == 1 &&
+              vx::plan::recommended_serve_context(8'000'000'000ULL) == 8192 &&
               vx::plan::is_tight_vram_stage(16ull << 30) &&
               vx::plan::is_high_vram_card(24ull << 30) &&
               vx::plan::recommended_serve_slots(24ull << 30) == 8 &&
@@ -914,9 +917,9 @@ int main(int argc, char** argv) {
 
         // PASS 15: Auto-adaptation optimality checks (12 GiB tier, multi-stage CPU lane, optimal_serve_kv_budget, integrated GPU, registry)
         check(vx::plan::is_small_vram_card(12ull << 30) &&
-              vx::plan::recommended_serve_slots(12ull << 30) == 2 &&
-              vx::plan::recommended_serve_context(12ull << 30) == 4096,
-              "12 GiB card (12,884,901,888 B, e.g. RTX 3060 12GB) must be classified as small VRAM (2 slots x 4096 ctx)");
+              vx::plan::recommended_serve_slots(12ull << 30) == 1 &&
+              vx::plan::recommended_serve_context(12ull << 30) == 16384,
+              "12 GiB card (12,884,901,888 B, e.g. RTX 3060 12GB) must be classified as small VRAM (1 slot x 16384 ctx desktop OOB)");
         check(vx::plan::estimate_stage_cpu_lane_gbs(100.0, 32, 4) < vx::plan::estimate_stage_cpu_lane_gbs(100.0, 32, 1),
               "estimate_stage_cpu_lane_gbs must divide measured host DRAM bandwidth across active stages");
         const auto kv_16g_x16 = vx::plan::optimal_serve_kv_budget(16ull << 30, 4'176'000'000ULL, 50'292'326'400ULL,
@@ -1417,13 +1420,13 @@ int main(int argc, char** argv) {
                     "PASS 18: tight 6.57 GB WDDM cap must clamp to 1 slot while keeping S4 prefill");
             }
 
-            // 8 GB Linux card (7.10 GB usable): must disable auto-MTP, keep S4 prefill ON, clamp from 2x4096 to 1x4096, and fit!
+            // 8 GB Linux card (7.10 GB usable): must disable auto-MTP, keep S4 prefill ON, and fit 1x8192 cleanly!
             const auto fit_8g_lin = vx::plan::resolve_kv_budget(
                 7'100'000'000ULL, dense_b, s4_min_b, rt_small_b, mtp_small_b, 26112ULL, 118'100'000ULL,
                 vx::plan::recommended_serve_slots(7'100'000'000ULL), vx::plan::recommended_serve_context(7'100'000'000ULL));
-            check(fit_8g_lin.disable_auto_mtp && !fit_8g_lin.disable_s4_prefill && fit_8g_lin.slots == 1 && fit_8g_lin.ctx == 4096 &&
+            check(fit_8g_lin.disable_auto_mtp && !fit_8g_lin.disable_s4_prefill && fit_8g_lin.slots == 1 && fit_8g_lin.ctx == 8192 &&
                   fit_8g_lin.fixed_no_kv_bytes + fit_8g_lin.kv_total_bytes <= 7'100'000'000ULL,
-                  "PASS 18: 8 GB Linux resolve_kv_budget must disable auto-MTP and clamp 2x4096 -> 1x4096 within 7.10 GB");
+                  "PASS 18: 8 GB Linux resolve_kv_budget must disable auto-MTP and fit 1x8192 cleanly within 7.10 GB");
 
             // 16 GB card (16.50 GB usable): must keep auto-MTP ON, S4 prefill ON, and 8x8192 untouched!
             const auto fit_16g = vx::plan::resolve_kv_budget(
@@ -1530,8 +1533,8 @@ int main(int argc, char** argv) {
             "PASS 19: 16.95 GB x16 card must retain 8x8192 serving KV budget");
       check(bud_v100_x4.scaled_back && bud_v100_x4.slots >= 4 && bud_v100_x4.slots < 8 && bud_v100_x4.ctx == 8192,
             "PASS 19: narrow-link (<=4.5 GB/s) 16 GB card must scale back slots safely without dropping below 4x8192");
-      check(bud_12g.slots <= 2 && bud_12g.ctx <= 4096,
-            "PASS 19: <13 GB card must use compact <=2x4096 serving KV budget");
+      check(bud_12g.slots == 1 && bud_12g.ctx >= 8192 && bud_12g.ctx <= 16384,
+            "PASS 19: 12 GB desktop card must use 1-slot long-context (8K-16K) serving KV budget");
 
       // TP+EP full-residency cliff guard: preserve 100% VRAM residency (0 sync misses) on 4x16GB IQ3_S by
       // trimming unpinned ctx (8x8192 -> 8x4096), while keeping 8x8192 on IQ3_XXS or INT8 KV, and respecting --ctx pin.
@@ -8291,6 +8294,350 @@ int main(int argc, char** argv) {
       const auto p_ko = vx::platform::utf8_path(ko_u8);
       check(vx::platform::path_to_utf8(p_ko) == ko_u8, "PASS 60: UTF-8 Korean path round-trips without ACP loss");
       std::puts("PASS 60 v0.6.1 WDDM deduplication and UTF-8 path round-trip verified");
+    }
+
+    // PASS 61: v0.7.0 Gemma 4 26B-A4B MoE binding/ledger/planner, 8-12GB OOB defaults, & VX_RQ_CACHE round-trip
+    {
+      namespace fs = std::filesystem;
+      const fs::path tmp_dir = fs::temp_directory_path() / "vx_test_gemma4_p61";
+      std::error_code ec;
+      fs::remove_all(tmp_dir, ec);
+      fs::create_directories(tmp_dir, ec);
+
+      struct G4Kv {
+        std::string key;
+        uint32_t vtype = 0;
+        uint32_t elem_type = 0;
+        int64_t iv = 0;
+        float fv = 0.0f;
+        std::string sv;
+        std::vector<int32_t> i32_arr;
+      };
+      struct G4Tensor {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t ggml_type = 0;  // F32
+      };
+      auto write_g4_gguf = [](const fs::path& path, const std::vector<G4Kv>& kvs, const std::vector<G4Tensor>& tensors) {
+        std::vector<uint8_t> buf;
+        auto put = [&](const void* src, size_t n) {
+          const size_t at = buf.size();
+          buf.resize(at + n);
+          if (n > 0) std::memcpy(buf.data() + at, src, n);
+        };
+        auto put_u8 = [&](uint8_t v) { put(&v, 1); };
+        auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+        auto put_i32 = [&](int32_t v) { put(&v, 4); };
+        auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+        auto put_f32 = [&](float v) { put(&v, 4); };
+        auto put_str = [&](const std::string& s) {
+          put_u64(static_cast<uint64_t>(s.size()));
+          put(s.data(), s.size());
+        };
+        put("GGUF", 4);
+        put_u32(3u);
+        put_u64(static_cast<uint64_t>(tensors.size()));
+        put_u64(static_cast<uint64_t>(kvs.size()));
+        for (const auto& kv : kvs) {
+          put_str(kv.key);
+          put_u32(kv.vtype);
+          if (kv.vtype == 4u) put_u32(static_cast<uint32_t>(kv.iv));
+          else if (kv.vtype == 5u) put_i32(static_cast<int32_t>(kv.iv));
+          else if (kv.vtype == 6u) put_f32(kv.fv);
+          else if (kv.vtype == 7u) put_u8(kv.iv ? 1u : 0u);
+          else if (kv.vtype == 8u) put_str(kv.sv);
+          else if (kv.vtype == 9u) {
+            put_u32(kv.elem_type);
+            put_u64(static_cast<uint64_t>(kv.i32_arr.size()));
+            for (int32_t x : kv.i32_arr) put_i32(x);
+          }
+        }
+        uint64_t off = 0;
+        for (const auto& t : tensors) {
+          put_str(t.name);
+          put_u32(static_cast<uint32_t>(t.dims.size()));
+          uint64_t elems = 1;
+          for (uint64_t d : t.dims) {
+            put_u64(d);
+            elems *= d;
+          }
+          put_u32(t.ggml_type);
+          put_u64(off);
+          const uint64_t nb = elems * sizeof(float);
+          off = (off + nb + 31ULL) & ~31ULL;
+        }
+        while ((buf.size() & 31u) != 0) buf.push_back(0);
+        buf.resize(buf.size() + static_cast<size_t>(off), 0);
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+      };
+
+      // Build synthetic 30-layer Gemma 4 26B-A4B MoE (25 SWA hd=256 kv=8 win=1024 + 5 Global hd=512 kv=2 K==V p-RoPE=128)
+      std::vector<int32_t> head_kv_arr(30, 8);
+      std::vector<int32_t> swa_pat(30, 1);
+      for (int l = 0; l < 30; ++l) {
+        if ((l % 6) == 5) {
+          head_kv_arr[static_cast<size_t>(l)] = 2;
+          swa_pat[static_cast<size_t>(l)] = 0;
+        }
+      }
+      std::vector<G4Kv> kvs;
+      auto kv_str = [&](const char* k, const char* v) { kvs.push_back({k, 8u, 0u, 0, 0.0f, v, {}}); };
+      auto kv_u32 = [&](const char* k, uint32_t v) { kvs.push_back({k, 4u, 0u, static_cast<int64_t>(v), 0.0f, {}, {}}); };
+      auto kv_f32 = [&](const char* k, float v) { kvs.push_back({k, 6u, 0u, 0, v, {}, {}}); };
+      auto kv_u32_arr = [&](const char* k, const std::vector<int32_t>& a) { kvs.push_back({k, 9u, 4u, 0, 0.0f, {}, a}); };
+
+      kv_str("general.architecture", "gemma4_text");  // also tests gemma4_text -> gemma4 normalization
+      kv_str("general.name", "gemma-4-26B-A4B-it-synth");
+      kv_u32("gemma4.block_count", 30);
+      kv_u32("gemma4.embedding_length", 32);
+      kv_u32("gemma4.context_length", 262144);
+      kv_u32("gemma4.attention.head_count", 16);
+      kv_u32_arr("gemma4.attention.head_count_kv", head_kv_arr);
+      kv_u32("gemma4.attention.key_length", 512);
+      kv_u32("gemma4.attention.value_length", 512);
+      kv_u32("gemma4.attention.key_length_swa", 256);
+      kv_u32("gemma4.attention.value_length_swa", 256);
+      kv_u32("gemma4.attention.sliding_window", 1024);
+      kv_u32_arr("gemma4.attention.sliding_window_pattern", swa_pat);
+      kv_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+      kv_f32("gemma4.rope.freq_base", 1000000.0f);
+      kv_f32("gemma4.rope.freq_base_swa", 10000.0f);
+      kv_u32("gemma4.rope.dimension_count", 128);
+      kv_u32("gemma4.rope.dimension_count_swa", 256);
+      kv_f32("gemma4.final_logit_softcapping", 30.0f);
+      kv_u32("gemma4.feed_forward_length", 16);
+      kv_u32("gemma4.expert_count", 8);
+      kv_u32("gemma4.expert_used_count", 2);
+      kv_u32("gemma4.expert_feed_forward_length", 8);
+
+      std::vector<G4Tensor> ts;
+      auto add_t = [&](const std::string& name, std::vector<uint64_t> dims) { ts.push_back({name, std::move(dims), 0u}); };
+      add_t("token_embd.weight", {32, 4});
+      add_t("output_norm.weight", {32});
+      for (int l = 0; l < 30; ++l) {
+        const std::string lp = "blk." + std::to_string(l) + ".";
+        const bool is_swa = (swa_pat[static_cast<size_t>(l)] != 0);
+        add_t(lp + "attn_norm.weight", {32});
+        add_t(lp + "attn_q_norm.weight", {4});
+        add_t(lp + "attn_k_norm.weight", {4});
+        add_t(lp + "post_attention_norm.weight", {32});
+        add_t(lp + "attn_q.weight", {32, 8});
+        add_t(lp + "attn_k.weight", {32, 4});
+        if (is_swa) {
+          add_t(lp + "attn_v.weight", {32, 4});
+        } else {
+          add_t(lp + "rope_freqs.weight", {4});
+        }
+        add_t(lp + "attn_output.weight", {8, 32});
+        add_t(lp + "ffn_norm.weight", {32});
+        add_t(lp + "post_ffw_norm_1.weight", {32});
+        add_t(lp + "pre_ffw_norm_2.weight", {32});
+        add_t(lp + "post_ffw_norm_2.weight", {32});
+        add_t(lp + "post_ffw_norm.weight", {32});
+        add_t(lp + "ffn_gate.weight", {32, 16});
+        add_t(lp + "ffn_up.weight", {32, 16});
+        add_t(lp + "ffn_down.weight", {16, 32});
+        add_t(lp + "ffn_gate_inp.weight", {32, 8});
+        add_t(lp + "ffn_gate_inp.scale", {32});
+        add_t(lp + "ffn_down_exps.scale", {8});
+        add_t(lp + "layer_output_scale.weight", {1});
+        if ((l % 2) == 0) {
+          add_t(lp + "ffn_gate_up_exps.weight", {32, 16, 8});
+        } else {
+          add_t(lp + "ffn_gate_exps.weight", {32, 8, 8});
+          add_t(lp + "ffn_up_exps.weight", {32, 8, 8});
+        }
+        add_t(lp + "ffn_down_exps.weight", {8, 32, 8});
+      }
+
+      const fs::path g4_path = tmp_dir / "gemma4_26b_synth.gguf";
+      write_g4_gguf(g4_path, kvs, ts);
+      const auto mf = vx::gguf::ModelFiles::open(g4_path);
+      check(mf.validate().empty(), "PASS 61: synthetic Gemma 4 26B-A4B GGUF passes validation");
+      const auto mb = vx::model::bind_model(mf);
+      const auto& hp = mb.hp;
+      check(hp.is_gemma4() && hp.arch_kind == vx::model::ArchKind::Gemma4,
+            "PASS 61: bind_model normalizes gemma4_text and dispatches ArchKind::Gemma4");
+      check(mb.unknown.empty() && mb.missing.empty(),
+            "PASS 61: Gemma 4 30-layer mixed fused/split MoE binding has 0 unknown and 0 missing tensors");
+      check(hp.n_layer == 30 && hp.n_moe_layer == 30 && hp.tied_embeddings &&
+                hp.n_expert == 8 && hp.n_expert_used == 2 && hp.sliding_window == 1024 &&
+                hp.key_length_swa == 256 && hp.key_length == 512 &&
+                hp.rope_dim_swa == 256 && hp.rope_dim_global == 128 &&
+                std::abs(hp.final_logit_softcap - 30.0) < 1e-6 &&
+                hp.attention_k_eq_v && hp.layer_is_swa.size() == 30 &&
+                hp.layer_is_swa[0] && !hp.layer_is_swa[5],
+            "PASS 61: Gemma 4 26B-A4B hyperparams populated accurately");
+
+      // Dense Gemma 4 (expert_count == 0) must be cleanly rejected with guidance to AmpereXceed-Dense
+      {
+        std::vector<G4Kv> dense_kvs = kvs;
+        for (auto& kv : dense_kvs) {
+          if (kv.key == "gemma4.expert_count") kv.iv = 0;
+        }
+        const fs::path dense_path = tmp_dir / "gemma4_dense_reject.gguf";
+        write_g4_gguf(dense_path, dense_kvs, {{"token_embd.weight", {32, 4}, 0u}});
+        const auto dmf = vx::gguf::ModelFiles::open(dense_path);
+        bool rejected = false;
+        std::string err_msg;
+        try {
+          (void)vx::model::bind_model(dmf);
+        } catch (const std::exception& e) {
+          rejected = true;
+          err_msg = e.what();
+        }
+        check(rejected && err_msg.find("Dense") != std::string::npos,
+              "PASS 61: Dense Gemma 4 (expert_count==0) rejected with Dense engine message");
+      }
+
+      // Gemma 4 state_shape & state_bytes: 25 SWA ring layers in ring_per_request + 5 Global linear layers in kv_per_token
+      {
+        const auto ss = vx::plan::state_shape(mb);
+        StateConfig kc_f16;
+        kc_f16.set_kv(vx::KvMode::F16);
+        const auto sb_f16 = state_bytes(ss, kc_f16);
+        // Global linear KV: 5 layers * 2 heads * 512 hd * 2 (K+V) * 2B = 20,480 B/tok
+        check(sb_f16.kv_per_token == 20480ULL && sb_f16.ring_per_request > 0ULL,
+              "PASS 61: Gemma 4 state_bytes separates Global linear KV (20480 B/tok) from SWA ring");
+        StateConfig kc_i8;
+        kc_i8.set_kv(vx::KvMode::Int8);
+        const auto sb_i8 = state_bytes(ss, kc_i8);
+        StateConfig kc_q4;
+        kc_q4.set_kv(vx::KvMode::Q4);
+        const auto sb_q4 = state_bytes(ss, kc_q4);
+        check(sb_q4.kv_per_token < sb_i8.kv_per_token && sb_i8.kv_per_token < sb_f16.kv_per_token,
+              "PASS 61: Gemma 4 state_bytes shrinks monotonically F16 > Int8 > Q4");
+      }
+
+      // Planner, VRAM budget, host prefill workspace & split_plan integration
+      {
+        const std::vector<Card> cards = {{12ULL << 30, "RTX3060-12G"}};
+        Inputs g4_in = inputs_from_model(mb, 2, 2);
+        g4_in.cards = cards;
+        g4_in.ram_total = 32'000'000'000ULL;
+        g4_in.ctx = 16384;
+        g4_in.bw_hbm = 360.0;
+        g4_in.bw_cpu = 40.0;
+        g4_in.bw_link = 12.0;
+        g4_in.hit_curve = default_hit_curve();
+        const auto cands = candidates(g4_in);
+        check(!cands.empty() && evaluate(g4_in, cands.front()).fits,
+              "PASS 61: Gemma 4 ledger candidates() & evaluate() fit cleanly");
+        vx::kern::Selection g4_sel;
+        const auto vp = vx::plan::evaluate_model_vram_plan(mf, mb, cards, 1, 16384, g4_sel, std::nullopt, false, true, true, 8, 6);
+        check(vp.active && !vp.dflash2_plan.active,
+              "PASS 61: evaluate_model_vram_plan runs cleanly on Gemma 4 without attaching Qwen4 DFlash2");
+        check(vx::gpu::pf_host::pf_workspace_bytes(mb, vx::gpu::PfConfig{}, 4096, 1) > 0.0,
+              "PASS 61: pf_workspace_bytes > 0 for Gemma 4");
+        const std::vector<vx::multi::CardIn> mcards = {
+            {0, "RTX3060-0", 12ULL << 30, 12.0, 1.0, 0, -1, 0.0, 86, 360.0, false, "", 0.0, false, 0, 12ULL << 30},
+        };
+        const auto pi = vx::multi::plan_input(mf, mb, mcards, 4096, 1, 2);
+        check(pi.layers.size() == 30 && pi.layers[0].experts > 0,
+              "PASS 61: split_plan::plan_input populates all 30 Gemma 4 MoE layers");
+      }
+
+      // Track B: Consumer 8-12 GB OOB defaults (6GB -> 1x4096, 8GB -> 1x8192, 10-12GB -> 1x16384, 16GB+ -> 8x8192)
+      // plus reachable 1,024-token KvTier::Ram rescue when --ctx is pinned above physical VRAM KV fit (Codex #11).
+      {
+        check(vx::plan::recommended_serve_slots(6ULL << 30) == 1 && vx::plan::recommended_serve_context(6ULL << 30) == 4096,
+              "PASS 61: 6 GiB OOB default is 1x4096");
+        check(vx::plan::recommended_serve_slots(8ULL << 30) == 1 && vx::plan::recommended_serve_context(8ULL << 30) == 8192,
+              "PASS 61: 8 GiB OOB default is 1x8192");
+        check(vx::plan::recommended_serve_slots(10ULL << 30) == 1 && vx::plan::recommended_serve_context(10ULL << 30) == 16384,
+              "PASS 61: 10 GiB OOB default is 1x16384");
+        check(vx::plan::recommended_serve_slots(12ULL << 30) == 1 && vx::plan::recommended_serve_context(12ULL << 30) == 16384,
+              "PASS 61: 12 GiB OOB default is 1x16384");
+        check(vx::plan::recommended_serve_slots(16ULL << 30) == 8 && vx::plan::recommended_serve_context(16ULL << 30) == 8192,
+              "PASS 61: 16 GiB+ OOB default remains 8x8192");
+
+        // Codex R1 #11: pinned --ctx 16384 when VRAM fits only 1,024 tokens after dense + state must report
+        // vram_ctx == 1024 and vram_ctx_shortfall == true so KvTier::Ram activates with 16 pages (1,024 tokens).
+        const uint64_t kv_bpt = 163840ULL;      // ~160 KB/tok
+        const uint64_t state_slot = 100'000'000ULL;
+        const uint64_t fixed_b = 7'000'000'000ULL;
+        const uint64_t eff_vram_1k = fixed_b + state_slot + 1500ULL * kv_bpt;  // fits 1024 tok, not 2048 tok
+        const auto fit_pin = vx::plan::resolve_kv_budget(
+            eff_vram_1k, fixed_b, 0ULL, 0ULL, 0ULL, kv_bpt, state_slot,
+            /*slots_in=*/1, /*ctx_in=*/16384, /*pin_slots=*/true, /*pin_ctx=*/true, /*pin_prefill=*/true);
+        const int ram_vram_pages = std::max<int>(16, (fit_pin.slots * fit_pin.vram_ctx + 63) / 64);
+        check(fit_pin.ctx == 16384 && fit_pin.vram_ctx == 1024 && fit_pin.vram_ctx_shortfall && ram_vram_pages == 16,
+              "PASS 61: pinned --ctx 16384 with 1,024-tok VRAM room triggers reachable KvTier::Ram rescue (16 pages)");
+      }
+
+      // Track C: VX_RQ_CACHE persistent disk cache round-trip, TP-rank key isolation via live key builder (Codex #1), and corrupt/v1 rejection
+      {
+        const fs::path rq_dir = tmp_dir / "rq_cache";
+        const std::string ks0 = vx::kern::dense::rq_cache_build_key_str(
+            "model_a.gguf", 1000000ULL, 123456789LL,
+            /*tp_rank=*/0, /*tp_world=*/2, /*k_heads=*/4, /*full_k_heads=*/8, /*vd=*/128, /*g_ratio=*/2,
+            "blk.0.ssm_in.weight", 4096ULL, 65536ULL, 8u, 2, 0, 0, 0, 0, 4, 256, 12u, 576u);
+        const std::string ks1 = vx::kern::dense::rq_cache_build_key_str(
+            "model_a.gguf", 1000000ULL, 123456789LL,
+            /*tp_rank=*/1, /*tp_world=*/2, /*k_heads=*/4, /*full_k_heads=*/8, /*vd=*/128, /*g_ratio=*/2,
+            "blk.0.ssm_in.weight", 4096ULL, 65536ULL, 8u, 2, 0, 0, 0, 0, 4, 256, 12u, 576u);
+        const std::string ks_other = vx::kern::dense::rq_cache_build_key_str(
+            "model_b.gguf", 1000000ULL, 123456789LL,
+            /*tp_rank=*/0, /*tp_world=*/2, /*k_heads=*/4, /*full_k_heads=*/8, /*vd=*/128, /*g_ratio=*/2,
+            "blk.0.ssm_in.weight", 4096ULL, 65536ULL, 8u, 2, 0, 0, 0, 0, 4, 256, 12u, 576u);
+        const auto k0 = vx::kern::dense::rq_cache_hash_key(ks0);
+        const auto k1 = vx::kern::dense::rq_cache_hash_key(ks1);
+        const auto k_other = vx::kern::dense::rq_cache_hash_key(ks_other);
+        check(ks0 != ks1 && ks0 != ks_other && (k0.hi != k1.hi || k0.lo != k1.lo) && (k0.hi != k_other.hi || k0.lo != k_other.lo),
+              "PASS 61: rq_cache_build_key_str strictly separates TP ranks and source model paths");
+        std::vector<uint8_t> payload0(576), payload1(576);
+        for (size_t i = 0; i < payload0.size(); ++i) {
+          payload0[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+          payload1[i] = static_cast<uint8_t>((i * 53u + 71u) & 0xFFu);
+        }
+        std::vector<uint8_t> out0(payload0.size(), 0), out1(payload1.size(), 0);
+        check(!vx::kern::dense::rq_cache_try_load(rq_dir, k0, out0.data(), out0.size()),
+              "PASS 61: rq_cache cold lookup returns false");
+        check(vx::kern::dense::rq_cache_try_store(rq_dir, k0, payload0.data(), payload0.size()) &&
+                  vx::kern::dense::rq_cache_try_store(rq_dir, k1, payload1.data(), payload1.size()),
+              "PASS 61: rq_cache stores independent TP-0 and TP-1 payloads");
+        check(vx::kern::dense::rq_cache_try_load(rq_dir, k0, out0.data(), out0.size()) && out0 == payload0 &&
+                  vx::kern::dense::rq_cache_try_load(rq_dir, k1, out1.data(), out1.size()) && out1 == payload1,
+              "PASS 61: rq_cache warm lookup returns exact per-TP-rank bytes without collision");
+        // Legacy VXRQ0001 header magic -> graceful miss (never loads stale pre-VXRQ2 cache)
+        const fs::path fp = rq_dir / std::format("{:016x}_{:016x}.vxrq", k0.hi, k0.lo);
+        {
+          std::fstream f(fp, std::ios::in | std::ios::out | std::ios::binary);
+          const char old_magic[8] = {'V', 'X', 'R', 'Q', '0', '0', '0', '1'};
+          f.write(old_magic, 8);
+        }
+        check(!vx::kern::dense::rq_cache_try_load(rq_dir, k0, out0.data(), out0.size()),
+              "PASS 61: rq_cache rejects legacy VXRQ0001 / corrupted header magic cleanly");
+      }
+
+#if defined(VX_HAVE_CUDA)
+      {
+        std::string label;
+        const auto c_ll = vx::gemma4::parse_gemma4_config({{"mode", "lossless"}}, 1, 16384, 15, &label, false);
+        check(c_ll.exact_mode && c_ll.reproducible && c_ll.kv_mode == vx::KvMode::F32 && label == "lossless",
+              "PASS 61: gemma4 --mode lossless sets exact_mode + KvMode::F32");
+        const auto c_i8 = vx::gemma4::parse_gemma4_config({{"kv", "i8"}, {"opt-in", "kv_int8"}}, 1, 8192, 15, nullptr, false);
+        check(c_i8.kv_mode == vx::KvMode::Int8, "PASS 61: gemma4 --kv i8 --opt-in kv_int8 accepted");
+        const auto c_q4 = vx::gemma4::parse_gemma4_config({{"kv", "q4"}, {"opt-in", "kv_q4"}}, 1, 8192, 15, nullptr, false);
+        check(c_q4.kv_mode == vx::KvMode::Q4, "PASS 61: gemma4 --kv q4 --opt-in kv_q4 accepted");
+        const auto c_nd = vx::gemma4::parse_gemma4_config({{"no-drafter", "1"}}, 1, 8192, 15, nullptr, false);
+        check(c_nd.draft_depth == 0 && c_nd.drafter_path == "none", "PASS 61: gemma4 --no-drafter disables DFlash");
+        auto expect_g4_reject = [](const std::map<std::string, std::string>& o, const char* msg) {
+          bool threw = false;
+          try { (void)vx::gemma4::parse_gemma4_config(o, 1, 8192, 15, nullptr, false); }
+          catch (const std::exception&) { threw = true; }
+          check(threw, msg);
+        };
+        expect_g4_reject({{"mmproj", "mm.gguf"}}, "PASS 61: gemma4 rejects --mmproj");
+        expect_g4_reject({{"lora", "l.gguf"}}, "PASS 61: gemma4 rejects --lora");
+        expect_g4_reject({{"lang-guard", "auto"}}, "PASS 61: gemma4 rejects --lang-guard");
+        expect_g4_reject({{"ko-en-penalty", "on"}}, "PASS 61: gemma4 rejects --ko-en-penalty");
+      }
+#endif
+
+      fs::remove_all(tmp_dir, ec);
+      std::puts("PASS 61 v0.7.0 Gemma 4 26B-A4B MoE binding/ledger/planner, 8-12GB OOB defaults, and VX_RQ_CACHE verified");
     }
 
 #if defined(VX_HAVE_CUDA)

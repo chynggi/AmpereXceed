@@ -2,6 +2,7 @@
 #include "gpu/arch_policy.cuh"
 #include "gpu/kv_page_pool.h"
 #include "kern/lora_ops.cuh"
+#include "kern/rq_cache.h"
 #include "plan/vram_budget.h"
 #include "platform/ram_probe.h"
 #include "spec/dflash2_bridge.h"
@@ -260,6 +261,7 @@ struct Engine::Impl {
   void* ram_pool = nullptr;
   size_t ram_pool_size = 0;
   bool ram_registered = false;
+  bool mmap_offload = false;
   std::vector<std::pair<uint64_t, size_t>> ram_reg_spans;
   uint8_t* ram_pool_dev = nullptr;
   std::vector<const uint8_t*> ram_expert_host;
@@ -1134,6 +1136,7 @@ struct Engine::Impl {
     int hcq8_n = 0;
     uint64_t hcq8_saved = 0;
     int rq_dense_n = 0, rq_head_n = 0;
+    int rq_cache_hits = 0, rq_cache_misses = 0;
     uint64_t rq_saved = 0;
     std::vector<uint8_t> q8buf, shbuf;
     auto gather_mat = [&](const gguf::TensorInfo* t, ShardSpec sh, int nc, int nr, uint64_t rb, uint64_t raw_b) -> const uint8_t* {
@@ -1328,7 +1331,27 @@ struct Engine::Impl {
         if (copy) {
           const uint8_t* src_ptr = gather_mat(t, sh, nc, nr, rb, raw_b);
           q8buf.resize(rq_bytes);
-          dense::requant_q8_0_mat_parallel(src_ptr, nr, nc, rq, q8buf.data());
+          std::string rq_key;
+          if (dense::rq_cache_enabled() && t->shard >= 0 &&
+              static_cast<size_t>(t->shard) < mf.shards().size()) {
+            const auto& sh_info = mf.shards()[static_cast<size_t>(t->shard)];
+            std::error_code ec;
+            const auto ftime = std::filesystem::last_write_time(sh_info.path, ec);
+            const int64_t mtime_ns = ec ? 0LL : static_cast<int64_t>(ftime.time_since_epoch().count());
+            std::error_code ec_cp;
+            const auto canon_p = std::filesystem::weakly_canonical(sh_info.path, ec_cp);
+            const std::string path_id = platform::path_to_utf8(ec_cp ? sh_info.path : canon_p);
+            rq_key = dense::rq_cache_build_key_str(
+                path_id, sh_info.file_size, mtime_ns,
+                tp_rank, tp_world, D.k_heads, D_full.k_heads, D.vd, g_ratio,
+                t->name, t->abs_offset, t->nbytes, t->type,
+                static_cast<int>(sh.kind), sh.a, sh.b, sh.base_row, sh.sub_rows,
+                nr, nc, rq, rq_bytes);
+          }
+          bool hit = false;
+          dense::requant_q8_0_mat_cached(src_ptr, nr, nc, rq, q8buf.data(), rq_key, &hit);
+          if (hit) ++rq_cache_hits;
+          else ++rq_cache_misses;
           VX_CK(cudaMemcpy(base_arena + off, q8buf.data(), rq_bytes, cudaMemcpyHostToDevice));
         }
         w->d = base_arena + off;
@@ -1373,7 +1396,11 @@ struct Engine::Impl {
         if (!parts.empty()) parts += ", ";
         parts += std::format("{} head -> {}", rq_head_n, ggml_type_name(head_rq_fmt));
       }
-      dense_rq_note = std::format("dense_rq (opt-in lossy): {} (from Q8_0), {:.3f} GB less VRAM", parts, rq_saved / 1e9);
+      const std::string rq_cache_s =
+          (rq_cache_hits > 0 || rq_cache_misses > 0)
+              ? std::format(", rq_cache {}/{} hits", rq_cache_hits, rq_cache_hits + rq_cache_misses)
+              : std::string{};
+      dense_rq_note = std::format("dense_rq (opt-in lossy): {} (from Q8_0), {:.3f} GB less VRAM{}", parts, rq_saved / 1e9, rq_cache_s);
       record_lossy("dense_rq:" + parts);
     }
     if (copy_payload) {
@@ -2453,7 +2480,10 @@ struct Engine::Impl {
     // What load read through the file mappings (dense upload, pool fill) is not kept resident by this process;
     // with Config::drop_file_cache the file's page cache is dropped too (whole RAM cap, run alone).
     // Shards holding ranges advised WILLNEED (such as auto RAM-resident PLE) keep those ranges mapped.
-    for (const auto& sh : mf.shards()) sh.map.drop_cache(cfg.drop_file_cache);
+    // When zero-copy mmap offload is active, offloaded CPU experts read directly from the mapped file pages.
+    if (!mmap_offload) {
+      for (const auto& sh : mf.shards()) sh.map.drop_cache(cfg.drop_file_cache);
+    }
     capture_graphs();
     if (cfg.sel.mode != Mode::Exact && hc3_active) {
       const Entry* hc3e = reg.find("hc3_expert", kAnyFormat, 1, cfg.card, cfg.sel);

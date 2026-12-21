@@ -4,6 +4,28 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.7.0] - 2026-12-21
+
+### Native Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, Ubuntu 22.04 Portable Releases & Docker, 8–12 GB Consumer OOB Defaults, & Fast 1×-RAM Startup (`VX_RQ_CACHE` / `VX_MMAP_OFFLOAD`) (PR #47)
+- **Track A — Packaging, Portability & Docker (`.github/workflows/release.yml`, `Dockerfile`, `.dockerignore`, `scripts/package_windows_release.ps1`)**:
+  - Migrated Linux release tarball builds to **Ubuntu 22.04** (`CUDA 12.9.1`, `GCC 13`, static `libstdc++`) with an automated `ldd` / `readelf` portability gate enforcing `glibc <= 2.35`.
+  - Added an official multi-stage `Dockerfile` (Ampere `sm_80;sm_86`, non-root runtime) and a Windows x64 Ampere release zip + SHA-256 packager script (`scripts/package_windows_release.ps1`).
+- **Track B — 8–12 GB Consumer Desktop OOB Defaults & GPU Advisor (`src/plan/hw_profile.h`, `src/serve/gpu_backend.cpp`, `scripts/vx_pull.py`, `tests/plan_fixture.cpp`)**:
+  - Updated consumer `< 13 GB` physical GPU OOB defaults to `slots=1` with `ctx=8192` (8 GB) and `ctx=16384` (10–12 GB) while preserving `8×8192` on `>= 16 GB` cards; fixed unpinned `c.max_context` clamping and lowered `KvTier::Ram` pinned-ctx rescue floor to `fit.ctx >= 1024`.
+  - Added GPU-VRAM-aware preset recommendations and the `gemma4-26b-dflash` preset to `vx pull --list`, plus clear 8–12 GB offload drafter guidance in startup logs.
+- **Track C — Fast Startup Load & 1× Host RAM (`src/kern/rq_cache.h`, `src/gpu/engine_impl.cuh`, `src/offload/{cpu_lane.{h,cpp},moe_stage.h,moe_stage_{numa,host,window}.cuh,engine_track.cuh}`, `src/prefill/pf_engine.cuh`, `src/core/env_registry.h`)**:
+  - Added **`VX_RQ_CACHE=1`** persistent disk cache (`~/.cache/.../rq_cache`) for load-time `Q8_0 → Q4_K/Q5_K/Q6_K` dense/head requantization, eliminating repeated multi-second CPU requantization across restarts.
+  - Added **`VX_MMAP_OFFLOAD=auto|1|0`** zero-copy split-slab `mmap` backing for S3 offloaded MoE experts across both decode (S3) and prefill (S4), eliminating 2× host-RAM duplication on constrained systems.
+- **Track D — Full Native Ampere (`sm_80` + `sm_86`) `Gemma 4 26B-A4B` MoE Engine + `DFlash B=16` (`src/model/gemma4.cpp`, `src/gemma4/*`, `src/serve/{tokenizer,openai,cli,gpu_backend}.*`, `src/plan/{ledger,vram_budget,vram_plan_cli}.*`, `src/cli/vx_{main,gpu_cmd,pf_cmd}.cpp`)**:
+  - Full `general.architecture == "gemma4"` (`gemma4_text` alias) binder, ledger, planner, and CUDA execution engine: `25` SWA (`hd=256, 16Q/8KV, win=1024`) + `5` Global (`hd=512, 16Q/2KV, K==V, 25% p-RoPE + rope_freqs`) layers, `128E/8A` fused (`ffn_gate_up_exps`) & split (`ffn_gate_exps`/`ffn_up_exps`) MoE + parallel shared GeGLU FFN, direct RMSNorm, `sqrt(H)` embedding scaling, weightless `V`-norm, `layer_output_scale`, `30.0` softcap, all 30+ standard GGUF quant formats, all 7 KV precision modes, 3-tier Static VRAM / LRU / zero-copy `mmap` CPU-hybrid offload (`VX_G4_CPU_HYBRID`), and multi-GPU PCIe `TP+EP`. Cleanly rejects Dense Gemma 4 (E2B/E4B/31B) with guidance to AmpereXceed-Dense.
+  - Integrated native **`z-lab/gemma-4-26B-A4B-it-DFlash` (`B=16`)** GPU block-diffusion drafter (`VX_G4_DFLASH` / `--drafter`), sharing target `token_embd` & `lm_head` with SWA rollback safety and 100% lossless `T=0.0` / `T>0` verification alongside Grammar Jump & Suffix Decoding 2.0.
+  - Added Gemma 4 SentencePiece-BPE tokenizer (`▁` metaspace, `<0xNN>` hex byte fallback, merges/scores, HF `tokenizer.json`), `<|channel>thought\n...<channel|>` reasoning with `--max-think-tokens`/`reasoning_budget_tokens`, and `<|tool_call>call:NAME{...}<tool_call|>` recursive-descent parser & GBNF grammar.
+- **Track E — Tests & Documentation (`tests/plan_fixture.cpp`, `tests/serve_protocol_fixture.cpp`, `src/gemma4/gemma4_engine.cu`, `docs/{CLI_AND_ENV,MODELS}.md`, `README{,.ko}.md`)**:
+  - Added `PASS 61` (Gemma 4 30-layer binder/ledger/planner, Dense rejection, 8–12 GB OOB defaults, `VX_RQ_CACHE` round-trip & corrupt-header fallback), `test_v070_gemma4_spm_and_serve_protocol` (SPM-BPE merges/scores/HF `tokenizer.json`, `<|channel>thought` streaming & `reasoning_budget_tokens`, `<|tool_call>call:NAME{...}` parsing), and synthetic GPU FP64 golden parity in `vx gpu-kcheck --synthetic` (T=20 SWA wrap, Global K==V p-RoPE, fused/split MoE, all 7 KV modes, 0% VRAM offload parity, snapshot/restore, and DFlash `B=8` + rollback safety).
+  - Updated `README{,.ko}.md` and `docs/{CLI_AND_ENV,MODELS}.md` with transparent single-user Korean Prose numbers, GPU-tier 1-liners (`3070 8GB`, `2× 3060`), Open WebUI `--lang-guard`, and Gemma 4 / Mistral 5 `--reasoning-budget-tokens`.
+
+---
+
 ## [0.6.1] - 2026-12-21
 
 ### Real-World Cross-Audit Hardening: 4 P0 Fixes, 23 P1 Fixes & CUDA 13.3+ Build Fix (PR #46)

@@ -12,9 +12,9 @@
 </p>
 
 **AmpereXceed** is a standalone C++20/CUDA inference engine specialized for **NVIDIA Ampere (`sm_80` + `sm_86`)** — **A100 40/80 GB**, **Fully-Unlocked CMP 170HX 64/80 GB**, and **RTX 30-Series / A40 / A6000**.
-It runs **`qwen4exp`** MoE models (**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**) and **`mistral5`** (**NemoChonk-Nano-95B-A7B-Preview**) with native **FITQ-128** & **FITQ 1.0 (`.fitq`)** kernels, **DFlash2 / DMTP / Native MTP** speculative decoding, **AVX2 rotated CPU offloading**, `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
+It runs **`qwen4exp`** MoE models (**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`** (**NemoChonk-Nano-95B-A7B-Preview**), and **`gemma4`** (**Gemma 4 26B-A4B MoE**) with native **FITQ-128** & **FITQ 1.0 (`.fitq`)** + standard GGUF kernels, **DFlash / DFlash2 / DMTP / Native MTP** speculative decoding, **AVX2 / zero-copy `mmap` CPU offloading**, `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
 
-**Jump to:** [Quick Start](#quick-start) · [What's New](#whats-new-in-v061) · [Benchmarks](#verified-hardware-benchmarks) · [Optimal Multi-GPU Setup](#optimal-setup-guide-multi-gpu-tpep--dflash2--dmtp) · [Hardware Targets](#scope--hardware-targets) · [Docs](#documentation-map)
+**Jump to:** [Quick Start](#quick-start) · [What's New](#whats-new-in-v070) · [Benchmarks](#verified-hardware-benchmarks) · [Optimal Multi-GPU Setup](#optimal-setup-guide-multi-gpu-tpep--dflash2--dmtp) · [Hardware Targets](#scope--hardware-targets) · [Docs](#documentation-map)
 
 ---
 
@@ -105,20 +105,24 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ---
 
-## What's New in `v0.6.1`
+## What's New in `v0.7.0`
 
-- **4 Critical P0 Fixes (PR #46)**: Fixed `qwen4exp` `hc_mix` `R>16` swapped args, `mistral5` FITQ 1.0 LRU slab sync, `mistral5` `mtp_draft_batch_impl` bounds/clamps, and `vx serve` shutdown UAF + `ApiLease` non-blocking `/v1/models/swap`.
-- **23 Real-World P1 Hardening Fixes**:
-  - FITQ/Mistral 5 lossless `[THINK]`/`Json` guards, lazy `[TOOL_CALLS]` GBNF, XML tool-call streaming & `shared_prefix` reuse, and `--swap-dir` containment.
-  - `O(W)` penalties, Windows WDDM VRAM deduplication, UTF-8 CLI manifest across all 5 binaries, `--mmproj` VRAM budgeting, and CUDA 13.3+ `fitq.h` fix.
-- **Verified Hardware Matrix (`v0.6.1`)**:
-  - `1×` & `2× A100-SXM4-80GB` (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)
-  - `1×` & `2× RTX 3090 24GB` (PCIe 4.0, Linux, CUDA 12.9) & `2× RTX 3080 Ti` (Pure-PCIe Auto-TP + DFlash2)
-  - `RTX 3060 12GB` (Windows WDDM + Threadripper 2970WX 64 GB RAM, CUDA 13.5 `sm_86`)
-  - Gates: `gpu-kcheck 0 failure(s)` (all 7 KV modes + real 95B `8/8 PASS` `bit_diffs=0, kl=0`), CTest `14/14 PASS` (`-DVX_WERROR=ON`), `invariance_mismatches = 0`, live KO/EN foreign leaks **`0`**.
+- **Native Ampere `Gemma 4 26B-A4B` MoE Engine + `DFlash B=16` (Track D)**:
+  - Full `sm_80`/`sm_86` native CUDA engine for `general.architecture == "gemma4"` (`30` layers: `25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE + rope_freqs`, `128E/8A` fused/split experts, parallel shared GeGLU FFN, `layer_output_scale`, `30.0` softcap, all 30+ standard GGUF quant formats, all 7 KV modes, 3-tier Static VRAM / LRU / zero-copy `mmap` CPU-hybrid offload, and multi-GPU PCIe `TP+EP`).
+  - Native **`z-lab/gemma-4-26B-A4B-it-DFlash` (`B=16`)** GPU block-diffusion drafter (`vx pull gemma4-26b-dflash`, sharing target `token_embd` & `lm_head`, 100% lossless `T=0.0` and `T>0`), SentencePiece-BPE tokenizer (`▁` metaspace + `<0xNN>` byte fallback + HF `tokenizer.json`), `<|channel>thought\n...<channel|>` reasoning with `--max-think-tokens` / `reasoning_budget_tokens`, and `<|tool_call>call:NAME{...}<tool_call|>` tool calling.
+- **Portable Linux Releases (`glibc <= 2.35`), Official `Dockerfile` & Windows Release Packager (Track A)**:
+  - Linux release tarballs now build on **Ubuntu 22.04** with static `libstdc++` and an automated `ldd`/`readelf` portability gate (works on Ubuntu 22.04+, Debian 12+, Rocky/Alma 9+, WSL2, and containers), alongside a multi-stage [`Dockerfile`](Dockerfile) and [`scripts/package_windows_release.ps1`](scripts/package_windows_release.ps1).
+- **8–12 GB Consumer Desktop OOB Defaults & `vx pull --list` GPU Advisor (Track B)**:
+  - Consumer `< 13 GB` cards now default OOB to **`slots=1`** with **`ctx=8192` (8 GB)** / **`ctx=16384` (10–12 GB)** so single-user long prompts work immediately while maximizing MoE VRAM residency (`>= 16 GB` stays `8×8192`); pinned `KvTier::Ram` rescue reaches down to `fit.ctx >= 1024`; `vx pull --list` auto-recommends presets for your detected GPU VRAM.
+- **Fast Startup Load (`VX_RQ_CACHE=1`) & 1× RAM Zero-Copy `mmap` Offload (`VX_MMAP_OFFLOAD=auto`) (Track C)**:
+  - Persistent disk cache (`~/.cache/.../rq_cache`) eliminates repeated load-time `Q8_0 → Q4_K/Q5_K/Q6_K` CPU requantization, while zero-copy split-slab `mmap` offload (`VX_MMAP_OFFLOAD=auto|1|0`) avoids 2× host-RAM duplication on low-RAM PCs (`40s → <10s` warm restarts).
 
 <details>
-<summary><b>Previous Release Highlights (<code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+<summary><b>Previous Release Highlights (<code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+
+### `v0.6.1` — Real-World Cross-Audit Hardening (4 P0 + 23 P1 Fixes)
+- Fixed `qwen4exp` `hc_mix` `R>16` swapped args, `mistral5` FITQ 1.0 LRU slab sync, `mistral5` `mtp_draft_batch_impl` bounds/clamps, and `vx serve` shutdown UAF + `ApiLease` non-blocking `/v1/models/swap`.
+- Added FITQ/Mistral 5 lossless `[THINK]`/`Json` guards, lazy `[TOOL_CALLS]` GBNF, XML tool-call streaming & `shared_prefix` reuse, `--swap-dir` containment, `O(W)` penalties, Windows WDDM VRAM deduplication, UTF-8 CLI manifest across all 5 binaries, `--mmproj` VRAM budgeting, and CUDA 13.3+ `fitq.h` fix.
 
 ### `v0.6.0` — Native Ampere `Mistral 5` (`NemoChonk-Nano-95B`) + FITQ 1.0 + PCIe `TP+EP`
 - Full `sm_80`/`sm_86` engine for `general.architecture == "mistral5"` (`40` blocks: `32 GDP + 8 Sparse MQA+DSA`, `4 Dense ReLU² + 28 Latent Shortcut MoE [512E/10A] + 8 Mixer-only`).
@@ -223,6 +227,7 @@ Zero tuning flags (`v0.4.0` OOB strict lossless, `f16 KV`, `0` foreign leaks) wi
 | **EN / KO Prose (`T=0.7` Lossless)** | **90.0 tok/s** *(EN)* | **90.8 / 78.8 tok/s** | **`+34.0% / +35.0%`** EN, **`+14.1%`** KO |
 | **Pure Prefill `4K` / `16K` OOB** | **`4K` `2,843.1 tok/s`** *(1.44 s)* | **`16K` `2,658.4 tok/s`** *(6.16 s)* | **`+87.0% / +80.9%`** (`H2D 13.0 GB/s`) |
 
+- **Transparent Single-User Korean Chat Expectation (`RTX 3060 12GB`, `FITQ-4.2bpw`)**: Peak `255+ tok/s` (`Struct`) and `158–219 tok/s` (`Code`) reflect high speculative acceptance (`E[τ]=7.5–9.8`), while open-ended **single-user Korean Prose (`T=0.7`)** runs at **`70–84 tok/s` lossless** (`E[τ]≈2.0–2.3`) — still `2–3×` faster than standard llama.cpp offload on the same 12 GB card. Pair with `--lang-guard auto` in Open WebUI / chat UIs to eliminate stray CJK characters, and pass `--max-think-tokens <N>` (or per-request `reasoning_budget_tokens`) to cap long `<think>` / `<|channel>thought` chains.
 - **`C8` Multi-User (`FITQ-2.2bpw`, 8 users)**: **`1,032.3 tok/s` steady** (`129.0 tok/s/user`, `1,126.7 tok/s` overlap-dec) on a single 12 GB RTX 3060!
 - **Additional Verified Tiers (`@embedded MTP`, `EXIT=0`)**:
   - `FITQ-2.2bpw` (`73.5%` VRAM): EN/KO Struct **`188.1 / 187.1`**, Code **`159.1 / 167.3`**, Prose **`100.8 / 106.1 tok/s`** (`TTFT 170 ms`, `152.3 us/row`).
@@ -250,10 +255,11 @@ Choosing the right **quant tier × parallel mode × drafter** changes real-world
 
 | Hardware Setup | Recommended Model (`vx pull`) | Parallel Mode | Recommended Drafter | Key Tip |
 | :--- | :--- | :--- | :--- | :--- |
-| **1× 8–12 GB** (`RTX 3060/3070/3080`) | `qwen4-4.2bpw` *(8 GB: `2.2bpw`)* | Single `VR` Offload | `qwen4-dflash2-b16` *(Code)* / `@embedded` *(Prose)* | Auto `HOST_EMB` (`<=13.5 GB`) & `Q4=2` (`<10 GiB`, `~0.69 GB` VRAM); AVX2 CPU lane OOB |
-| **1× 24 GB** (`RTX 3090/A5000`) | `qwen4-4.2bpw` / `3.4bpw` | Single All-VRAM | `qwen4-dflash2-b16` / `dmtp-b16` *(T=0.7)* | Zero-Copy same-GPU; use `3.4bpw` for long ctx / `mmproj` |
-| **2× 12 GB PCIe** (`3060/3080 Ti`, no NVL) | **`qwen4-3.4bpw`** *(Linux: `4.2` tight)* | **Pure-PCIe `TP-2`** | **`qwen4-dflash2-b16`** *(saves `~0.8 GB`)* | Add `VX_DFLASH2_Q4=2` when tight on Windows WDDM |
-| **2× 16–24 GB PCIe** (`3090/A4000/A5000`) | **`qwen4-5.1bpw`** *(or `4.5`/`q8`)* | **Pure-PCIe `TP-2`** | **`qwen4-dflash2-b16`** / **`dmtp-b16`** | High-precision All-VRAM `TP-2` + `B=16` drafter |
+| **1× 8 GB** (`RTX 3060 Ti / 3070`) | `qwen4-2.2bpw` *(or Gemma 4 `Q4_K_M`)* | Single `VR` Offload | `@embedded` *(or `gemma4-26b-dflash`)* | OOB `1×8192` + `KvTier::Ram` rescue (`>=1024`); `VX_MMAP_OFFLOAD=1` keeps RAM 1× |
+| **1× 10–12 GB** (`RTX 3060 / 3080`) | `qwen4-4.2bpw` *(or Gemma 4 `Q4_K_M`)* | Single `VR` Offload | `qwen4-dflash2-b16` *(Code)* / `@embedded` *(Prose)* | OOB `1×16384`; auto `HOST_EMB`, `VX_RQ_CACHE=1` fast restart, AVX2 CPU lane OOB |
+| **1× 24 GB** (`RTX 3090/A5000`) | `qwen4-4.2bpw` / `3.4bpw` / Gemma 4 `Q4_K_M` | Single All-VRAM | `qwen4-dflash2-b16` / `dmtp-b16` / `gemma4-26b-dflash` | Zero-Copy same-GPU; use `3.4bpw` for long ctx / `mmproj` |
+| **2× 12 GB PCIe** (`2× RTX 3060 / 3080 Ti`) | **`qwen4-3.4bpw`** / **Gemma 4 `Q4_K_M`** | **Pure-PCIe `TP-2`** | **`qwen4-dflash2-b16`** / **`gemma4-26b-dflash`** | Add `VX_DFLASH2_Q4=2` when tight on Windows WDDM |
+| **2× 16–24 GB PCIe** (`3090/A4000/A5000`) | **`qwen4-5.1bpw`** / **Mistral 5 `FITQ-4.0`** | **Pure-PCIe `TP-2`** | **`qwen4-dflash2-b16`** / **`dmtp-b16`** / `MTP` | High-precision All-VRAM `TP-2` + `B=16` drafter |
 | **4× 16–24 GB / 2× 40–48 GB** | `flash-3.4bpw` / `4.2bpw` *(125.7B)* | **Auto-TP (`TP-4`/`2`)** | `flash-dflash2` / `flash-dmtp-b16` | On `N+1` rigs, pass `VX_DFLASH2_DEVICE=<aux>` for dedicated async drafting |
 | **1× 64–80 GB** (`CMP 170HX / A100-80G`) | `flash-3.4bpw` *(64G)* / `4.2bpw` *(80G)* | Single All-HBM | `flash-dflash2` / `flash-dmtp-b16` | Or `qwen4-4.2bpw` (`697.1 tok/s`) on `1× A100` |
 | **2× 80 GB NVLink** (`2× A100-SXM4`) | `qwen4` / `flash` (`4.2` or `5.1bpw`) | **NVLink `TP-2`** | `dflash2` *(T=0/C8)* / `dmtp-b16` *(T=0.7)* | Up to `799.8` (Qwen4) / `552.5 tok/s` (Flash-Next); `1,314 tok/s` `C8` |
@@ -261,9 +267,11 @@ Choosing the right **quant tier × parallel mode × drafter** changes real-world
 > Confirm `(TP-EP-2)` / `(TP-EP-4)` (without `falling back to single card`) and `dflash2: LIVE engine loaded` in `vx serve` startup logs.
 
 ```bash
-# Example: 2× 12 GB PCIe (RTX 3060 / 3080 Ti × 2) — All-VRAM TP-2 + DFlash2 B=16
-./build-ampere/vx pull qwen4-3.4bpw --dir ./models/qwen4-3.4bpw
-./build-ampere/vx pull qwen4-dflash2-b16 --dir ./models/qwen4-dflash2-b16
+# 1× RTX 3070 8 GB (OOB 1×8192 + fast 1× RAM mmap + Open WebUI lang-guard)
+VX_MMAP_OFFLOAD=1 ./build-ampere/vx serve ./models/qwen4-2.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw-00001-of-00002.gguf \
+  --lang-guard auto --max-think-tokens 2048 --host 127.0.0.1 --port 8080
+
+# 2× RTX 3060 12 GB PCIe — All-VRAM TP-2 + DFlash2 B=16 (or swap in Gemma 4 26B-A4B + gemma4-26b-dflash)
 VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 VX_DFLASH2_Q4=2 \
   ./build-ampere/vx serve ./models/qwen4-3.4bpw/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw-00001-of-00002.gguf \
   --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
@@ -282,7 +290,7 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 VX_DFLASH2_Q4=2 \
 - **GA100 (`sm_80`)**: **NVIDIA A100 40/80 GB** (PCIe 4.0 & SXM4 NVLink 3.0 `600 GB/s`, 108 SMs, 164 KB SMEM/SM) and **Fully-Unlocked CMP 170HX 64/80 GB** (70 SM SW-unlock or 108–128 SM VFI full-unlock, `~1,493–1,900 GB/s` HBM2e).
 - **Consumer / Workstation Ampere (`sm_86`)**: **RTX 3050–3090 Ti / RTX A2000–A6000 / A40** (`100 KB` SMEM/SM, full-rate `m16n8k32` INT8 TC) — compiled by default alongside `sm_80` (`CX_CUDA_ARCH="80-real;86-real"`).
 - **Platforms**: **Linux `x86_64`** (`AVX2`/`AVX-VNNI`/`AVX-512`, CUDA 12.9 / 13.x, GCC 13+ or Clang 17+) and **Windows `x86_64`** (MSVC 2022 + Ninja + CUDA 12.9 / 13.x, WDDM-safe VRAM guards).
-- **Models**: `qwen4exp` (`Qwen3.8-Flash-Next 48L/512E`, `Qwen4-35B-A3B 40L/256E`, 38 formats) and `mistral5` (`NemoChonk-Nano-95B-A7B-Preview`, native `.fitq` + GGUF FITQ-128 + `Q8_0`/`BF16`/`F16`/`F32` + `mistral5_mtp`).
+- **Models**: `qwen4exp` (`Qwen3.8-Flash-Next 48L/512E`, `Qwen4-35B-A3B 40L/256E`, 38 formats), `mistral5` (`NemoChonk-Nano-95B-A7B-Preview`, native `.fitq` + GGUF FITQ-128 + `Q8_0`/`BF16`/`F16`/`F32` + `mistral5_mtp`), and `gemma4` (`Gemma 4 26B-A4B-it` MoE, 30+ standard GGUF formats + `z-lab/gemma-4-26B-A4B-it-DFlash` `B=16`).
 
 ---
 

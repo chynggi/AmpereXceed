@@ -12,9 +12,9 @@
 </p>
 
 **AmpereXceed**는 **NVIDIA Ampere (`sm_80` + `sm_86`)** — **A100 40/80 GB**, **풀언락 CMP 170HX 64/80 GB**, **RTX 30시리즈 / A40 / A6000** 전용 독립형 C++20/CUDA 추론 엔진입니다.
-**`qwen4exp`** MoE 모델(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**)과 **`mistral5`**(**NemoChonk-Nano-95B-A7B-Preview**)을 네이티브 **FITQ-128** · **FITQ 1.0 (`.fitq`)** 커널, **DFlash2 / DMTP / Native MTP** 투기 디코딩, **AVX2 회전 CPU 오프로드**, `--lang-guard`, OpenAI/Anthropic/Ollama 호환 HTTP 서버와 함께 구동합니다.
+**`qwen4exp`** MoE 모델(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`**(**NemoChonk-Nano-95B-A7B-Preview**), **`gemma4`**(**Gemma 4 26B-A4B MoE**)을 네이티브 **FITQ-128** · **FITQ 1.0 (`.fitq`)** 및 표준 GGUF 커널, **DFlash / DFlash2 / DMTP / Native MTP** 투기 디코딩, **AVX2 / 제로카피 `mmap` CPU 오프로드**, `--lang-guard`, OpenAI/Anthropic/Ollama 호환 HTTP 서버와 함께 구동합니다.
 
-**빠른 이동:** [빠른 시작](#빠른-시작) · [v0.6.1 신기능](#v061-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [타깃 하드웨어](#주요-타깃-하드웨어) · [상세 문서](#상세-문서-안내)
+**빠른 이동:** [빠른 시작](#빠른-시작) · [v0.7.0 신기능](#v070-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [타깃 하드웨어](#주요-타깃-하드웨어) · [상세 문서](#상세-문서-안내)
 
 ---
 
@@ -105,20 +105,24 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ---
 
-## `v0.6.1` 주요 변경 사항
+## `v0.7.0` 주요 변경 사항
 
-- **치명적 P0 결함 4건 수정 (PR #46)**: `qwen4exp` `hc_mix` `R>16` 인자 반전, `mistral5` FITQ 1.0 LRU 슬랩 동기화, `mistral5` `mtp_draft_batch_impl` 경계 검사·커널 클램프, `vx serve` 종료 UAF + `ApiLease` 논블로킹 `/v1/models/swap` 수정.
-- **실사용 P1 안정화 23건 반영**:
-  - FITQ/Mistral 5 무손실 `[THINK]`/`Json` 가드, 지연 `[TOOL_CALLS]` GBNF, XML 도구 인자 스트리밍 및 `shared_prefix` 재사용, `--swap-dir` 경계 검증.
-  - `O(W)` 페널티, Windows WDDM VRAM 이중 차감 해소, 5개 바이너리 UTF-8 매니페스트 통일, `--mmproj` VRAM 예산 반영, CUDA 13.3+ `fitq.h` 헤더 보강.
-- **실기 검증 환경 (`v0.6.1`)**:
-  - `1×` & `2× A100-SXM4-80GB` (NVLink 3.0, Linux, CUDA 13.0 `sm_80`)
-  - `1×` & `2× RTX 3090 24GB` (PCIe 4.0, Linux, CUDA 12.9) 및 `2× RTX 3080 Ti` (Pure-PCIe Auto-TP + DFlash2)
-  - `RTX 3060 12GB` (Windows WDDM + Threadripper 2970WX 64 GB RAM, CUDA 13.5 `sm_86`)
-  - 검증 게이트: `gpu-kcheck 0 failure(s)` (7종 KV + 실모델 95B `8/8 PASS` `bit_diffs=0, kl=0`), CTest `14/14 PASS` (`-DVX_WERROR=ON`), `invariance_mismatches = 0`, 한국어·영문 OOB 외국어 혼입 **`0건`**.
+- **네이티브 Ampere `Gemma 4 26B-A4B` MoE 엔진 + `DFlash B=16` (Track D)**:
+  - `general.architecture == "gemma4"` 전용 `sm_80`/`sm_86` 네이티브 CUDA 엔진(`30`레이어: `25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE + rope_freqs`, `128E/8A` fused/split 전문가, 병렬 공유 GeGLU FFN, `layer_output_scale`, `30.0` 소프트캡, 30종+ 표준 GGUF 양자화, 7종 전체 KV 정밀도, 3-Tier Static VRAM / LRU / 제로카피 `mmap` CPU 하이브리드 오프로드, 멀티 GPU PCIe `TP+EP`).
+  - 네이티브 **`z-lab/gemma-4-26B-A4B-it-DFlash` (`B=16`)** GPU 블록 디퓨전 드래프터(`vx pull gemma4-26b-dflash`, 타깃 `token_embd`/`lm_head` 공유, `T=0.0`/`T>0` 100% 무손실), SentencePiece-BPE 토크나이저(`▁` 메타스페이스 + `<0xNN>` 바이트 폴백 + HF `tokenizer.json`), `<|channel>thought\n...<channel|>` 추론 파싱 + `--max-think-tokens`/`reasoning_budget_tokens`, `<|tool_call>call:NAME{...}<tool_call|>` 툴콜링 지원.
+- **포터블 Linux 릴리스(`glibc <= 2.35`), 공식 `Dockerfile` 및 Windows 패키저 (Track A)**:
+  - Linux 릴리스 타르볼을 **Ubuntu 22.04** + 정적 `libstdc++` + 자동 `ldd`/`readelf` 호환성 게이트로 빌드해 구형 배포판·WSL2·컨테이너에서 즉시 실행 가능. 멀티스테이지 [`Dockerfile`](Dockerfile) 및 [`scripts/package_windows_release.ps1`](scripts/package_windows_release.ps1) 제공.
+- **8–12 GB 소비자 GPU OOB 기본값 최적화 및 `vx pull --list` 추천 (Track B)**:
+  - `< 13 GB` 데스크톱 GPU 기본값을 **`slots=1`** + **`ctx=8192` (8 GB)** / **`ctx=16384` (10–12 GB)**로 자동 설정해 단일 사용자 긴 문맥과 전문가 VRAM 상주율을 동시에 극대화(`>= 16 GB`는 `8×8192` 유지). `KvTier::Ram` 구제 하한 `1024` 확장 및 `vx pull --list` GPU VRAM 맞춤 추천 표시.
+- **초고속 기동 캐시(`VX_RQ_CACHE=1`) 및 1× RAM 제로카피 `mmap` 오프로드(`VX_MMAP_OFFLOAD=auto`) (Track C)**:
+  - 로드 타임 `Q8_0 → Q4_K/Q5_K/Q6_K` 재양자화 결과를 디스크(`~/.cache/.../rq_cache`)에 영속 캐싱하고, S3 오프로드 전문가를 `mmap` 슬랩에서 직접 읽어 호스트 RAM 2배 점유를 방지(`40초 → 10초 미만` 재기동).
 
 <details>
-<summary><b>이전 릴리스 주요 성과 (<code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+<summary><b>이전 릴리스 주요 성과 (<code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+
+### `v0.6.1` — 실사용 교차 감사 안정화 (P0 4건 + P1 23건)
+- `qwen4exp` `hc_mix` `R>16` 인자 반전, `mistral5` FITQ 1.0 LRU 슬랩 동기화, `mistral5` `mtp_draft_batch_impl` 경계 클램프, `vx serve` 종료 UAF + `ApiLease` 논블로킹 `/v1/models/swap` 수정.
+- FITQ/Mistral 5 무손실 `[THINK]`/`Json` 가드, 지연 `[TOOL_CALLS]` GBNF, XML 툴콜 스트리밍 및 `shared_prefix` 재사용, `--swap-dir` 경계 검증, `O(W)` 페널티, Windows WDDM VRAM 이중 차감 해소, 5개 바이너리 UTF-8 매니페스트, `--mmproj` VRAM 예산, CUDA 13.3+ `fitq.h` 헤더 보강.
 
 ### `v0.6.0` — 네이티브 Ampere `Mistral 5` (`NemoChonk-Nano-95B`) + FITQ 1.0 + PCIe `TP+EP`
 - `general.architecture == "mistral5"` (`40`블록: `32 GDP + 8 Sparse MQA+DSA`, `4 Dense ReLU² + 28 Latent Shortcut MoE [512E/10A] + 8 Mixer-only`) 전용 `sm_80`/`sm_86` 네이티브 엔진.
@@ -223,6 +227,7 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 | **EN / KO 산문 (`T=0.7` 무손실)** | **90.0 tok/s** *(EN)* | **90.8 / 78.8 tok/s** | EN **`+34.0% / +35.0%`**, KO **`+14.1%`** |
 | **순수 프리필 `4K` / `16K` OOB** | **`4K` `2,843.1 tok/s`** *(1.44 s)* | **`16K` `2,658.4 tok/s`** *(6.16 s)* | **`+87.0% / +80.9%`** (`H2D 13.0 GB/s`) |
 
+- **단일 사용자 한국어 대화 체감 속도 안내 (`RTX 3060 12GB`, `FITQ-4.2bpw`)**: 최고 `255+ tok/s`(구조화) · `158–219 tok/s`(코드)는 높은 투기 수락률(`E[τ]=7.5–9.8`) 구간 기준이며, 자유로운 **단일 사용자 한국어 산문 대화(`T=0.7`)**는 무손실 **`70–84 tok/s`**(`E[τ]≈2.0–2.3`)로 동작합니다(동일 12 GB 카드 llama.cpp 오프로드 대비 `2–3배`). Open WebUI 등 채팅 UI 연결 시 `--lang-guard auto`로 한자 혼입을 원천 차단하고, 긴 추론 체인은 `--max-think-tokens <N>`(또는 요청별 `reasoning_budget_tokens`)으로 깔끔하게 제어할 수 있습니다.
 - **12 GB 다중 요청 `C8` (`FITQ-2.2bpw`, 8명 동시)**: **`1,032.3 tok/s` steady** (`129.0 tok/s/유저`, `1,126.7 tok/s` overlap-dec) — 단일 RTX 3060 12 GB에서 `1,000+ tok/s` 돌파!
 - **추가 검증 티어 (`@embedded MTP`, `EXIT=0`)**:
   - `FITQ-2.2bpw` (`73.5%` VRAM): EN/KO 구조화 **`188.1 / 187.1`**, 코드 **`159.1 / 167.3`**, 산문 **`100.8 / 106.1 tok/s`** (`TTFT 170 ms`, `152.3 us/row`).
@@ -250,10 +255,11 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 | GPU 구성 | 추천 모델 (`vx pull`) | 병렬 모드 | 추천 드래프터 | 실전 운영 팁 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1× 8–12 GB** (`RTX 3060/3070/3080`) | `qwen4-4.2bpw` *(8 GB: `2.2bpw`)* | 단일 `VR` 오프로드 | `qwen4-dflash2-b16` *(코드)* / `@embedded` *(산문)* | `HOST_EMB` (`<=13.5 GB`) · `Q4=2` (`<10 GiB`, `~0.69 GB` VRAM) 자동 적용; AVX2 CPU 레인 OOB |
-| **1× 24 GB** (`RTX 3090/A5000`) | `qwen4-4.2bpw` / `3.4bpw` | 단일 All-VRAM | `qwen4-dflash2-b16` / `dmtp-b16` *(T=0.7)* | 단일 GPU Zero-Copy; 긴 ctx·`mmproj` 병행 시 `3.4bpw` 권장 |
-| **2× 12 GB PCIe** (`3060/3080 Ti`, NVL 없음) | **`qwen4-3.4bpw`** *(Linux: `4.2` 타이트)* | **Pure-PCIe `TP-2`** | **`qwen4-dflash2-b16`** *(`~0.8 GB` 절약)* | Windows WDDM 여유 부족 시 `VX_DFLASH2_Q4=2` 권장 |
-| **2× 16–24 GB PCIe** (`3090/A4000/A5000`) | **`qwen4-5.1bpw`** *(또는 `4.5`/`q8`)* | **Pure-PCIe `TP-2`** | **`qwen4-dflash2-b16`** / **`dmtp-b16`** | 고정밀 All-VRAM `TP-2` + `B=16` 드래프터 조합 |
+| **1× 8 GB** (`RTX 3060 Ti / 3070`) | `qwen4-2.2bpw` *(또는 Gemma 4 `Q4_K_M`)* | 단일 `VR` 오프로드 | `@embedded` *(또는 `gemma4-26b-dflash`)* | OOB `1×8192` + `KvTier::Ram` 구제(`>=1024`); `VX_MMAP_OFFLOAD=1`로 RAM 1× 유지 |
+| **1× 10–12 GB** (`RTX 3060 / 3080`) | `qwen4-4.2bpw` *(또는 Gemma 4 `Q4_K_M`)* | 단일 `VR` 오프로드 | `qwen4-dflash2-b16` *(코드)* / `@embedded` *(산문)* | OOB `1×16384`; `HOST_EMB` 자동 적용, `VX_RQ_CACHE=1` 고속 재기동, AVX2 CPU 레인 OOB |
+| **1× 24 GB** (`RTX 3090/A5000`) | `qwen4-4.2bpw` / `3.4bpw` / Gemma 4 `Q4_K_M` | 단일 All-VRAM | `qwen4-dflash2-b16` / `dmtp-b16` / `gemma4-26b-dflash` | 단일 GPU Zero-Copy; 긴 ctx·`mmproj` 병행 시 `3.4bpw` 권장 |
+| **2× 12 GB PCIe** (`2× RTX 3060 / 3080 Ti`) | **`qwen4-3.4bpw`** / **Gemma 4 `Q4_K_M`** | **Pure-PCIe `TP-2`** | **`qwen4-dflash2-b16`** / **`gemma4-26b-dflash`** | Windows WDDM 여유 부족 시 `VX_DFLASH2_Q4=2` 권장 |
+| **2× 16–24 GB PCIe** (`3090/A4000/A5000`) | **`qwen4-5.1bpw`** / **Mistral 5 `FITQ-4.0`** | **Pure-PCIe `TP-2`** | **`qwen4-dflash2-b16`** / **`dmtp-b16`** / `MTP` | 고정밀 All-VRAM `TP-2` + `B=16` 드래프터 조합 |
 | **4× 16–24 GB / 2× 40–48 GB** | `flash-3.4bpw` / `4.2bpw` *(125.7B)* | **Auto-TP (`TP-4`/`2`)** | `flash-dflash2` / `flash-dmtp-b16` | 여분 카드(`N+1`)가 있으면 `VX_DFLASH2_DEVICE=<보조GPU>`로 비동기 드래프팅 |
 | **1× 64–80 GB** (`CMP 170HX / A100-80G`) | `flash-3.4bpw` *(64G)* / `4.2bpw` *(80G)* | 단일 All-HBM | `flash-dflash2` / `flash-dmtp-b16` | 또는 `1× A100`에서 `qwen4-4.2bpw` (`697.1 tok/s`) |
 | **2× 80 GB NVLink** (`2× A100-SXM4`) | `qwen4` / `flash` (`4.2` 또는 `5.1bpw`) | **NVLink `TP-2`** | `dflash2` *(T=0/C8)* / `dmtp-b16` *(T=0.7)* | 단일 `799.8` (Qwen4) / `552.5 tok/s` (Flash-Next), `C8` `1,314 tok/s` |
@@ -261,9 +267,11 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 > `vx serve` 기동 로그에서 `(TP-EP-2)` / `(TP-EP-4)` 표시(`falling back to single card` 경고 없음)와 `dflash2: LIVE engine loaded`를 확인하세요.
 
 ```bash
-# 예시: 2× 12 GB PCIe (RTX 3060 / 3080 Ti × 2) — All-VRAM TP-2 + DFlash2 B=16
-./build-ampere/vx pull qwen4-3.4bpw --dir ./models/qwen4-3.4bpw
-./build-ampere/vx pull qwen4-dflash2-b16 --dir ./models/qwen4-dflash2-b16
+# 1× RTX 3070 8 GB 원라이너 (OOB 1×8192 + 1× RAM mmap + Open WebUI lang-guard)
+VX_MMAP_OFFLOAD=1 ./build-ampere/vx serve ./models/qwen4-2.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw-00001-of-00002.gguf \
+  --lang-guard auto --max-think-tokens 2048 --host 127.0.0.1 --port 8080
+
+# 2× RTX 3060 12 GB PCIe — All-VRAM TP-2 + DFlash2 B=16 (Gemma 4 26B-A4B + gemma4-26b-dflash도 동일 방식)
 VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 VX_DFLASH2_Q4=2 \
   ./build-ampere/vx serve ./models/qwen4-3.4bpw/VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw-00001-of-00002.gguf \
   --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
@@ -282,7 +290,7 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 VX_DFLASH2_Q4=2 \
 - **GA100 (`sm_80`)**: **NVIDIA A100 40/80 GB**(PCIe 4.0 / SXM4 NVLink 3.0 `600 GB/s`, 108 SMs, 164 KB SMEM/SM) 및 **풀언락 CMP 170HX 64/80 GB**(70 SM SW 언락 / 108~128 SM VFI 풀언락, `~1,493–1,900 GB/s` HBM2e).
 - **소비자 / 워크스테이션 Ampere (`sm_86`)**: **RTX 3050~3090 Ti / RTX A2000~A6000 / A40**(`100 KB` SMEM/SM, 풀레이트 `m16n8k32` INT8 TC) — 기본 `CX_CUDA_ARCH="80-real;86-real"`로 `sm_80`과 동시 빌드.
 - **플랫폼**: **Linux `x86_64`**(`AVX2`/`AVX-VNNI`/`AVX-512`, CUDA 12.9 / 13.x, GCC 13+ 또는 Clang 17+) 및 **Windows `x86_64`**(MSVC 2022 + Ninja + CUDA 12.9 / 13.x, WDDM 안전 VRAM 가드).
-- **모델**: `qwen4exp`(`Qwen3.8-Flash-Next 48L/512E`, `Qwen4-35B-A3B 40L/256E`, 38종 포맷) 및 `mistral5`(`NemoChonk-Nano-95B-A7B-Preview`, 네이티브 `.fitq` + GGUF FITQ-128 + `Q8_0`/`BF16`/`F16`/`F32` + `mistral5_mtp`).
+- **모델**: `qwen4exp`(`Qwen3.8-Flash-Next 48L/512E`, `Qwen4-35B-A3B 40L/256E`, 38종 포맷), `mistral5`(`NemoChonk-Nano-95B-A7B-Preview`, 네이티브 `.fitq` + GGUF FITQ-128 + `Q8_0`/`BF16`/`F16`/`F32` + `mistral5_mtp`), **`gemma4`(`Gemma 4 26B-A4B-it` MoE, 30종+ 표준 GGUF + `z-lab/gemma-4-26B-A4B-it-DFlash` `B=16`)**.
 
 ---
 

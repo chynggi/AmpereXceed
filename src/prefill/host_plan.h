@@ -132,10 +132,10 @@ inline double pf_workspace_bytes(const model::ModelBinding& mb, const gpu::PfCon
     }
     all_routed_fitq = true;
   }
-  const bool fitq_model_ok = !h.is_mistral5() && seen_routed && all_routed_fitq &&
+  const bool fitq_model_ok = !h.is_mistral5() && !h.is_gemma4() && seen_routed && all_routed_fitq &&
                              ((h.n_embd & 127) == 0) && ((h.expert_ff & 127) == 0) &&
                              h.n_expert > 0 && h.n_expert <= 512 && S <= 32767;
-  const bool gdn_shape_ok = !h.is_mistral5() && h.ssm_state == 128 && h.ssm_group > 0 && h.ssm_dt_rank > 0 &&
+  const bool gdn_shape_ok = !h.is_mistral5() && !h.is_gemma4() && h.ssm_state == 128 && h.ssm_group > 0 && h.ssm_dt_rank > 0 &&
                             (h.ssm_dt_rank % h.ssm_group) == 0;
   const PfArchWsPolicy ws_pol = pf_arch_ws_policy(
       cc_major, cc_minor, p.hilo, shared_device, fitq_model_ok, gdn_shape_ok, compiled_archs_csv);

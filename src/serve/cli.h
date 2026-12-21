@@ -44,10 +44,12 @@ std::vector<std::vector<int>> group_dp_replicas_by_topology(
     const std::vector<int>& devs, int n_rep, const std::vector<probe::PairTopologyInfo>& pairs);
 
 // Validate a hot-swap file/model path against optional `--swap-dir` containment.
-// When `allow_fitq_dir` is true, also accepts a FITQ model directory containing a single `.fitq` regular file
-// (and verifies both the directory and the resolved `.fitq` file remain inside `swap_root`).
+// When `allow_fitq_dir` is true, also accepts a FITQ model directory containing a single `.fitq` regular file.
+// When `allow_dflash_dir` is true, also accepts an official HuggingFace DFlash SafeTensors directory
+// containing `config.json` and `model.safetensors` regular files (verifying containment under `swap_root`).
 bool validate_swap_path(const std::string& raw, const char* kind, const std::filesystem::path& swap_root,
-                        bool loopback_host, bool allow_fitq_dir, std::string& err_out);
+                        bool loopback_host, bool allow_fitq_dir, std::string& err_out,
+                        bool allow_dflash_dir = false);
 
 void usage();
 // -1 = not an S6 command

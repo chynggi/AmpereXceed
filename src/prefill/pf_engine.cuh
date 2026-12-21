@@ -933,7 +933,7 @@ struct Prefiller::Impl {
       if (tier_owner && (tier_owner->blob(l) != static_cast<uint64_t>(I.L[l].blob) || static_cast<uint64_t>(I.L[l].blob) > tier_host_bytes))
         fail("prefill: tier blob differs from layer {} or exceeds the caller staging buffer", l);
       const auto held = std::span<const uint64_t>(vp.data() + first, n_e);
-      const auto plan = tier_owner
+      const auto plan = (tier_owner || I.mmap_offload)
                             ? pf_host::tier_stream_layer(held, I.L[l].blob, false)
                             : (!I.ram_pool && I.ram_expert_host.size() == vp.size())
                                   ? pf_host::chunked_stream_layer(
@@ -980,7 +980,7 @@ struct Prefiller::Impl {
       const size_t n_e = static_cast<size_t>(e_hi - e_lo);
       const size_t first = static_cast<size_t>(l) * E + static_cast<size_t>(e_lo);
       const auto held = std::span<const uint64_t>(vp.data() + first, n_e);
-      const auto plan = tier_owner
+      const auto plan = (tier_owner || I.mmap_offload)
                             ? pf_host::tier_stream_layer(held, I.L[l].blob, true)
                             : (!I.ram_pool && I.ram_expert_host.size() == vp.size())
                                   ? pf_host::chunked_stream_layer(
@@ -2118,6 +2118,21 @@ struct Prefiller::Impl {
         VX_CK(cudaEventRecord(tier_host_done[h], ks));
         tier_host_live[h] = true;
         tier_host_next ^= 1;
+      }
+    } else if (I.mmap_offload) {
+      const auto& w = I.L[l];
+      const size_t first = static_cast<size_t>(l) * D.n_expert;
+      const int e_lo = ep_slice_lo(l), e_hi = ep_slice_hi(l);
+      for (int e = e_lo; e < e_hi; ++e) {
+        const int64_t dst_off = stream_offsets_host[first + static_cast<size_t>(e)];
+        if (dst_off < 0) continue;
+        uint8_t* dst = sbuf[b] + dst_off;
+        VX_CK(cudaMemcpyAsync(dst, w.gate_host + static_cast<int64_t>(e) * w.slab_gu,
+                              static_cast<size_t>(w.slab_gu), cudaMemcpyHostToDevice, ks));
+        VX_CK(cudaMemcpyAsync(dst + w.slab_gu, w.up_host + static_cast<int64_t>(e) * w.slab_gu,
+                              static_cast<size_t>(w.slab_gu), cudaMemcpyHostToDevice, ks));
+        VX_CK(cudaMemcpyAsync(dst + 2 * w.slab_gu, w.down_host + static_cast<int64_t>(e) * w.slab_down,
+                              static_cast<size_t>(w.slab_down), cudaMemcpyHostToDevice, ks));
       }
     } else if (!I.ram_pool && !I.ram_expert_host.empty()) {
       for (const auto& copy : layer_copies[l])
@@ -5822,7 +5837,7 @@ PfStream pf_stream(Engine& eng) {
     const size_t n_e = e_hi - e_lo;
     const size_t first = l * E + e_lo;
     const auto held = std::span<const uint64_t>(vp.data() + first, n_e);
-    const auto plan = source
+    const auto plan = (source || I.mmap_offload)
                           ? pf_host::tier_stream_layer(held, I.L[l].blob, false)
                           : (!I.ram_pool && I.ram_expert_host.size() == vp.size())
                                 ? pf_host::chunked_stream_layer(

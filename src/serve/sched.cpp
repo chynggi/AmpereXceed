@@ -81,6 +81,7 @@ struct Scheduler::Req {
   int repeat_cnt = 0;             // consecutive occurrences of last_tok
   bool in_think = false;          // reasoning budget guard: currently inside <think>...</think>
   bool think_open_allowed = false;  // may enter <think> when model emits think_start_id near start of reply
+  bool think_header_pending = false;  // waiting for optional channel header token (e.g. Gemma 4 "thought") right after think_start_id
   bool suppress_overlap = false;  // suppress L1 window overlap near or at reasoning budget cap
   int think_tokens = 0;           // tokens generated inside <think>
   std::string vision_key;         // SHA-256 summary of vision spans (empty for text-only)
@@ -2209,6 +2210,7 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
       if (t == r.g.think_start_id) {
         r.in_think = true;
         r.think_open_allowed = false;
+        r.think_header_pending = (r.g.think_header_id >= 0);
         if (think_cap > 0 && r.think_tokens + 8 >= think_cap) {
           r.suppress_overlap = true;
         }
@@ -2223,8 +2225,14 @@ void Scheduler::deliver(Req& r, const std::vector<int32_t>& toks, const std::vec
     } else if (r.in_think) {
       if (t == r.g.think_end_id) {
         r.in_think = false;
+        r.think_header_pending = false;
         r.suppress_overlap = false;
+      } else if (r.think_header_pending && t == r.g.think_header_id) {
+        // Channel header token (e.g. Gemma 4 "thought" right after "<|channel>"): do not count toward budget
+        // and never replace it with <channel|>, so even reasoning_budget_tokens=1 emits a valid channel header.
+        r.think_header_pending = false;
       } else {
+        r.think_header_pending = false;
         ++r.think_tokens;
         if (think_cap > 0 && r.think_tokens + 8 >= think_cap) {
           r.suppress_overlap = true;

@@ -423,6 +423,10 @@
       }
     }
     const bool win_failed = gate_err || win_demand_err || any_land_failed || invalid > 0 || cpu_fault;
+    if (mmap_offload_active && (invalid > 0 || cpu_fault)) {
+      fail("s3 mmap-offload: CPU lane fault or overflow staging exhaustion (policy_invalid={}, cpu_fault={})",
+           invalid, cpu_fault ? 1 : 0);
+    }
     std::vector<Landing> landed;
     for (int l = 0; l < NL; ++l) {
       const int ln = std::clamp(rep->land_n[l], 0, gpu::kMaxLand);
@@ -1782,6 +1786,7 @@ MoeStage::Placement MoeStage::placement() const {
     p.host_blobs.resize(impl_->hex.size(), nullptr);
     for (size_t i = 0; i < impl_->hex.size(); ++i) p.host_blobs[i] = impl_->hex[i].blob;
   }
+  p.mmap_offload = impl_->mmap_offload_active;
   return p;
 }
 void MoeStage::hold(bool on) {

@@ -3,7 +3,7 @@
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.6.1"
+#define VX_VERSION_STR "0.7.0"
 #endif
 #include <algorithm>
 #include <cctype>
@@ -112,7 +112,7 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel", "draft", "drafter", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "stages", "split", "parallel", "draft", "draft-depth", "drafter", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
     "lang-guard", "lang-profile"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
@@ -347,6 +347,32 @@ int cmd_inspect(const Args& a) {
     std::printf("  blocks: %s\n", pattern.c_str());
     std::printf("  MTP depth=%d%s%s\n", hp.mtp_depth,
                 hp.mtp_file.empty() ? "" : ", file=", hp.mtp_file.c_str());
+  } else if (hp.is_gemma4()) {
+    int n_swa = 0, n_glob = 0;
+    int n_kv_swa = hp.n_head_kv;
+    for (int l = 0; l < hp.n_layer; ++l) {
+      if (l < static_cast<int>(hp.layer_is_swa.size()) && hp.layer_is_swa[static_cast<size_t>(l)]) {
+        ++n_swa;
+        if (l < static_cast<int>(hp.head_count_kv_arr.size())) n_kv_swa = hp.head_count_kv_arr[static_cast<size_t>(l)];
+      } else {
+        ++n_glob;
+      }
+    }
+    const double prot_pct = (hp.key_length > 0) ? (100.0 * hp.rope_dim_global / hp.key_length) : 25.0;
+    std::printf("Model  %s: %d layers (%d SWA win=%d, %d Global%s), hidden %d, vocab %d, context %d\n",
+                hp.arch.c_str(), hp.n_layer, n_swa, hp.sliding_window, n_glob,
+                hp.attention_k_eq_v ? " K==V" : "", hp.n_embd, hp.n_vocab, hp.ctx_train);
+    std::printf("  Parallel GeGLU Shared (%d) + MoE: %d experts (top-%d), expert ffn %d, softcap %.4g, tied embd=%s\n",
+                hp.shared_ff, hp.n_expert, hp.n_expert_used, hp.expert_ff, hp.final_logit_softcap,
+                hp.tied_embeddings ? "yes" : "no");
+    std::printf("  SWA: %dQ/%dKV hd=%d (base=%.0f);  Global: %dQ/%dKV hd=%d (p-RoPE %.0f%%, base=%.0f)\n",
+                hp.n_head, n_kv_swa, hp.key_length_swa, hp.rope_base_swa,
+                hp.n_head, hp.n_head_kv, hp.key_length, prot_pct, hp.rope_base);
+    std::string pattern;
+    for (int l = 0; l < hp.n_layer; ++l) {
+      pattern += (l < static_cast<int>(hp.layer_is_swa.size()) && hp.layer_is_swa[static_cast<size_t>(l)]) ? 'S' : 'F';
+    }
+    std::printf("  layers: %s  (S = SWA-1024, F = Global Full)\n", pattern.c_str());
   } else {
     std::printf("Model  %s: %d layers, hidden %d, vocab %d, context %d\n", hp.arch.c_str(), hp.n_layer, hp.n_embd, hp.n_vocab, hp.ctx_train);
     std::printf("  experts %d (top-%d), expert ffn %d, shared ffn %d\n", hp.n_expert, hp.n_expert_used, hp.expert_ff, hp.shared_ff);
@@ -667,7 +693,8 @@ int cmd_plan(const Args& a) {
         a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
     const auto mvp = plan::evaluate_cli_vram_plan(mf, mb, in.cards, sel, cli_vp);
     const bool plan_tp_ep =
-        plan::resolve_cli_parallel_is_tp_ep(par_s, in.cards.size()) || (mb.hp.is_mistral5() && in.cards.size() > 1);
+        plan::resolve_cli_parallel_is_tp_ep(par_s, in.cards.size()) ||
+        ((mb.hp.is_mistral5() || mb.hp.is_gemma4()) && in.cards.size() > 1);
     if (mvp.total_dense_rq_savings > 0) {
       in.dense = (in.dense > mvp.total_dense_rq_savings) ? (in.dense - mvp.total_dense_rq_savings) : 0ULL;
     }
@@ -753,6 +780,9 @@ int cmd_ref(const Args& a) {
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) {
     fail("vx ref is the CPU reference for qwen4exp; for mistral5 use `vx run <model.gguf> --mode exact`");
+  }
+  if (mb.hp.is_gemma4()) {
+    fail("vx ref is the CPU reference for qwen4exp; for gemma4 use `vx run <model.gguf> --mode exact` or `vx gpu-kcheck --synthetic`");
   }
   std::vector<int32_t> prompt;
   if (a.has("tokens")) prompt = parse_ids(a.get("tokens"));
@@ -2256,7 +2286,7 @@ int main(int argc, char** argv) {
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
       if (!kv_str.empty() && kv_str != "auto" && !vx::parse_kv_mode(kv_str).has_value()) {
-        fail("--kv {}: expected f16, k32, f32, i8, q4, or auto", kv_str);
+        fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }
     if (a.has("opt-in") || a.has("disable")) {

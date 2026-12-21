@@ -187,14 +187,14 @@ const std::set<std::string> kValueOpts = {
     "max-rows", "mtp-rows", "max-save", "s3-staging", "staging-slots", "mock-window-ms", "mock-row-ms",
     "mock-prefill-ms", "mock-eos-after", "mock-lanes", "mock-miss-ms", "mock-kv-pages", "stages", "device",
     "replicas", "parallel", "n", "concurrency", "max-active", "max-queue", "queue-timeout-s", "ram-guard-gb",
-    "repeat-stop", "max-think-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
+    "repeat-stop", "max-think-tokens", "reasoning-budget-tokens", "mix", "decode-gap-ms", "chunk-min", "chunk-max", "debug-prefill-path",
     "min-reuse", "snapshots", "park", "idle-sleep", "prefix-cache-dir", "prefix-cache-ram", "prefix-cache-max-gb",
     "lora", "draft", "draft-conf", "depth-rule", "debug-stagger",
     "model-id", "default-max-tokens", "temperature", "top-p", "top-k", "min-p", "top-nsigma", "xtc-probability", "xtc-threshold", "repeat-penalty", "dry-multiplier", "kv", "mode", "disable",
     "opt-in", "track-off", "track-opt", "prefill-ws-mb", "expert-vram-gb", "expert-ram-gb", "vram-margin-gb",
     "ple-cache-gb", "ple-qd", "popularity", "pull-ctas", "load-threads", "load-cpus", "cpus", "link-bw-gbs",
     "host-bw-gbs", "hbm-bw-gbs", "stage-load-gap", "stage-stop-gap", "stage-link", "stage-cpus",
-    "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "draft-vocab",
+    "stage-load-cpus", "stage-expert-vram-gb", "stage-expert-ram-gb", "split", "drafter", "dflash", "draft-vocab",
     "draft-pph", "mtp-norm", "draft-topk", "prune", "gdn-fork", "qsa-fork", "shared-fork", "qsa-fold",
     "mtp-resident", "ple-ahead", "batch-adapt", "fuse-chain", "lang-guard", "lang-profile", "ban-mask", "ko-en-penalty", "arm", "host", "port", "api-key",
     "cors-allow-origin", "threads", "http-write-timeout-s", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
@@ -265,6 +265,20 @@ Args parse(int argc, char** argv, int from) {
     } else {
       a.pos.push_back(s);
     }
+  }
+  if (a.opt.count("dflash")) {
+    if (a.opt.count("drafter") && a.opt["drafter"] != a.opt["dflash"]) {
+      fail("conflicting options --drafter and --dflash (use only one)");
+    }
+    a.opt["drafter"] = a.opt["dflash"];
+    a.opt.erase("dflash");
+  }
+  if (a.opt.count("reasoning-budget-tokens")) {
+    if (a.opt.count("max-think-tokens") && a.opt["max-think-tokens"] != a.opt["reasoning-budget-tokens"]) {
+      fail("conflicting options --max-think-tokens and --reasoning-budget-tokens (use only one)");
+    }
+    a.opt["max-think-tokens"] = a.opt["reasoning-budget-tokens"];
+    a.opt.erase("reasoning-budget-tokens");
   }
   plan::normalize_cli_gpu_selection_opts(a.opt);
   return a;
@@ -576,7 +590,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
 
 std::vector<int32_t> end_tokens(const Tokenizer& t) {
   std::vector<int32_t> e;
-  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>"})
+  for (const char* s : {"<|im_end|>", "<|endoftext|>", "</s>", "<turn|>", "<eos>", "<|tool_response>"})
     if (int32_t id = t.find(s); id >= 0) e.push_back(id);
   if (t.data().eos >= 0 && std::find(e.begin(), e.end(), t.data().eos) == e.end()) e.push_back(t.data().eos);
   return e;
@@ -1137,6 +1151,15 @@ ApiConfig api_config(const Args& a, const ModelCtx* m = nullptr, const Backend* 
           def_model_id = gname->s;
         }
       }
+    } else if (hp.is_gemma4()) {
+      def_model_id = (hp.n_embd == 2816 && hp.n_layer == 30) ? "gemma4-26b-a4b" : "gemma4";
+      if (hp.n_embd == 2816 && hp.n_layer == 30) c.model_meta.parameter_size = "26B";
+      if (m->mf) {
+        if (const auto* gname = m->mf->kv("general.name");
+            gname && gname->type == gguf::ValueType::STRING && !gname->s.empty()) {
+          def_model_id = gname->s;
+        }
+      }
     } else if (hp.n_embd == 2048 && hp.n_layer == 40) {
       def_model_id = "qwen4-35b-a3b";
       c.model_meta.parameter_size = "35B";
@@ -1281,7 +1304,7 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
     if (m.mb) {
       const bool eff_tp_ep =
           (bi && bi->tp_ep) || plan::resolve_cli_parallel_is_tp_ep(a.get("parallel", ""), in.cards.size()) ||
-          (m.mb->hp.is_mistral5() && in.cards.size() > 1);
+          ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4()) && in.cards.size() > 1);
       plan::set_ledger_kv_policy(in, *m.mb, km, m5_mtp, eff_tp_ep);
     }
     const auto rp = platform::ram_probe();
@@ -1322,6 +1345,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   load_model(a, init_rt->m, want_gpu);
   if (init_rt->m.mb && init_rt->m.mb->hp.is_mistral5()) {
     plan::validate_mistral5_cli_opts(a.opt, sel);
+  } else if (init_rt->m.mb && init_rt->m.mb->hp.is_gemma4()) {
+    plan::validate_gemma4_cli_opts(a.opt, sel);
   }
   bool cached = false;
   std::optional<probe::Result> pr;
@@ -1485,8 +1510,8 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   }
   const bool allow_swap = loopback_host || a.has("enable-swap") || !swap_root.empty();
   auto validate_swap_file = [&](const std::string& raw, const char* kind, std::string& err_out,
-                                bool allow_fitq_dir = false) -> bool {
-    return validate_swap_path(raw, kind, swap_root, loopback_host, allow_fitq_dir, err_out);
+                                bool allow_fitq_dir = false, bool allow_dflash_dir = false) -> bool {
+    return validate_swap_path(raw, kind, swap_root, loopback_host, allow_fitq_dir, err_out, allow_dflash_dir);
   };
   Args cur_args = a_serve;
   if (allow_swap) http.set_swap_handler([&](const std::string& body, std::function<void(Api*)> publish) -> HttpReply {
@@ -1550,7 +1575,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       } else {
         if ((want_gpu || !swap_root.empty()) && !spec::is_embedded_drafter_spec(d)) {
           std::string perr;
-          if (!validate_swap_file(d, "drafter", perr)) {
+          if (!validate_swap_file(d, "drafter", perr, /*allow_fitq_dir=*/false, /*allow_dflash_dir=*/true)) {
             return swap_err(400, perr, "invalid_request_error");
           }
         }
@@ -1650,6 +1675,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       if (next_rt->m.mb && next_rt->m.mb->hp.is_mistral5()) {
         const kern::Selection next_sel = parse_selection(next_a);
         plan::validate_mistral5_cli_opts(next_a.opt, next_sel);
+      } else if (next_rt->m.mb && next_rt->m.mb->hp.is_gemma4()) {
+        const kern::Selection next_sel = parse_selection(next_a);
+        plan::validate_gemma4_cli_opts(next_a.opt, next_sel);
       }
       (void)api_config(next_a, &next_rt->m, nullptr);
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
@@ -1861,6 +1889,9 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
     const std::string eos = d.eos >= 0 ? m.tok->token_bytes(d.eos) : "";
     const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
                             (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
+    const bool is_gemma4 = !is_mistral &&
+                           ((m.mb && m.mb->hp.is_gemma4()) ||
+                            (m.tok->find("<|turn>") >= 0 && m.tok->find("<|im_start|>") < 0));
     static constexpr const char* kFallbackChatMl =
         "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
         "{% if add_generation_prompt %}<|im_start|>assistant\n"
@@ -1874,7 +1905,22 @@ int cmd_chat_direct(const Args& a, const GpuHooks* gpu) {
         "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
         "{% endif %}"
         "{% endfor %}";
-    fallback_tmpl = std::make_unique<ChatTemplate>(is_mistral ? kFallbackMistral : kFallbackChatMl, bos, eos);
+    static constexpr const char* kFallbackGemma4 =
+        "{{- bos_token }}"
+        "{%- if enable_thinking is defined and enable_thinking or (messages and messages[0]['role'] in ['system', 'developer']) %}"
+        "<|turn>system\n{%- if enable_thinking is defined and enable_thinking %}<|think|>\n{%- endif %}"
+        "{%- if messages and messages[0]['role'] in ['system', 'developer'] %}{{ messages[0]['content'] | trim }}{%- endif %}"
+        "<turn|>\n{%- endif %}"
+        "{%- for message in messages %}"
+        "{%- if message['role'] in ['system', 'developer'] and loop.first %}{% continue %}{% endif %}"
+        "{%- set role = 'model' if message['role'] == 'assistant' else message['role'] %}"
+        "<|turn>{{ role }}\n{{ message['content'] }}<turn|>\n"
+        "{%- endfor %}"
+        "{%- if add_generation_prompt %}<|turn>model\n"
+        "{%- if enable_thinking is defined and not enable_thinking %}<|channel>thought\n<channel|>{%- endif %}"
+        "{%- endif %}";
+    fallback_tmpl = std::make_unique<ChatTemplate>(
+        is_gemma4 ? kFallbackGemma4 : (is_mistral ? kFallbackMistral : kFallbackChatMl), bos, eos);
     tmpl_ptr = fallback_tmpl.get();
   }
   ApiConfig ac = api_config(a_chat, &m, backend.get());
@@ -2442,7 +2488,8 @@ int cmd_plan(const Args& a, const GpuHooks* gpu) {
       a.has("lang-profile") ? std::optional<std::string_view>(lp_s) : std::nullopt);
   const auto mvp = plan::evaluate_cli_vram_plan(*m.mf, *m.mb, plan_cards, sel, cli_vp);
   bi.tp_ep =
-      plan::resolve_cli_parallel_is_tp_ep(par_s, plan_cards.size()) || (m.mb->hp.is_mistral5() && plan_cards.size() > 1);
+      plan::resolve_cli_parallel_is_tp_ep(par_s, plan_cards.size()) ||
+      ((m.mb->hp.is_mistral5() || m.mb->hp.is_gemma4()) && plan_cards.size() > 1);
   if (m.mb->hp.is_mistral5()) {
     bi.drafter = mvp.mistral5_mtp_active;
     ni.mtp_found = mvp.mistral5_mtp_active;
@@ -3104,9 +3151,13 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
   if (n_turns >= 2) {  // conversation reuse: turn t = previous prompt + reply + follow-up, with and without reuse
     const bool is_mistral = (m.mb && m.mb->hp.is_mistral5()) ||
                             (m.tok->find("[INST]") >= 0 && m.tok->find("<|im_start|>") < 0);
+    const bool is_gemma4 = !is_mistral &&
+                           ((m.mb && m.mb->hp.is_gemma4()) ||
+                            (m.tok->find("<|turn>") >= 0 && m.tok->find("<|im_start|>") < 0));
     const auto fu = m.tok->encode(
-        is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
-                   : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        is_gemma4 ? "<turn|>\n<|turn>user\nGo on, in two more sentences.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+                  : (is_mistral ? "</s>[INST]Go on, in two more sentences.[/INST]"
+                                : "<|im_end|>\n<|im_start|>user\nGo on, in two more sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
         true);
     json turns = json::array();
     for (size_t i = 0; i < std::min<size_t>(items.size(), static_cast<size_t>(turns_items)); ++i) {
@@ -4003,7 +4054,8 @@ std::vector<std::vector<int>> group_dp_replicas_by_topology(
 }
 
 bool validate_swap_path(const std::string& raw, const char* kind, const std::filesystem::path& swap_root,
-                        bool loopback_host, bool allow_fitq_dir, std::string& err_out) {
+                        bool loopback_host, bool allow_fitq_dir, std::string& err_out,
+                        bool allow_dflash_dir) {
   std::error_code ec;
   const fs::path p = utf8_path(raw);
   fs::path norm_root;
@@ -4065,6 +4117,32 @@ bool validate_swap_path(const std::string& raw, const char* kind, const std::fil
             err_out = std::format("{} path escapes configured --swap-dir", kind);
             return false;
           }
+        }
+      }
+    }
+    return true;
+  }
+  if (allow_dflash_dir && fs::is_directory(target, ec)) {
+    const fs::path cfg_p = target / "config.json";
+    const fs::path st_p = target / "model.safetensors";
+    std::error_code ec_cfg, ec_st;
+    if (!fs::is_regular_file(cfg_p, ec_cfg) || ec_cfg || !fs::is_regular_file(st_p, ec_st) || ec_st) {
+      err_out = (!swap_root.empty() || !loopback_host)
+                    ? std::format("invalid {} path", kind)
+                    : std::format("{} directory must contain config.json and model.safetensors: {}", kind, raw);
+      return false;
+    }
+    if (!swap_root.empty()) {
+      for (const fs::path& req_f : {cfg_p, st_p}) {
+        std::error_code rec;
+        const fs::path rcanon = fs::weakly_canonical(req_f, rec);
+        if (rec || !is_within_root(rcanon)) {
+          err_out = std::format("{} path escapes configured --swap-dir", kind);
+          return false;
+        }
+        if (!fs::is_regular_file(rcanon, rec) || rec) {
+          err_out = std::format("invalid {} path", kind);
+          return false;
         }
       }
     }

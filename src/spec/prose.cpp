@@ -102,9 +102,9 @@ void classify(std::string_view b, int (&c)[11], int& lead, int& trail, int& all,
 
 namespace {
 void fill_prose_entry(ProseTable& t, size_t i, std::string_view raw, bool is_ctrl, std::string_view decoded_bytes) {
-  if (raw == "<think>" || raw == "<|thought|>" || raw == "<thought>" || raw == "[THINK]") {
+  if (raw == "<think>" || raw == "<|thought|>" || raw == "<thought>" || raw == "[THINK]" || raw == "<|channel>") {
     t.think_tag[i] = 1;
-  } else if (raw == "</think>" || raw == "<|/thought|>" || raw == "</thought>" || raw == "[/THINK]") {
+  } else if (raw == "</think>" || raw == "<|/thought|>" || raw == "</thought>" || raw == "[/THINK]" || raw == "<channel|>") {
     t.think_tag[i] = 2;
   }
   if (is_ctrl) return;  // control token: no bytes

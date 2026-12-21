@@ -76,8 +76,9 @@ struct GenRequest {
   bool reuse = true;                   // look up and leave conversation state
   int repeat_stop = -1;                // consecutive identical tokens before Finish::Length (-1 = scheduler default, 0 = off)
   int max_think_tokens = -1;           // max tokens inside <think>...</think> before forcing </think> (-1 = default, 0 = off)
-  int32_t think_start_id = -1;         // token id of <think>
-  int32_t think_end_id = -1;           // token id of </think>
+  int32_t think_start_id = -1;         // token id of <think> / [THINK] / <|channel>
+  int32_t think_header_id = -1;        // optional header token immediately following think_start_id (e.g. "thought" for Gemma 4)
+  int32_t think_end_id = -1;           // token id of </think> / [/THINK] / <channel|>
   bool start_in_think = false;         // true if prompt ends inside an open <think> block
   bool detect_think_start = false;     // true if model may emit leading <think> without prompt prefill
   bool has_tools = false;              // true if tool calling is enabled for this request (disables Korean-only soft EN penalty)

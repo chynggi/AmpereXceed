@@ -346,7 +346,8 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   }
   const size_t n_cards = cards.size();
   const bool multi = n_cards > 1;
-  const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards) || (mb.hp.is_mistral5() && multi);
+  const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards) ||
+                        ((mb.hp.is_mistral5() || mb.hp.is_gemma4()) && multi);
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_in.cli_kv, cli_in.cli_kv_was_set);
   ModelVramPlanOptions opts{};
   opts.avail_vram_bytes = min_vram;
@@ -510,6 +511,73 @@ inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>&
   }
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
   validate_arch_kv_mode(model::ArchKind::Mistral5, rkv.mode, "mistral5");
+}
+
+inline void validate_gemma4_cli_opts(const std::map<std::string, std::string>& opts,
+                                     const kern::Selection& sel) {
+  auto trim_sv = [](std::string_view raw) -> std::string_view {
+    size_t b = 0, e = raw.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+    return raw.substr(b, e - b);
+  };
+  auto to_lower_trim = [&](std::string_view raw) -> std::string {
+    std::string s(trim_sv(raw));
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+  };
+  auto is_disabled_tok = [&](std::string_view raw) -> bool {
+    const std::string l = to_lower_trim(raw);
+    return l.empty() || l == "0" || l == "off" || l == "none" || l == "false";
+  };
+  auto find_opt = [&](const char* k) -> const std::string* {
+    auto it = opts.find(k);
+    return it == opts.end() ? nullptr : &it->second;
+  };
+  if (const auto* mm = find_opt("mmproj")) {
+    if (!is_disabled_tok(*mm)) {
+      fail("gemma4: --mmproj '{}' is not yet supported on gemma4 MoE models (text-only MoE engine)", *mm);
+    }
+  } else if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !is_disabled_tok(*env_mm)) {
+    fail("gemma4: VX_MMPROJ='{}' is not yet supported on gemma4 MoE models (text-only MoE engine)", *env_mm);
+  }
+  if (const auto* lr = find_opt("lora")) {
+    if (!is_disabled_tok(*lr)) {
+      fail("gemma4: --lora '{}' is not yet supported by the gemma4 backend", *lr);
+    }
+  }
+  if (const auto* lg = find_opt("lang-guard")) {
+    spec::LangGuardMode m = spec::LangGuardMode::Off;
+    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(trim_sv(*lg), {}, m, p);
+    if (m != spec::LangGuardMode::Off) {
+      fail("gemma4: --lang-guard '{}' is not yet supported by the gemma4 backend", *lg);
+    }
+  }
+  if (const auto* kp = find_opt("ko-en-penalty")) {
+    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*kp), /*auto_default_on=*/false);
+    if (parsed.enabled) {
+      fail("gemma4: --ko-en-penalty '{}' is not yet supported by the gemma4 backend", *kp);
+    }
+  }
+  if (const auto* dr = find_opt("draft")) (void)parse_cli_draft_nodes(*dr);
+  else if (const auto* drd = find_opt("draft-depth")) (void)parse_cli_draft_nodes(*drd);
+
+  std::optional<KvMode> cli_kv;
+  bool cli_kv_was_set = false;
+  if (const auto* kv = find_opt("kv")) {
+    const std::string kv_low = to_lower_trim(*kv);
+    if (!kv_low.empty() && kv_low != "auto") {
+      cli_kv = parse_kv_mode(kv_low);
+      if (!cli_kv.has_value()) {
+        fail("gemma4: unknown --kv mode '{}' (supported: f16, k32, f32, k16v8, i8, k8v4, q4, auto)", *kv);
+      }
+      validate_arch_kv_mode(model::ArchKind::Gemma4, *cli_kv, "gemma4");
+      cli_kv_was_set = true;
+    }
+  }
+  const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
+  validate_arch_kv_mode(model::ArchKind::Gemma4, rkv.mode, "gemma4");
 }
 
 }  // namespace vx::plan

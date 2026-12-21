@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "core/error.h"
+#include "gemma4/gemma4_engine.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -448,6 +449,8 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5())
     fail("stage-plan is for qwen4exp PP splits; for mistral5 use `vx plan` or `vx run`/`vx serve` with --stages D0,D1,.. (native TP+EP)");
+  if (mb.hp.is_gemma4())
+    fail("stage-plan is for qwen4exp PP splits; for gemma4 use `vx plan` or `vx run`/`vx serve` with --stages D0,D1,.. (native TP+EP)");
   std::vector<probe::PairTopologyInfo> pairs;
   const bool is_what_if = has(o, "what-if");
   const auto cards = is_what_if ? what_if_cards(get(o, "what-if")) : cards_of(get(o, "cards"), &pairs);
@@ -517,6 +520,8 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5())
     fail("stage-trial is for qwen4exp PP splits; for mistral5 use `vx run` or `vx serve` with --stages D0,D1,.. (native TP+EP)");
+  if (mb.hp.is_gemma4())
+    fail("stage-trial is for qwen4exp PP splits; for gemma4 use `vx run` or `vx serve` with --stages D0,D1,.. (native TP+EP)");
   std::vector<Seq> seqs;
   size_t longest = 0;
   for (const auto& f : split(get(o, "prompts"), ',')) {
@@ -629,11 +634,14 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
     const int f_q = gpu::kernel_check(mf, mb, dev, rows, has(o, "timing"));
     const int f_m5 = mistral5::run_synthetic_kcheck(dev);
     std::printf("mistral5 synthetic kernel check: %d failure(s)\n", f_m5);
-    return (f_q == 0 && f_m5 == 0) ? 0 : 2;
+    const int f_g4 = gemma4::run_synthetic_kcheck(dev);
+    std::printf("gemma4 synthetic kernel check: %d failure(s)\n", f_g4);
+    return (f_q == 0 && f_m5 == 0 && f_g4 == 0) ? 0 : 2;
   }
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_kcheck(mf, mb, o);
   return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
 }
 
@@ -814,6 +822,7 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_run(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_run(mf, mb, o);
   std::vector<Seq> seqs;
   std::vector<std::string> files = has(o, "prompts") ? split(get(o, "prompts"), ',') : std::vector<std::string>{};
   if (has(o, "prompts-list")) {  // one prompt file per line (blank lines and # comments skipped)

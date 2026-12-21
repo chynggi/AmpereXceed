@@ -33,21 +33,25 @@ enum TokenType : int32_t { kTokUndefined = 0, kTokNormal = 1, kTokUnknown = 2, k
 struct VocabData {
   std::string model = "gpt2";
   std::string pre = "qwen35";
-  std::vector<std::string> tokens;  // token strings in the byte-level alphabet
+  std::vector<std::string> tokens;  // token strings in the byte-level alphabet (or SentencePiece pieces)
+  std::vector<float> scores;        // SentencePiece piece scores (used when merges is empty)
   std::vector<int32_t> types;       // TokenType per token
   std::vector<std::string> merges;  // "left right", rank = index
-  int32_t bos = -1, eos = -1, pad = -1;
+  int32_t bos = -1, eos = -1, pad = -1, unk = -1;
   bool add_bos = false;
+  bool add_space_prefix = false;
   bool ignore_merges = false;
   std::string chat_template;        // Jinja source ("" = none)
 };
 VocabData load_vocab_gguf(const gguf::ModelFiles& mf);
 VocabData load_vocab_dir(const std::filesystem::path& dir);
 VocabData load_vocab_tekken_json(const std::filesystem::path& tekken_path, const std::filesystem::path& folder_dir = {});
+VocabData load_vocab_hf_tokenizer_json(const std::filesystem::path& tok_json_path, const std::filesystem::path& folder_dir = {});
 
 // Undoes GPT-2 byte-level alphabet encoding on a single vocab token string into raw UTF-8/bytes
 // (control and user-defined specials are returned verbatim). Matches Tokenizer::token_bytes().
 std::string decode_token_bytes(std::string_view token, int32_t token_type = kTokNormal);
+std::string decode_spm_token_bytes(std::string_view token, int32_t token_type = kTokNormal);
 
 class Tokenizer {
  public:

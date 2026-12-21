@@ -314,6 +314,8 @@ ModelFiles ModelFiles::open(const fs::path& path) {
     }
     if (model_type == "nemochonk" || model_type == "nemochonk_text") {
       put_str("general.architecture", "mistral5");
+    } else if (model_type == "gemma4" || model_type == "gemma4_text") {
+      put_str("general.architecture", "gemma4");
     } else if (!model_type.empty()) {
       put_str("general.architecture", model_type);
     }

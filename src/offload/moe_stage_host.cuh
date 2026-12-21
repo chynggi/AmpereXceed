@@ -120,6 +120,9 @@ namespace vx::offload {
     D.tail_depth = cfg.tail_depth; D.tail_depth_rank = cfg.tail_depth_rank;
     D.tail_depth_vram_rank = cfg.tail_depth_vram_rank;
     D.no_demand_land = cfg.no_demand_land ? 1 : 0;
+    D.mmap_offload = 0;
+    D.mmap_bounce_dev = 0;
+    D.n_mmap_bounce = 0;
     D.union_cap = cfg.union_cap; D.mass_k = cfg.mass_k; D.route_tau = cfg.route_tau;
     D.protected_at_plan = {};  // frozen BEFORE cold seed clearing
     D.global_layer_begin = cfg.global_layer_begin;
@@ -977,6 +980,129 @@ namespace vx::offload {
       place_tier(placed_order);
       off = 0;
     }
+    // Zero-copy mmap split-slab offload (VX_MMAP_OFFLOAD=auto|1|0):
+    // Binds offloaded CPU experts directly to the read-only mmap'd GGUF gate/up/down slabs with zero duplicate RAM
+    // allocation and zero cudaHostRegister stall. Activates on explicit VX_MMAP_OFFLOAD=1 or automatically when
+    // duplicating the offloaded experts into pinned RAM would squeeze/exhaust available host RAM.
+    mmap_offload_active = false;
+    if (off && !cfg.tier && !uma_full_pool && !all_vram_static && !cfg.reproducible && !cfg.cpu.hobbit_q4 &&
+        cfg.force != PathForce::Gpu && cfg.force != PathForce::Fallback && !cfg.in_place && !cfg.cpu.p_cpus.empty()) {
+      bool any_lane_canon = false;
+      for (const auto& lw : L) {
+        if (lw.lane_from_canon) {
+          any_lane_canon = true;
+          break;
+        }
+      }
+      if (!any_lane_canon) {
+        int mmap_mode = -1;  // -1 = auto, 0 = off, 1 = force on
+        if (const char* env_mm = std::getenv("VX_MMAP_OFFLOAD"); env_mm && *env_mm) {
+          std::string mv(env_mm);
+          for (char& ch : mv) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+          }
+          if (mv == "0" || mv == "off" || mv == "false" || mv == "no") mmap_mode = 0;
+          else if (mv == "1" || mv == "on" || mv == "true" || mv == "yes") mmap_mode = 1;
+        }
+        bool want_mmap = (mmap_mode == 1);
+        if (mmap_mode < 0) {
+          const platform::RamProbe rp_mm = platform::ram_probe();
+          const double avail_mm_gb = static_cast<double>(rp_mm.avail) / 1e9;
+          const double usable_mm_gb = avail_mm_gb - platform::ram_margin_gb(avail_mm_gb);
+          const uint64_t usable_mm_b = usable_mm_gb > 0.0 ? static_cast<uint64_t>(usable_mm_gb * 1e9) : 0ULL;
+          // Auto-enable when copying offloaded experts into pinned RAM leaves < 4 GB usable headroom
+          // (or on Windows WDDM where CUDA pins at most ~50% of physical RAM).
+#if defined(_WIN32)
+          const uint64_t phys_ram_total = platform::memory_info().total;
+          const uint64_t wddm_pin_cap = phys_ram_total > 0 ? (phys_ram_total * 45ULL) / 100ULL : 0ULL;
+          if ((usable_mm_b > 0 && usable_mm_b < off + 4'000'000'000ULL) || (wddm_pin_cap > 0 && off > wddm_pin_cap)) {
+            want_mmap = true;
+          }
+#else
+          if (usable_mm_b > 0 && usable_mm_b < off + 4'000'000'000ULL) {
+            want_mmap = true;
+          }
+#endif
+        }
+        if (want_mmap && cfg.tail_defer && cfg.defer_fetch) {
+          if (mmap_mode == 1) {
+            fail("s3: VX_MMAP_OFFLOAD=1 cannot be combined with tail_defer + defer_fetch (deferred GPU stream requires pinned host_ptr)");
+          }
+          want_mmap = false;
+        }
+        if (want_mmap) {
+          const int want_bounce = std::max(1, std::min(E, MR * NU));
+          const size_t bounce_b = static_cast<size_t>(want_bounce) * static_cast<size_t>(D.slot_bytes);
+          gpu::PullJob* mp_h = nullptr;
+          int32_t* mnp_h = nullptr;
+          uint8_t* mb_h = nullptr;
+          gpu::PullJob* mp_d = nullptr;
+          int32_t* mnp_d = nullptr;
+          uint8_t* mb_d = nullptr;
+          bool bounce_ok =
+              cudaHostAlloc(reinterpret_cast<void**>(&mp_h), static_cast<size_t>(MR) * NU * sizeof(gpu::PullJob),
+                            cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+              cudaHostAlloc(reinterpret_cast<void**>(&mnp_h), sizeof(int32_t),
+                            cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+              cudaHostAlloc(reinterpret_cast<void**>(&mb_h), bounce_b,
+                            cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+              cudaHostGetDevicePointer(reinterpret_cast<void**>(&mp_d), mp_h, 0) == cudaSuccess &&
+              cudaHostGetDevicePointer(reinterpret_cast<void**>(&mnp_d), mnp_h, 0) == cudaSuccess &&
+              cudaHostGetDevicePointer(reinterpret_cast<void**>(&mb_d), mb_h, 0) == cudaSuccess;
+          if (!bounce_ok) {
+            (void)cudaGetLastError();
+            if (mp_h) (void)cudaFreeHost(mp_h);
+            if (mnp_h) (void)cudaFreeHost(mnp_h);
+            if (mb_h) (void)cudaFreeHost(mb_h);
+            if (mmap_mode == 1) {
+              vx::fail_resource(-1, "s3: VX_MMAP_OFFLOAD=1 failed to allocate {:.1f} MB mapped overflow bounce buffer",
+                                static_cast<double>(bounce_b) / 1e6);
+            }
+            want_mmap = false;
+          } else {
+            *mnp_h = 0;
+            mmap_pulls_host = mp_h;
+            mmap_npulls_host = mnp_h;
+            mmap_bounce_host = mb_h;
+            mmap_bounce_bytes = static_cast<uint64_t>(bounce_b);
+            mmap_bounce_slots = want_bounce;
+            D.pulls = mp_d;
+            D.n_pulls = mnp_d;
+            D.mmap_bounce_dev = reinterpret_cast<uint64_t>(mb_d);
+            D.n_mmap_bounce = want_bounce;
+            D.mmap_offload = 1;
+            mmap_offload_active = true;
+            for (const auto& [it, _unused_o] : jobs) {
+              const LayerBind& w = L[it / E];
+              const int e = static_cast<int>(it % E);
+              hex[it].blob = nullptr;
+              hex[it].gate_slab = w.gate_host + static_cast<int64_t>(e) * w.slab_gu;
+              hex[it].up_slab = w.up_host + static_cast<int64_t>(e) * w.slab_gu;
+              hex[it].down_slab = w.down_host + static_cast<int64_t>(e) * w.slab_down;
+              host_ptr[it] = 0;
+            }
+            cfg.sched.policy = SplitPolicy::AllCpu;
+            cfg.force = PathForce::Cpu;
+            cfg.pull_async = false;
+            cfg.sched.pull_async = false;
+            cfg.no_demand_land = true;
+            D.no_demand_land = 1;
+            cfg.sched.g2_max = 0;
+            cfg.sched.land_credit_us = 0.0;
+            cfg.sched.startup_trial = false;
+            cfg.pf_slots = false;
+            D.pf_slots = 0;
+            if (!ssd_pf_on) D.pred_mode = 0;
+            place_note += std::format(
+                "mmap-offload ({}, zero-copy 1x RAM for {:.2f} GB offloaded experts + {:.1f} MB overflow bounce); ",
+                mmap_mode == 1 ? "forced" : "auto", static_cast<double>(off) / 1e9,
+                static_cast<double>(bounce_b) / 1e6);
+            ram_expert_bytes = 0;
+            off = 0;
+          }
+        }
+      }
+    }
     if (off) {
       pool_size = (off + 4096 + (2u << 20) - 1) / (2u << 20) * (2u << 20);
       thp_before_kb = linux_anon_hugepages_kb();
@@ -1465,7 +1591,7 @@ namespace vx::offload {
       copy_to_vram(landed);
     }
     D.all_vram_static = static_at_load() ? 1 : 0;
-    if (!all_vram_static) build_cpu_copies(is_static);
+    if (!all_vram_static && !mmap_offload_active) build_cpu_copies(is_static);
     avs_switch = vx_s7_opt_on() && !all_vram_static && (cfg.ws_lend || cfg.grow_margin_mb >= 0) && !cfg.tier && !cfg.reproducible &&
                  (cfg.force == PathForce::None || cfg.force == PathForce::Gpu) && !cfg.in_place && !cfg.pull_async &&
                  !cfg.pf_slots && cfg.pred == PredMode::Off && !ssd_pf_on && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !(cfg.route_tau > 0.f) && !drain_owner &&
@@ -2895,8 +3021,45 @@ namespace vx::offload {
     VX_CK(cudaGetLastError());
     pf_side_layer = -1;
   }
+  static void CUDART_CB mmap_pull_host_cb(void* ud) {
+    auto* self = static_cast<Impl*>(ud);
+    if (!self || !self->mmap_npulls_host || !self->mmap_pulls_host || !self->mmap_bounce_host) return;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const int np = *self->mmap_npulls_host;
+    if (np <= 0) return;
+    const int lim = std::min(np, self->MR * self->NU);
+    for (int i = 0; i < lim; ++i) {
+      const gpu::PullJob pj = self->mmap_pulls_host[i];
+      if (pj.layer < 0 || pj.layer >= self->NL || pj.expert < 0 || pj.expert >= self->E) continue;
+      if (pj.dst < self->D.mmap_bounce_dev ||
+          pj.dst + pj.bytes > self->D.mmap_bounce_dev + self->mmap_bounce_bytes) continue;
+      uint8_t* dst = self->mmap_bounce_host + (pj.dst - self->D.mmap_bounce_dev);
+      const LayerBind& w = self->L[static_cast<size_t>(pj.layer)];
+      const size_t it = static_cast<size_t>(pj.layer) * static_cast<size_t>(self->E) + static_cast<size_t>(pj.expert);
+      const auto& hx = self->hex[it];
+      if (hx.blob) {
+        std::memcpy(dst, hx.blob, pj.bytes);
+      } else if (hx.gate_slab && hx.up_slab && hx.down_slab) {
+        if (w.lane_from_canon) {
+          const int bt = kern::lane::base(static_cast<int>(w.t_gu));
+          kern::lane::to_lane_matrix(bt, hx.gate_slab, dst, self->FF, w.gu_row);
+          kern::lane::to_lane_matrix(bt, hx.up_slab, dst + w.slab_gu, self->FF, w.gu_row);
+        } else {
+          std::memcpy(dst, hx.gate_slab, static_cast<size_t>(w.slab_gu));
+          std::memcpy(dst + w.slab_gu, hx.up_slab, static_cast<size_t>(w.slab_gu));
+        }
+        std::memcpy(dst + 2 * w.slab_gu, hx.down_slab, static_cast<size_t>(w.slab_down));
+      }
+    }
+    *self->mmap_npulls_host = 0;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+  }
   void pull(int l, cudaStream_t st) {
     if (static_at_load()) return;
+    if (mmap_offload_active) {
+      VX_CK(cudaLaunchHostFunc(st, &Impl::mmap_pull_host_cb, this));
+      return;
+    }
     const int def_ctas = cfg.tier ? std::max(vx::gpu::recommended_pull_ctas(sm_count), 8) : vx::gpu::recommended_pull_ctas(sm_count);
     const int n_ctas = cfg.pull_ctas > 0 ? cfg.pull_ctas : def_ctas;
     gpu::k_pull<<<n_ctas, 256, 0, st>>>(D, l);

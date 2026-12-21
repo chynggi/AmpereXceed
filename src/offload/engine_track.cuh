@@ -3415,6 +3415,7 @@ bool finish_placement(Engine::Impl& e, State& s) {
     e.ram_pool = pl.pool;
     e.ram_pool_dev = pl.pool_dev;
     e.ram_expert_host = pl.host_blobs;
+    e.mmap_offload = pl.mmap_offload;
     e.ram_pool_size = 0;
     e.ram_registered = false;
   }
