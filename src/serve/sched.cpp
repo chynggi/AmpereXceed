@@ -163,8 +163,7 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
     }
     std::string dir = c_.prefix_cache_dir;
     if (dir.empty()) {
-      const char* de = std::getenv("VX_PREFIX_CACHE_DIR");
-      if (de && *de) dir = de;
+      if (const auto de = platform::env_utf8("VX_PREFIX_CACHE_DIR"); de && !de->empty()) dir = *de;
     }
     double max_gb = c_.prefix_cache_max_gb;
     if (const char* ge = std::getenv("VX_PREFIX_CACHE_MAX_GB"); ge && *ge) {
@@ -2762,10 +2761,10 @@ DecodeItem Scheduler::item_for(Req& r, int need) const {
   if (r.g.sampler.prose) it.policy.prose_now = r.prose.prose();
   if (r.g.sampler.relaxed()) {
     float base_r = r.g.sampler.relax_r;
-    if (r.g.sampler.relax_domain && r.g.sampler.prose) {
-      const spec::RelaxDomain dom = r.in_think
-                                        ? spec::RelaxDomain::Reasoning
-                                        : r.prose.domain(r.g.sampler.grammar != nullptr);
+    if (r.g.sampler.relax_domain && r.in_think) {
+      base_r = 0.f;  // Reasoning inside <think>/[THINK] stays strictly lossless even if ProseTable is unavailable
+    } else if (r.g.sampler.relax_domain && r.g.sampler.prose) {
+      const spec::RelaxDomain dom = r.prose.domain(r.g.sampler.grammar != nullptr);
       base_r = spec::domain_relax_threshold(dom, r.g.sampler.relax_r, r.g.sampler.relax_r_prose);
     } else {
       const bool pr = r.g.sampler.prose && r.prose.prose();

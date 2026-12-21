@@ -26,6 +26,14 @@ std::optional<std::string> env_utf8(const char* name);
 // Sets an environment variable from UTF-8 key/value (via _wputenv_s on Windows, setenv on POSIX).
 bool set_env_utf8(std::string_view name, std::string_view value);
 
+// Owns UTF-8 CLI argument storage converted from GetCommandLineW() on Windows (no-op on POSIX).
+// Keep the returned value alive for the lifetime of main().
+struct Utf8CliArgs {
+  std::vector<std::string> storage;
+  std::vector<char*> argv;
+};
+Utf8CliArgs init_cli_utf8(int& argc, char**& argv);
+
 // ---- file mapping ------------------------------------------------------------------------------
 class MappedFile {
  public:
@@ -84,6 +92,7 @@ class DirectFile {
   void close();
   intptr_t fd_ = -1;  // Linux file descriptor / Windows HANDLE
   uint64_t size_ = 0;
+  mutable std::mutex read_mu_;  // serializes synchronous OVERLAPPED ReadFile on Windows
 };
 void* aligned_bytes(uint64_t bytes, uint64_t alignment);  // zeroed; freed with free_aligned_bytes; throws on failure
 void free_aligned_bytes(void* p);

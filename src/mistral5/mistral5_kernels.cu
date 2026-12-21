@@ -3183,6 +3183,7 @@ __global__ void __launch_bounds__(256) m5_dsa_topk_kernel(
   const int r = static_cast<int>(blockIdx.x);
   if (r >= R) return;
   const int pos = pos_ids[r];
+  if (pos < 0 || pos >= max_ctx) return;
   const int kv_len = pos + 1;
   if (kv_len <= topk) return;
 
@@ -3285,7 +3286,8 @@ __global__ void m5_mqa_decode_split_kernel(
   if (qh >= Q_l) return;
 
   const int slot = slot_ids[r];
-  const int kv_len = pos_ids[r] + 1;
+  const int pos_r = pos_ids[r];
+  const int kv_len = (pos_r < 0) ? 0 : min(pos_r + 1, max_ctx);
   const bool use_sparse = (sparse_idx != nullptr) && (kv_len > topk);
   const int eff_len = use_sparse ? topk : kv_len;
 
@@ -3326,7 +3328,8 @@ __global__ void m5_mqa_decode_split_kernel(
     for (int idx = tid; idx < tlen * 64; idx += nthreads) {
       const int j = idx >> 6;
       const int c4 = idx & 63;
-      const int pos = use_sparse ? row_idx[s0 + j] : (s0 + j);
+      const int raw_pos = use_sparse ? row_idx[s0 + j] : (s0 + j);
+      const int pos = min(max(raw_pos, 0), max_ctx - 1);
       const int64_t r_idx = layer_row_base + pos;
       k_sm4[idx] = m5_kv_load_vec4(kv_k_pool, kv_k_scale_pool, r_idx, c4, k_fmt);
       v_sm4[idx] = m5_kv_load_vec4(kv_v_pool, kv_v_scale_pool, r_idx, c4, v_fmt);
@@ -5413,7 +5416,10 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
 
   const size_t need_x = static_cast<size_t>(R) * static_cast<size_t>(K);
   if (!cb->x_f16 || cb->x_cap < need_x) {
-    if (cb->x_f16) cudaFree(cb->x_f16);
+    if (cb->x_f16) {
+      (void)cudaStreamSynchronize(s);
+      cudaFree(cb->x_f16);
+    }
     cb->x_f16 = nullptr;
     cb->x_cap = 0;
     if (cudaMalloc(&cb->x_f16, need_x * sizeof(__half)) != cudaSuccess) {
@@ -5463,10 +5469,16 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
   const int tile_m = std::min(M, kMTile);
   const size_t need_w = static_cast<size_t>(tile_m) * static_cast<size_t>(K);
   if (!cb->w_f16 || cb->w_cap < need_w) {
-    if (cb->w_f16) cudaFree(cb->w_f16);
+    if (cb->w_f16) {
+      (void)cudaStreamSynchronize(s);
+      cudaFree(cb->w_f16);
+    }
     cb->w_f16 = nullptr;
     cb->w_cap = 0;
-    if (cudaMalloc(&cb->w_f16, need_w * sizeof(__half)) != cudaSuccess) {
+    size_t free_b = 0, tot_b = 0;
+    const size_t req_b = need_w * sizeof(__half);
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < req_b + (64ULL << 20) ||
+        cudaMalloc(&cb->w_f16, req_b) != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }
@@ -5487,7 +5499,13 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
         &beta,
         Y + m0, M5CublasApi::R_32F, ld_y,
         M5CublasApi::COMPUTE_32F, M5CublasApi::GEMM_DEFAULT_TC);
-    if (st != 0) return false;
+    if (st != 0) {
+      if (m0 > 0 && add_to_y) {
+        // Earlier tiles already accumulated into Y; returning false would re-add rows [0..m0).
+        fail("mistral5: cuBLAS Q8_0 GEMM failed mid-tile at m0={}/{} with add_to_y=true (status {})", m0, M, st);
+      }
+      return false;
+    }
   }
   return true;
 }

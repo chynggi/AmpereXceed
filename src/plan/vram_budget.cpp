@@ -767,11 +767,11 @@ ModelVramPlanResult evaluate_model_vram_plan(const gguf::ModelFiles& mf,
         else if (mb.bytes.mtp > 0) mtp_kind = spec::dflash2::MtpDrafterKind::Embedded;
       }
       if (mtp_kind != spec::dflash2::MtpDrafterKind::None) {
-        const char* env_dv = opts.allow_auto_vocab ? std::getenv("VX_DRAFT_VOCAB") : nullptr;
-        const bool has_exp_dv = opts.has_explicit_draft_vocab || (env_dv && *env_dv);
+        const auto env_dv = opts.allow_auto_vocab ? platform::env_utf8("VX_DRAFT_VOCAB") : std::nullopt;
+        const bool has_exp_dv = opts.has_explicit_draft_vocab || (env_dv && !env_dv->empty());
         const std::string_view exp_dv =
             opts.has_explicit_draft_vocab ? std::string_view(opts.explicit_draft_vocab)
-                                          : (env_dv ? std::string_view(env_dv) : std::string_view{});
+                                          : (env_dv ? std::string_view(*env_dv) : std::string_view{});
         spec::dflash2::NativeMtpVramParams mp{};
         mp.kind = mtp_kind;
         mp.embedded_mtp_bytes = mb.bytes.mtp;
@@ -903,8 +903,27 @@ uint64_t nvml_phys_free_bytes_for_pci(const char* pci_bus_id) {
     std::mutex mu;
     std::unordered_map<std::string, Dev> devs;
 
+    static HMODULE load_nvml_dll() {
+      if (HMODULE h = LoadLibraryW(L"nvml.dll")) return h;
+      wchar_t sys_dir[MAX_PATH] = {};
+      if (GetSystemDirectoryW(sys_dir, MAX_PATH) > 0) {
+        if (HMODULE h = LoadLibraryW((std::wstring(sys_dir) + L"\\nvml.dll").c_str())) return h;
+      }
+      for (const wchar_t* env_k : {L"ProgramW6432", L"ProgramFiles"}) {
+        DWORD need = GetEnvironmentVariableW(env_k, nullptr, 0);
+        if (need == 0) continue;
+        std::wstring base(static_cast<size_t>(need), L'\0');
+        const DWORD got = GetEnvironmentVariableW(env_k, base.data(), need);
+        if (got > 0 && got < need) {
+          base.resize(static_cast<size_t>(got));
+          if (HMODULE h = LoadLibraryW((base + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll").c_str())) return h;
+        }
+      }
+      return nullptr;
+    }
+
     NvmlState() {
-      lib = LoadLibraryA("nvml.dll");
+      lib = load_nvml_dll();
       if (!lib) return;
       init_fn = reinterpret_cast<int (*)()>(reinterpret_cast<void*>(GetProcAddress(lib, "nvmlInit_v2")));
       shutdown_fn = reinterpret_cast<int (*)()>(reinterpret_cast<void*>(GetProcAddress(lib, "nvmlShutdown")));
@@ -914,12 +933,10 @@ uint64_t nvml_phys_free_bytes_for_pci(const char* pci_bus_id) {
           reinterpret_cast<void*>(GetProcAddress(lib, "nvmlDeviceGetMemoryInfo")));
       if (init_fn && by_pci_fn && mem_fn && init_fn() == 0) ready = true;
     }
-    ~NvmlState() {
-      if (ready && shutdown_fn) (void)shutdown_fn();
-      if (lib) FreeLibrary(lib);
-    }
   };
-  static NvmlState st;
+  // Intentionally leaked process-lifetime handle so FreeLibrary/nvmlShutdown never runs under CRT teardown loader lock.
+  static NvmlState* const st_ptr = new NvmlState();
+  NvmlState& st = *st_ptr;
   if (!st.ready) return 0;
   std::lock_guard<std::mutex> lk(st.mu);
   NvmlState::Dev h = nullptr;
@@ -927,7 +944,17 @@ uint64_t nvml_phys_free_bytes_for_pci(const char* pci_bus_id) {
   if (auto it = st.devs.find(key); it != st.devs.end()) {
     h = it->second;
   } else {
-    if (st.by_pci_fn(pci_bus_id, &h) != 0 || !h) return 0;
+    auto try_pci = [&](const std::string& id) -> bool {
+      return !id.empty() && st.by_pci_fn(id.c_str(), &h) == 0 && h != nullptr;
+    };
+    bool found = try_pci(key);
+    if (!found) {
+      std::string alt = key;
+      if (alt.size() > 12 && alt.rfind("00000000:", 0) == 0) alt = alt.substr(4);
+      else if (alt.size() == 12 && alt[4] == ':') alt = "0000" + alt;
+      if (alt != key) found = try_pci(alt);
+    }
+    if (!found) return 0;
     st.devs.emplace(key, h);
   }
   NvmlState::Mem m{};

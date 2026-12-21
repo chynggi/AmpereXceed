@@ -3019,7 +3019,10 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
     if (free_b < req_b + kGuardB) return false;
     __half* nw = nullptr;
     if (cudaMalloc(&nw, req_b) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    if (D.w_f16) cudaFree(D.w_f16);
+    if (D.w_f16) {
+      (void)cudaStreamSynchronize(s);
+      cudaFree(D.w_f16);
+    }
     D.w_f16 = nw;
     D.w_cap = req_e;
   }
@@ -3055,7 +3058,10 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
       if (free_b >= req_b + kGuardB) {
         __half* nx = nullptr;
         if (cudaMalloc(&nx, req_b) == cudaSuccess) {
-          if (D.x_hi) cudaFree(D.x_hi);
+          if (D.x_hi) {
+            (void)cudaStreamSynchronize(s);
+            cudaFree(D.x_hi);
+          }
           D.x_hi = nx;
           D.x_cap = req_e;
           if (!D.x_hi_ext) D.last_raw_x = nullptr;
@@ -3095,7 +3101,10 @@ bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems,
       if (free_b >= req_b + kGuardB) {
         __half* nl = nullptr;
         if (cudaMalloc(&nl, req_b) == cudaSuccess) {
-          if (D.x_lo) cudaFree(D.x_lo);
+          if (D.x_lo) {
+            (void)cudaStreamSynchronize(s);
+            cudaFree(D.x_lo);
+          }
           D.x_lo = nl;
           D.xlo_cap = req_e;
           D.last_raw_x = nullptr;
@@ -5751,7 +5760,8 @@ static bool pf_fitq_cublas_env_on() {
   return on;
 }
 
-static bool pf_fitq_cublas_ensure_ws(PfFitqCublasMoeDev& S, int n_expert, int H, int ff, int npos, int cells) {
+static bool pf_fitq_cublas_ensure_ws(PfFitqCublasMoeDev& S, int n_expert, int H, int ff, int npos, int cells,
+                                     cudaStream_t s = nullptr) {
   constexpr size_t kMaxE = 512;
   if (!S.host_ready) {
     if (cudaMalloc(&S.d_eptr_act, kMaxE * sizeof(uint64_t)) != cudaSuccess ||
@@ -5771,6 +5781,13 @@ static bool pf_fitq_cublas_ensure_ws(PfFitqCublasMoeDev& S, int n_expert, int H,
         cudaMallocHost(&S.h_A_dn, kMaxE * sizeof(void*)) != cudaSuccess ||
         cudaMallocHost(&S.h_B_dn, kMaxE * sizeof(void*)) != cudaSuccess ||
         cudaMallocHost(&S.h_C_dn, kMaxE * sizeof(void*)) != cudaSuccess) {
+      auto free_d = [](auto*& p) { if (p) { (void)cudaFree(p); p = nullptr; } };
+      auto free_h = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
+      free_d(S.d_eptr_act); free_d(S.d_A); free_d(S.d_B); free_d(S.d_C);
+      free_d(S.d_A_dn); free_d(S.d_B_dn); free_d(S.d_C_dn);
+      free_h(S.h_cnt); free_h(S.h_off); free_h(S.h_eptr); free_h(S.h_eptr_act);
+      free_h(S.h_A); free_h(S.h_B); free_h(S.h_C);
+      free_h(S.h_A_dn); free_h(S.h_B_dn); free_h(S.h_C_dn);
       (void)cudaGetLastError();
       return false;
     }
@@ -5788,6 +5805,17 @@ static bool pf_fitq_cublas_ensure_ws(PfFitqCublasMoeDev& S, int n_expert, int H,
   if (S.gu_cap < gu_need) add_bytes += gu_need * sizeof(float);
   if (S.h_cap < h_need) add_bytes += h_need * sizeof(__half);
   if (S.inv_cap < inv_need) add_bytes += inv_need * sizeof(int32_t);
+  bool synced_for_free = false;
+  auto sync_streams = [&]() {
+    if (synced_for_free) return;
+    if (s) {
+      (void)cudaStreamSynchronize(s);
+      if (S.aux_stream) (void)cudaStreamSynchronize(S.aux_stream);
+    } else {
+      (void)cudaDeviceSynchronize();
+    }
+    synced_for_free = true;
+  };
   if (add_bytes > 0) {
     size_t free_b = 0, tot_b = 0;
     if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < add_bytes + (1ULL << 30)) {
@@ -5802,7 +5830,10 @@ static bool pf_fitq_cublas_ensure_ws(PfFitqCublasMoeDev& S, int n_expert, int H,
         (void)cudaGetLastError();
         return false;
       }
-      if (ptr) (void)cudaFree(ptr);
+      if (ptr) {
+        sync_streams();
+        (void)cudaFree(ptr);
+      }
       ptr = np;
       cap = need;
       return true;
@@ -5822,7 +5853,10 @@ static bool pf_fitq_cublas_ensure_ws(PfFitqCublasMoeDev& S, int n_expert, int H,
         free_b >= w_dn_need * sizeof(__half) + (3ULL << 30)) {
       __half* nd = nullptr;
       if (cudaMalloc(&nd, w_dn_need * sizeof(__half)) == cudaSuccess) {
-        if (S.w_dn_f16) (void)cudaFree(S.w_dn_f16);
+        if (S.w_dn_f16) {
+          sync_streams();
+          (void)cudaFree(S.w_dn_f16);
+        }
         S.w_dn_f16 = nd;
         S.w_dn_cap = w_dn_need;
       } else {
@@ -5974,7 +6008,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   auto& S = g_fitq_moe_dev[dev];
   std::lock_guard<std::mutex> lk_s(S.mu);
   const int cells = n_f * k_keep;
-  if (!pf_fitq_cublas_ensure_ws(S, n_local, H, ff, npos, cells)) return false;
+  if (!pf_fitq_cublas_ensure_ws(S, n_local, H, ff, npos, cells, s)) return false;
 
   // Step 1: Copy fill_cnt/off/eptr[ep_lo..ep_lo+n_local) to pinned host while GPU runs inv_pos clear + gather+rot128(X)
   // NOTE: pf_[tpep_]moe_plan zeroes cnt[] and pf_[tpep_]moe_scatter accumulates exact per-expert counts into fill[].

@@ -333,10 +333,11 @@ VisionConfig parse_vision_config(const gguf::ModelFiles& mf) {
     for (size_t i = 0; i < ds_v->ints.size(); ++i) cfg.deepstack_layers[i] = (ds_v->ints[i] != 0);
   }
 
-  if (cfg.n_layer <= 0 || cfg.hidden_size <= 0 || cfg.n_head <= 0 ||
-      (cfg.hidden_size % cfg.n_head) != 0 || cfg.patch_size <= 0 || cfg.spatial_merge_size <= 0) {
-    fail("vision: invalid ViT config (layers={}, hidden={}, heads={}, patch={}, merge={})",
-         cfg.n_layer, cfg.hidden_size, cfg.n_head, cfg.patch_size, cfg.spatial_merge_size);
+  if (cfg.n_layer <= 0 || cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.projection_dim <= 0 ||
+      cfg.n_head <= 0 || (cfg.hidden_size % cfg.n_head) != 0 || cfg.patch_size <= 0 || cfg.spatial_merge_size <= 0) {
+    fail("vision: invalid ViT config (layers={}, hidden={}, intermediate={}, proj={}, heads={}, patch={}, merge={})",
+         cfg.n_layer, cfg.hidden_size, cfg.intermediate_size, cfg.projection_dim, cfg.n_head, cfg.patch_size,
+         cfg.spatial_merge_size);
   }
   cfg.d_head = cfg.hidden_size / cfg.n_head;
   if ((cfg.d_head % 4) != 0) {
@@ -345,10 +346,13 @@ VisionConfig parse_vision_config(const gguf::ModelFiles& mf) {
 
   const auto* pos_ti = mf.tensor("v.position_embd.weight");
   if (!pos_ti || pos_ti->shape.size() < 2) fail("vision: missing v.position_embd.weight");
+  if (pos_ti->shape[1] == 0 || pos_ti->shape[1] > (1ull << 24)) {
+    fail("vision: invalid v.position_embd.weight count {}", pos_ti->shape[1]);
+  }
   cfg.num_position_embeddings = static_cast<int>(pos_ti->shape[1]);
   const int grid_side = static_cast<int>(std::llround(std::sqrt(static_cast<double>(cfg.num_position_embeddings))));
-  if (grid_side * grid_side != cfg.num_position_embeddings) {
-    fail("vision: v.position_embd.weight count {} is not a perfect square", cfg.num_position_embeddings);
+  if (grid_side <= 0 || grid_side * grid_side != cfg.num_position_embeddings) {
+    fail("vision: v.position_embd.weight count {} is not a positive perfect square", cfg.num_position_embeddings);
   }
 
   cfg.has_temporal_patch = (mf.tensor("v.patch_embd.weight.1") != nullptr);
@@ -859,7 +863,9 @@ VisionSpan VisionEncoder::encode_image(const RgbImage& img,
   bool ran_cuda = false;
   VisionSpan span = encode_image_impl(img, hex, max_px, cuda_device, &ran_cuda);
   const char actual_tag = ran_cuda ? 'g' : 'c';
-  cache_store(std::format("{}:{}:{}x{}:{}:{}", pfx, actual_tag, img.width, img.height, hex, max_px), span);
+  const std::string actual_key = std::format("{}:{}:{}x{}:{}:{}", pfx, actual_tag, img.width, img.height, hex, max_px);
+  cache_store(actual_key, span);
+  if (actual_tag != req_tag) cache_store(key, span);
   return span;
 }
 
@@ -877,7 +883,9 @@ VisionSpan VisionEncoder::encode_bytes(const uint8_t* data,
   bool ran_cuda = false;
   VisionSpan span = encode_image_impl(img, hex, max_px, cuda_device, &ran_cuda);
   const char actual_tag = ran_cuda ? 'g' : 'c';
-  cache_store(std::format("b:{}:{}:{}", actual_tag, hex, max_px), span);
+  const std::string actual_key = std::format("b:{}:{}:{}", actual_tag, hex, max_px);
+  cache_store(actual_key, span);
+  if (actual_tag != req_tag) cache_store(key, span);
   return span;
 }
 

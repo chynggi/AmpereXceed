@@ -283,10 +283,19 @@ std::pair<int, int> smart_resize(int height, int width, int factor,
   int64_t w_bar = round_factor(static_cast<double>(width));
 
   if (h_bar * w_bar > max_pixels) {
-    const double beta = std::sqrt(static_cast<double>(height) * static_cast<double>(width) /
-                                  static_cast<double>(max_pixels));
+    const double beta = std::max(1.0, std::sqrt(static_cast<double>(height) * static_cast<double>(width) /
+                                                static_cast<double>(max_pixels)));
     h_bar = std::max<int64_t>(1, static_cast<int64_t>(std::floor(static_cast<double>(height) / beta / factor))) * factor;
     w_bar = std::max<int64_t>(1, static_cast<int64_t>(std::floor(static_cast<double>(width) / beta / factor))) * factor;
+    // If rounding the shorter edge up to `factor` still exceeds `max_pixels` (e.g. 16x3200 with max_pixels=65536),
+    // clamp the longer edge so h_bar * w_bar <= max_pixels holds unconditionally.
+    if (h_bar * w_bar > max_pixels) {
+      if (w_bar >= h_bar) {
+        w_bar = std::max<int64_t>(1, (max_pixels / h_bar) / factor) * factor;
+      } else {
+        h_bar = std::max<int64_t>(1, (max_pixels / w_bar) / factor) * factor;
+      }
+    }
   } else if (h_bar * w_bar < min_pixels) {
     const double beta = std::sqrt(static_cast<double>(min_pixels) /
                                   (static_cast<double>(height) * static_cast<double>(width)));

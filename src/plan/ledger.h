@@ -14,9 +14,10 @@
 namespace vx::plan {
 
 struct Card {
-  uint64_t vram = 0;      // bytes usable by the engine on this card
-  std::string label;      // e.g. "GPU 0 V100-SXM2-16GB" or "32 GB (what-if)"
+  uint64_t vram = 0;                // bytes usable by the engine on this card
+  std::string label;                // e.g. "GPU 0 V100-SXM2-16GB" or "32 GB (what-if)"
   bool integrated = false;
+  uint64_t wddm_clamped_bytes = 0;  // bytes already shaved by Windows WDDM process cap (avoids double-deduction)
 };
 
 struct Inputs {

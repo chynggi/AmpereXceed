@@ -159,6 +159,7 @@ void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
 }  // namespace vx::spec
 
 int main(int argc, char** argv) {
+  const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   vx::platform::ensure_cuda_runtime_env();
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::setvbuf(stderr, nullptr, _IONBF, 0);
@@ -234,11 +235,7 @@ int main(int argc, char** argv) {
           std::fprintf(stderr, "vx-spec: --env wants K=V[,K=V..], got '%s'\n", kv.c_str());
           return 2;
         }
-#if defined(_WIN32)
-        _putenv_s(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str());
-#else
-        setenv(kv.substr(0, eq).c_str(), kv.substr(eq + 1).c_str(), 1);
-#endif
+        vx::platform::set_env_utf8(kv.substr(0, eq), kv.substr(eq + 1));
         std::fprintf(stderr, "vx-spec: env %s\n", kv.c_str());
         a = b + 1;
       }

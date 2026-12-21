@@ -2987,8 +2987,16 @@ struct Engine::Impl {
       if (static_cast<int>(dst_pages.size()) != num_pages)
         fail("gpu: kv_upload_pages_into_slot got {} pages (wanted {})", dst_pages.size(), num_pages);
     } else {
+      if (num_pages > D.max_pages) {
+        fail("gpu: kv_upload_pages_into_slot num_pages {} exceeds max_pages {} (non-paged KV)", num_pages, D.max_pages);
+      }
       dst_pages.resize(static_cast<size_t>(num_pages));
       for (int p = 0; p < num_pages; ++p) dst_pages[static_cast<size_t>(p)] = req * D.max_pages + p;
+    }
+    for (int32_t phys : dst_pages) {
+      if (phys < 0 || phys >= P.n_pages_total) {
+        fail("gpu: kv_upload_pages_into_slot invalid physical page {} (total {})", phys, P.n_pages_total);
+      }
     }
     const size_t elems = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
     const size_t kb = static_cast<size_t>(kv_k_span_bytes(P.kv_mode, elems));
@@ -3459,7 +3467,8 @@ struct Engine::Impl {
             bytes = pf_host::pf_workspace_bytes(mb, pc, cfg.max_context, cfg.max_requests, stage_layer_max, cfg.card.cc_major, cfg.card.cc_minor, cfg.shared_device, pf_host::kPfCompiledCudaArchs, d2_tap);
           }
           const double d2_res_b = static_cast<double>(
-              std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52)));
+              std::min<uint64_t>(cfg.dflash2_reserve_bytes + cfg.vision_reserve_bytes,
+                                 total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52)));
           const double overhead = (cfg.spec_stage ? 0.0 : static_cast<double>(cfg.loss_mtp_bytes)) + d2_res_b + 600e6;
           double stage_exp_b = 0;
           for (const auto& w : L) stage_exp_b += static_cast<double>(w.blob) * D.n_expert;
@@ -3553,11 +3562,13 @@ struct Engine::Impl {
     }
     size_t free_b = 0, total_b = 0;
     VX_CK(cudaMemGetInfo(&free_b, &total_b));
+    double wddm_clamped_off = 0.0;
 #if defined(_WIN32)
     if (!cfg.sim_vram_applied && total_b > 0) {
       int tcc = 0;
       (void)cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, cfg.device);
       if (!tcc) {
+        const size_t raw_free_b = free_b;
         const uint64_t used_b = dev_bytes + cfg.loss_mtp_bytes + cfg.loss_workspace_bytes;
         const size_t wddm_cap = wddm_proc_cap_bytes(total_b, false);
         free_b = std::min(free_b, wddm_cap > used_b ? static_cast<size_t>(wddm_cap - used_b) : 0);
@@ -3566,6 +3577,7 @@ struct Engine::Impl {
           const uint64_t nvml_free = plan::nvml_phys_free_bytes_for_pci(pci_bus);
           if (nvml_free > 0) free_b = std::min<size_t>(free_b, static_cast<size_t>(nvml_free));
         }
+        if (raw_free_b > free_b) wddm_clamped_off = static_cast<double>(raw_free_b - free_b);
       }
     }
 #endif
@@ -3578,7 +3590,8 @@ struct Engine::Impl {
                                      ? 96e6
                                      : ((cfg.loss_mtp_bytes > 0 || cfg.loss_workspace_bytes > 0 || cfg.spec_stage) ? 350e6 : 96e6);  // graph instantiation, lazily created module data
     const uint64_t d2_reserve_b =
-        std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+        std::min<uint64_t>(cfg.dflash2_reserve_bytes + cfg.vision_reserve_bytes,
+                           total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
     const uint64_t total_reserve_b = prefill_reserve_bytes + d2_reserve_b;
     uint64_t budget = 0;
     if (cfg.expert_vram_gb >= 0) {
@@ -3588,7 +3601,17 @@ struct Engine::Impl {
         if (budget > max_bgt) budget = max_bgt;
       }
     } else {
-      const double bgt = static_cast<double>(free_b) - cfg.vram_margin_gb * 1e9 - graph_reserve -
+      double eff_margin_b = std::max(0.0, cfg.vram_margin_gb * 1e9);
+      if (wddm_clamped_off > 0.0) {
+        double post_floor_b = 256e6;
+        if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm) {
+          const double pm = std::atof(s_pm);
+          if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) post_floor_b = pm * 1e6;
+        }
+        const double floor_b = std::min(eff_margin_b, post_floor_b);
+        eff_margin_b = std::max(floor_b, eff_margin_b - wddm_clamped_off);
+      }
+      const double bgt = static_cast<double>(free_b) - eff_margin_b - graph_reserve -
                          static_cast<double>(total_reserve_b);
       budget = bgt > 0 ? static_cast<uint64_t>(bgt) : 0;
     }
@@ -4502,7 +4525,7 @@ struct Engine::Impl {
             au.epi = EPI_NONE;
             au.hilo = 0;
             if (vx::arch::ampere_pf_imma_dense::try_launch_hc_q8s(au, true, nullptr, st, cc_num, false)) {
-              hc_mix_kernel<<<grid_h(R), 256, 0, st>>>(d_hdr, normed, mw, D, mixed);
+              hc_mix_kernel<<<grid_h(R), 256, 0, st>>>(d_hdr, mw, normed, D, mixed);
               ck();
               return;
             }

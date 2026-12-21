@@ -109,6 +109,8 @@ struct Config {
   // Post-placement VRAM reservation for a co-resident DFlash2 / DMTP draft engine on this device
   // (independent of S4 prefill workspace reserve; honored by S3 even when S4 or s3:reserve_gb is 0).
   uint64_t dflash2_reserve_bytes = 0;
+  // Post-placement transient VRAM reservation for on-demand CUDA Vision encoder (--mmproj / embedded ViT).
+  uint64_t vision_reserve_bytes = 0;
   // Dynamic VramBudgetPlan auto overrides (0 / empty = auto/default; explicit CLI/env vars always win).
   bool kv_auto_selected = false;  // true when VramBudgetPlan dynamically selected Int8/Q4 without mutating user opt_in
   int auto_prefill_bufs = 0;

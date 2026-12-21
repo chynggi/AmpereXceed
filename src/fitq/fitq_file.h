@@ -172,6 +172,9 @@ class FitqFile {
   // Returns true if `path` is a `*.fitq` regular file, or a directory containing at least one `*.fitq` file.
   static bool is_fitq_path(const std::filesystem::path& path);
 
+  // Resolves a FITQ model directory to its unique regular `*.fitq` file; throws if 0 or >= 2 `.fitq` files exist.
+  static std::filesystem::path resolve_folder_file(const std::filesystem::path& dir);
+
   // Opens a `.fitq` file or a model folder holding a single `*.fitq` file. Throws on any §11.1 violation.
   static FitqFile open(const std::filesystem::path& path, const OpenOptions& opt = {});
 

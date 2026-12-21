@@ -1138,7 +1138,8 @@ struct MoeStage::Impl {
     }
 #endif
     const uint64_t total_reserve_b =
-        prepared.deferred_reserve_bytes + (dflash2_allocated ? 0ULL : prepared.dflash2_reserve_bytes);
+        prepared.deferred_reserve_bytes + (dflash2_allocated ? 0ULL : prepared.dflash2_reserve_bytes) +
+        prepared.vision_reserve_bytes;
     const uint64_t keep = total_reserve_b + static_cast<uint64_t>(eff_margin_b);
     const uint64_t pad = static_cast<uint64_t>(cls_bytes.size()) * (2u << 20);  // allocation granularity per new arena
     uint64_t room = f0 > keep + pad ? f0 - keep - pad : 0;

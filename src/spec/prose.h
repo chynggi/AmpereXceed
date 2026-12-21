@@ -4,7 +4,9 @@
 // The token class table is built from the model's byte-level BPE vocabulary at start-up.
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include "gguf/gguf.h"
@@ -41,8 +43,13 @@ struct ProseTable {
   std::vector<int16_t> v;                                 // [V][5] letters, nonspace, symq, pipe, digits
   std::vector<uint8_t> f;                                 // [V][4] lead_bt, trail_bt, all_bt, inner_fence
   std::vector<int8_t> br;                                 // [V] net {/[ minus }/] count
-  std::vector<uint8_t> think_tag;                         // [V] 0=none, 1=<think> open, 2=</think> close
+  std::vector<uint8_t> think_tag;                         // [V] 0=none, 1=<think>/[THINK] open, 2=</think>/[/THINK] close
   static std::shared_ptr<const ProseTable> from_model(const gguf::ModelFiles& mf);
+  // Generic builder for non-GGUF tokenizers (e.g., FITQ 1.0 / Mistral Tekken v15 where vocab comes from tekken.json).
+  static std::shared_ptr<const ProseTable> from_tokens(
+      size_t n_vocab,
+      const std::function<std::string_view(size_t)>& token_bytes_fn,
+      const std::function<bool(size_t)>& is_control_fn);
 };
 
 // One request's answer so far (the prompt is not read): class sums over the last N committed tokens (code-fence

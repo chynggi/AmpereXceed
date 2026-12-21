@@ -143,7 +143,8 @@ namespace {
 
 constexpr uint32_t kDead = 0xFFFFFFFFu;
 constexpr uint32_t kUnknown = 0xFFFFFFFEu;
-constexpr uint64_t kWaiting = ~0ull;            // lazy grammar before its trigger
+constexpr uint64_t kWaiting = ~0ull;            // lazy grammar before its trigger (outside reasoning)
+constexpr uint64_t kWaitingInThink = ~0ull - 1; // lazy grammar before its trigger while inside <think>/[THINK]
 // per grammar (one per request): beyond these the caches are dropped and rebuilt on demand (ids stay valid)
 constexpr size_t kTableBudget = 16384;          // transition tables, 1 KB each
 constexpr size_t kMaskBudgetBytes = 16u << 20;  // cached masks, 31 KB each for 248K tokens
@@ -225,6 +226,11 @@ class GbnfGrammar final : public spec::Grammar {
     if (gs.trigger >= v.n_vocab) throw std::invalid_argument(std::format("grammar: trigger token {}", gs.trigger));
     lazy_ = gs.trigger >= 0;
     trigger_ = gs.trigger;
+    think_open_ = (gs.think_open >= 0 && gs.think_open < v.n_vocab) ? gs.think_open : -1;
+    think_close_ = (gs.think_close >= 0 && gs.think_close < v.n_vocab) ? gs.think_close : -1;
+    // Only track nested reasoning state when trigger_ is a distinct token (e.g. [TOOL_CALLS] != [/THINK]).
+    suppress_in_think_ = lazy_ && (think_close_ >= 0) && (trigger_ != think_close_);
+    start_in_think_ = suppress_in_think_ && gs.start_in_think;
     is_end_.assign(static_cast<size_t>(v.n_vocab), 0);
     for (const int32_t t : gs.end_tokens) {
       if (t < 0 || t >= v.n_vocab) throw std::invalid_argument(std::format("grammar: end token {}", t));
@@ -272,11 +278,15 @@ class GbnfGrammar final : public spec::Grammar {
     }
   }
 
-  uint64_t start() const override { return lazy_ ? kWaiting : start_; }
+  bool is_waiting(uint64_t state) const noexcept {
+    return lazy_ && (state == kWaiting || state == kWaitingInThink);
+  }
+
+  uint64_t start() const override { return lazy_ ? (start_in_think_ ? kWaitingInThink : kWaiting) : start_; }
 
   void allowed(uint64_t state, std::vector<uint8_t>& allowed) const override {
     const size_t n = static_cast<size_t>(v_->n_vocab);
-    if (lazy_ && state == kWaiting) {
+    if (is_waiting(state)) {
       allowed.assign(n, 1);
       return;
     }
@@ -306,7 +316,7 @@ class GbnfGrammar final : public spec::Grammar {
 
   bool is_allowed(uint64_t state, int32_t token) const override {
     if (token < 0 || token >= v_->n_vocab) return false;
-    if (lazy_ && state == kWaiting) return true;
+    if (is_waiting(state)) return true;
     std::lock_guard<std::mutex> lk(mu_);
     check(state);
     maybe_flush();
@@ -363,7 +373,7 @@ class GbnfGrammar final : public spec::Grammar {
   bool copy_allowed_u32(uint64_t state, uint32_t* out, int32_t n_vocab) const override {
     if (!out || n_vocab <= 0 || n_vocab != v_->n_vocab) return false;
     const size_t n_u32 = (static_cast<size_t>(n_vocab) + 31) / 32;
-    if (lazy_ && state == kWaiting) {
+    if (is_waiting(state)) {
       std::memset(out, 0xFF, n_u32 * sizeof(uint32_t));
       const int rem = n_vocab & 31;
       if (rem != 0) out[n_u32 - 1] = (1u << rem) - 1u;
@@ -405,7 +415,7 @@ class GbnfGrammar final : public spec::Grammar {
   int32_t unique_allowed_token(uint64_t state) const override {
     const int32_t n = v_->n_vocab;
     if (n <= 0) return -1;
-    if (lazy_ && state == kWaiting) return n == 1 ? 0 : -1;
+    if (is_waiting(state)) return n == 1 ? 0 : -1;
     std::lock_guard<std::mutex> lk(mu_);
     check(state);
     maybe_flush();
@@ -441,7 +451,7 @@ class GbnfGrammar final : public spec::Grammar {
   }
 
   std::vector<int32_t> forced_tokens(uint64_t state, int max_tokens) const override {
-    if (max_tokens <= 0 || v_->n_vocab <= 0 || (lazy_ && state == kWaiting)) return {};
+    if (max_tokens <= 0 || v_->n_vocab <= 0 || is_waiting(state)) return {};
     std::lock_guard<std::mutex> lk(mu_);
     check(state);
     maybe_flush();
@@ -546,7 +556,13 @@ class GbnfGrammar final : public spec::Grammar {
 
   uint64_t advance(uint64_t state, int32_t token) const override {
     if (token < 0 || token >= v_->n_vocab) fail_request(-1, "grammar: token {}", token);
-    if (lazy_ && state == kWaiting) return token == trigger_ ? start_ : kWaiting;
+    if (lazy_ && state == kWaitingInThink) {
+      return (token == think_close_) ? kWaiting : kWaitingInThink;
+    }
+    if (lazy_ && state == kWaiting) {
+      if (suppress_in_think_ && think_open_ >= 0 && token == think_open_) return kWaitingInThink;
+      return token == trigger_ ? start_ : kWaiting;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     check(state);
     if (is_end_[static_cast<size_t>(token)]) return state;
@@ -1047,6 +1063,10 @@ class GbnfGrammar final : public spec::Grammar {
   std::unique_ptr<gbnf::compiled> g_;
   bool lazy_ = false;
   int32_t trigger_ = -1;
+  int32_t think_open_ = -1;
+  int32_t think_close_ = -1;
+  bool suppress_in_think_ = false;
+  bool start_in_think_ = false;
   std::vector<int32_t> ends_;
   std::vector<uint8_t> is_end_;
   uint32_t start_ = 0;

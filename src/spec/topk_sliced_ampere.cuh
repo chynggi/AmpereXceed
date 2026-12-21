@@ -527,6 +527,10 @@ inline bool try_launch_sliced_ds_build(
   auto& S = sliced_topk_scratch(dev);
   std::lock_guard<std::mutex> lk(S.mu);
   if (S.cap_jobs < n_jobs) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+      return false;
+    }
     const int nc = (n_jobs + 15) & ~15;
     uint64_t* nk = nullptr;
     uint32_t* nf = nullptr;
@@ -538,8 +542,11 @@ inline bool try_launch_sliced_ds_build(
       (void)cudaGetLastError();
       return false;
     }
-    if (S.part_keys) (void)cudaFree(S.part_keys);
-    if (S.part_fallback) (void)cudaFree(S.part_fallback);
+    if (S.part_keys || S.part_fallback) {
+      (void)cudaStreamSynchronize(st);
+      if (S.part_keys) (void)cudaFree(S.part_keys);
+      if (S.part_fallback) (void)cudaFree(S.part_fallback);
+    }
     S.part_keys = nk;
     S.part_fallback = nf;
     S.cap_jobs = nc;

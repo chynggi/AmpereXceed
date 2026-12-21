@@ -1,5 +1,6 @@
 #include "serve/ollama.h"
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <format>
@@ -150,12 +151,12 @@ void final_fields(json& line, const json& usage, const std::string& reason) {
   if (!usage.is_object()) return;
   const json vx = usage.contains("vx") ? usage["vx"] : json::object();
   const double q = vx.value("queue_ms", 0.0), t = vx.value("ttft_ms", 0.0), tot = vx.value("total_ms", 0.0);
-  line["total_duration"] = static_cast<int64_t>(tot * 1e6);
+  line["total_duration"] = static_cast<int64_t>(std::max(0.0, tot) * 1e6);
   line["load_duration"] = 0;
   line["prompt_eval_count"] = usage.value("prompt_tokens", 0);
-  line["prompt_eval_duration"] = static_cast<int64_t>((t - q) * 1e6);
+  line["prompt_eval_duration"] = static_cast<int64_t>(std::max(0.0, t - q) * 1e6);
   line["eval_count"] = usage.value("completion_tokens", 0);
-  line["eval_duration"] = static_cast<int64_t>((tot - t) * 1e6);
+  line["eval_duration"] = static_cast<int64_t>(std::max(0.0, tot - t) * 1e6);
 }
 
 // One request's stream state: OpenAI chunks in, NDJSON lines out
@@ -369,7 +370,10 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
             return OllamaResult{err(400, "tool_call function.name must be a non-empty string"), nullptr, nullptr};
           const json raw_args = fn.contains("arguments") && !fn["arguments"].is_null() ? fn["arguments"] : json::object();
           const std::string arg_str = raw_args.is_string() ? raw_args.get<std::string>() : dumps(raw_args);
-          tcs.push_back({{"id", std::format("call_{}", n_call++)}, {"type", "function"},
+          const std::string tc_id = (tc.contains("id") && tc["id"].is_string() && !tc["id"].get_ref<const std::string&>().empty())
+                                        ? tc["id"].get<std::string>()
+                                        : std::format("call_{}", n_call++);
+          tcs.push_back({{"id", tc_id}, {"type", "function"},
                          {"function", {{"name", fn["name"]}, {"arguments", arg_str}}}});
         }
         x["tool_calls"] = tcs;

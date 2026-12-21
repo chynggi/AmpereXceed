@@ -350,6 +350,36 @@ ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
     if (!mf.tensor(g + ".weight") && !mf.tensor(g)) mb.missing.push_back(g);
   }
 
+  // Cross-layer shape sanity checks so corrupt/truncated GGUFs fail cleanly at bind time instead of reading OOB in CUDA.
+  uint64_t expected_hc_attn_lr = 0;
+  uint64_t expected_hc_ffn_lr = 0;
+  for (const auto& bt : mb.tensors) {
+    if (!bt.info || bt.category == Category::Ignored || bt.category == Category::Mtp || bt.layer < 0) continue;
+    const auto& sh = bt.info->shape;
+    if (bt.role == "ffn_gate_exps" || bt.role == "ffn_up_exps" || bt.role == "ffn_down_exps") {
+      if (sh.size() != 3 || static_cast<int>(sh[2]) != hp.n_expert) {
+        fail("model: tensor '{}' has invalid routed expert shape (expected 3D with n_expert={})",
+             bt.info->name, hp.n_expert);
+      }
+      const int exp_in = (bt.role == "ffn_down_exps") ? hp.expert_ff : hp.n_embd;
+      const int exp_out = (bt.role == "ffn_down_exps") ? hp.n_embd : hp.expert_ff;
+      if (static_cast<int>(sh[0]) != exp_in || static_cast<int>(sh[1]) != exp_out) {
+        fail("model: tensor '{}' shape [{}x{}x{}] mismatches hyperparameters [{}x{}x{}]",
+             bt.info->name, sh[0], sh[1], sh[2], exp_in, exp_out, hp.n_expert);
+      }
+    } else if (bt.role == "hc_attn_down" || bt.role == "hc_ffn_down") {
+      if (sh.size() < 2 || static_cast<int>(sh[0]) != hp.n_embd * hp.hc_count || sh[1] == 0) {
+        fail("model: tensor '{}' shape mismatches n_embd={} / hc_count={}",
+             bt.info->name, hp.n_embd, hp.hc_count);
+      }
+      uint64_t& exp_lr = (bt.role == "hc_attn_down") ? expected_hc_attn_lr : expected_hc_ffn_lr;
+      if (exp_lr == 0) exp_lr = sh[1];
+      else if (sh[1] != exp_lr) {
+        fail("model: tensor '{}' low-rank dim {} mismatches earlier layer ({})", bt.info->name, sh[1], exp_lr);
+      }
+    }
+  }
+
   // Byte summary.
   ByteSummary& b = mb.bytes;
   b.routed_expert_per_layer.assign(hp.n_layer, 0);

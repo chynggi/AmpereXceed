@@ -672,6 +672,28 @@ bool FitqFile::is_fitq_path(const fs::path& path) {
   return false;
 }
 
+fs::path FitqFile::resolve_folder_file(const fs::path& dir) {
+  std::error_code ec;
+  if (!fs::is_directory(dir, ec)) {
+    fail("fitq: folder: '{}' is not a directory", platform::path_to_utf8(dir));
+  }
+  std::vector<fs::path> fitqs;
+  for (const auto& ent : fs::directory_iterator(dir, ec)) {
+    if (ent.is_regular_file(ec) && ent.path().extension() == ".fitq") {
+      fitqs.push_back(ent.path());
+    }
+  }
+  std::sort(fitqs.begin(), fitqs.end());
+  if (fitqs.empty()) {
+    fail("fitq: folder: no .fitq file in '{}'", platform::path_to_utf8(dir));
+  }
+  if (fitqs.size() >= 2) {
+    fail("fitq: folder: ambiguous FITQ folder with {} .fitq files in '{}'",
+         fitqs.size(), platform::path_to_utf8(dir));
+  }
+  return fitqs[0];
+}
+
 FitqFile FitqFile::open(const fs::path& input_path, const OpenOptions& opt) {
   FitqFile ff;
   std::error_code ec;
@@ -679,21 +701,7 @@ FitqFile FitqFile::open(const fs::path& input_path, const OpenOptions& opt) {
     ff.is_folder_ = true;
     ff.folder_ = fs::absolute(input_path, ec);
     if (ec) ff.folder_ = input_path;
-    std::vector<fs::path> fitqs;
-    for (const auto& ent : fs::directory_iterator(input_path, ec)) {
-      if (ent.is_regular_file(ec) && ent.path().extension() == ".fitq") {
-        fitqs.push_back(ent.path());
-      }
-    }
-    std::sort(fitqs.begin(), fitqs.end());
-    if (fitqs.empty()) {
-      fail("fitq: folder: no .fitq file in '{}'", platform::path_to_utf8(input_path));
-    }
-    if (fitqs.size() >= 2) {
-      fail("fitq: folder: ambiguous FITQ folder with {} .fitq files in '{}'",
-           fitqs.size(), platform::path_to_utf8(input_path));
-    }
-    ff.path_ = fitqs[0];
+    ff.path_ = resolve_folder_file(input_path);
   } else {
     ff.is_folder_ = false;
     ff.path_ = input_path;

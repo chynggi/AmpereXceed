@@ -32,11 +32,14 @@ class HttpServer {
   HttpServer(const HttpServer&) = delete;
   HttpServer& operator=(const HttpServer&) = delete;
   void start();          // binds and serves on a thread; throws if the address is refused or busy
+  // Marks server shutting down (rejecting new requests and swaps), safely invokes `cancel_active` while any active
+  // runtime is pinned against concurrent hot-swap teardown, then stops the listener and joins all HTTP worker threads.
+  void begin_shutdown(std::function<void()> cancel_active);
   void stop();
   int port() const;      // the bound port
   void wait();           // until stop()
   // v0.5.0 M6-C: Live model hot-swap (`POST /v1/models/swap`). Handler receives the JSON body and a `publish(Api*)`
-  // callback invoked under exclusive lock once the old model has drained and the new model is ready.
+  // callback that unpublishes/drains in-flight callers before teardown (on nullptr) and publishes the replacement Api*.
   using SwapFn = std::function<HttpReply(const std::string& body, std::function<void(Api*)> publish)>;
   void set_swap_handler(SwapFn fn);
 

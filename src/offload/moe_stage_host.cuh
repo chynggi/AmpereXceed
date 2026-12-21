@@ -228,7 +228,8 @@ namespace vx::offload {
             (std::isfinite(cfg.vram_reserve_gb) && cfg.vram_reserve_gb > 0.0) ? std::min(cfg.vram_reserve_gb, 1e6) : 0.0;
         const uint64_t s4_res = static_cast<uint64_t>(rev_gb * 1e9);
         const uint64_t d2_res =
-            std::min<uint64_t>(cfg.dflash2_reserve_bytes, tb_now > 0 ? static_cast<uint64_t>(tb_now) : (uint64_t{1} << 52));
+            std::min<uint64_t>(cfg.dflash2_reserve_bytes + cfg.vision_reserve_bytes,
+                               tb_now > 0 ? static_cast<uint64_t>(tb_now) : (uint64_t{1} << 52));
         const uint64_t reserve = s4_res + d2_res;
         const uint64_t need_margin = reserve ? (reserve + 140000000ull) : 620000000ull;
         if (total_exp_b + need_margin <= fb_now) {
@@ -517,7 +518,9 @@ namespace vx::offload {
     const uint64_t s4_reserve = clamp_u64(cfg.vram_reserve_gb * 1e9, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
     const uint64_t d2_reserve =
         std::min<uint64_t>(cfg.dflash2_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
-    const uint64_t reserve = s4_reserve + d2_reserve;
+    const uint64_t vis_reserve =
+        std::min<uint64_t>(cfg.vision_reserve_bytes, total_b > 0 ? static_cast<uint64_t>(total_b) : (uint64_t{1} << 52));
+    const uint64_t reserve = s4_reserve + d2_reserve + vis_reserve;
 #if defined(_WIN32)
     // wddm_proc_cap_bytes already reserves ~13.5% (~1.16 GB on 8 GiB) for Windows DWM/WDDM non-paging headroom.
     // Deduct what wddm_proc_cap already shaved off raw_free_b so we do not subtract the 1.05 GB WDDM margin twice,
@@ -528,11 +531,15 @@ namespace vx::offload {
       if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
     }
     const double low_vram_unspec_margin = std::max(wddm_post_mb * 1e6, 1050e6 - wddm_clamped_off);
+    const double hi_vram_margin = wddm_active ? std::max(wddm_post_mb * 1e6, 300e6 - wddm_clamped_off) : 300e6;
+    const double hi_vram_unspec_margin = wddm_active ? std::max(wddm_post_mb * 1e6, 600e6 - wddm_clamped_off) : 600e6;
 #else
     const double low_vram_unspec_margin = 550e6;
+    const double hi_vram_margin = 300e6;
+    const double hi_vram_unspec_margin = 600e6;
 #endif
-    const double margin_b = low_vram ? (reserve ? 180e6 : low_vram_unspec_margin) : 300e6;
-    const double unspec_margin_b = low_vram ? (reserve ? 250e6 : low_vram_unspec_margin) : 600e6;
+    const double margin_b = low_vram ? (reserve ? 180e6 : low_vram_unspec_margin) : hi_vram_margin;
+    const double unspec_margin_b = low_vram ? (reserve ? 250e6 : low_vram_unspec_margin) : hi_vram_unspec_margin;
     uint64_t budget = cfg.vram_budget_gb >= 0 ? clamp_u64(cfg.vram_budget_gb * 1e9, total_b > 0 ? total_b : (1ull << 52))
                                               : (free_b > unspec_margin_b + 100e6 ? static_cast<uint64_t>(free_b - unspec_margin_b) : 0);
     if (budget + margin_b > free_b) budget = free_b > margin_b ? static_cast<uint64_t>(free_b - margin_b) : 0;
@@ -612,6 +619,7 @@ namespace vx::offload {
     prepared.placement_budget_bytes = budget; prepared.workspace_bytes = dev_bytes;
     prepared.deferred_reserve_bytes = s4_reserve;
     prepared.dflash2_reserve_bytes = d2_reserve;
+    prepared.vision_reserve_bytes = vis_reserve;
     prepared.ram_budget_bytes = cfg.tier ? cfg.tier->planned_ram_bytes() :
         ((cfg.uma_zerocopy || cfg.ram_budget_gb < 0) ? total_experts : clamp_u64(cfg.ram_budget_gb * 1e9));
     prepared.planned_global_ids.reserve(placed_order.size());

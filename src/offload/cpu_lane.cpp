@@ -526,7 +526,10 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
   int path = he.down_cc ? kPathCc : 0;
 #if defined(VX_E2_Q8)
   const auto gq = static_cast<e2::QType>(base_gu), dq = static_cast<e2::QType>(f.t_down);
-  if (cpu::is_x86_simd(isa_) && cfg_.act_q8 && e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) && e2_q8_dn(f.t_down) &&
+  const int gu_blk = e2::act_blk(e2::act_kind(gq));
+  const int dn_blk = e2::act_blk(e2::act_kind(dq));
+  const bool q8_aligned = (H_ % gu_blk == 0) && (nn % dn_blk == 0) && (!he.r4_codes || (H_ % 256 == 0));
+  if (q8_aligned && cpu::is_x86_simd(isa_) && cfg_.act_q8 && e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) && e2_q8_dn(f.t_down) &&
       (!he.r4_codes || e2::avx2::r4_q8_ok(gq))) {  // lossy int8 activations
     path |= kPathQ8;
     thread_local std::unique_ptr<E2Scratch> sc;

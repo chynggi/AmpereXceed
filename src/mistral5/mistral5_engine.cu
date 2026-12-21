@@ -32,12 +32,14 @@
 #include "core/ggml_types.h"
 #include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
+#include "gpu/engine.h"
 #include "kern/kcommon.cuh"
 #include "mistral5/mistral5_fitq1.cuh"
 #include "mistral5/mistral5_fitq1_cpu.h"
 #include "mistral5/mistral5_kernels.cuh"
 #include "model/qwen4exp.h"
 #include "plan/ledger.h"
+#include "plan/vram_budget.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
 #include "quant/fitq.h"
@@ -747,6 +749,7 @@ struct RankCtx {
   cudaEvent_t z_rot_done = nullptr;
   cudaEvent_t z_d2h_done = nullptr;
   cudaEvent_t cpu_z_h2d_done = nullptr;
+  cudaEvent_t lru_compute_done = nullptr;  // orders copy_stream LRU victim overwrites after prior Rk.stream GEMMs
   cudaEvent_t moe_t0 = nullptr;  // timing-enabled for zero-sync GPU/CPU split feedback
   cudaEvent_t moe_t1 = nullptr;
   bool moe_timing_pending = false;
@@ -1012,6 +1015,7 @@ struct GraphKey {
 
 struct GraphEntry {
   cudaGraphExec_t exec[kMaxWorld] = {};
+  bool used_draft_lm[kMaxWorld] = {};
 };
 
 }  // namespace
@@ -1493,6 +1497,7 @@ struct Mistral5Engine::Impl {
       VX_CK(cudaEventCreateWithFlags(&Rk.z_rot_done, cudaEventDisableTiming));
       VX_CK(cudaEventCreateWithFlags(&Rk.z_d2h_done, cudaEventDisableTiming));
       VX_CK(cudaEventCreateWithFlags(&Rk.cpu_z_h2d_done, cudaEventDisableTiming));
+      VX_CK(cudaEventCreateWithFlags(&Rk.lru_compute_done, cudaEventDisableTiming));
       VX_CK(cudaEventCreate(&Rk.moe_t0));
       VX_CK(cudaEventCreate(&Rk.moe_t1));
       kern::cublas_init(Rk.cublas, Rk.dev, Rk.stream);
@@ -1730,6 +1735,28 @@ struct Mistral5Engine::Impl {
       }
       if (min_super > cfg.prefill_chunk && min_super < std::numeric_limits<int>::max()) {
         super_chunk_cap = min_super;
+      } else {
+        // Another rank OOMed super-chunk allocation: reclaim unused super-chunk buffers from ranks that succeeded.
+        uint64_t stream_row_b = 0, row_b = 0;
+        compute_super_chunk_row_bytes(stream_row_b, row_b);
+        for (int r = 0; r < W; ++r) {
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          if (Rk.super_rows_cap <= 0) continue;
+          VX_CK(cudaSetDevice(Rk.dev));
+          free_dev(reinterpret_cast<void*&>(Rk.d_super_z_i8));
+          free_dev(reinterpret_cast<void*&>(Rk.d_super_z_scale));
+          free_dev(reinterpret_cast<void*&>(Rk.d_super_z_sum));
+          free_dev(reinterpret_cast<void*&>(Rk.d_super_z_out));
+          const size_t base_stream_b = static_cast<size_t>(Rk.buf_rows) * static_cast<size_t>(stream_row_b);
+          float* shrunk = nullptr;
+          if (cudaMalloc(&shrunk, base_stream_b) == cudaSuccess) {
+            free_dev(reinterpret_cast<void*&>(Rk.d_streams));
+            Rk.d_streams = shrunk;
+          } else {
+            (void)cudaGetLastError();
+          }
+          Rk.super_rows_cap = 0;
+        }
       }
     }
     {
@@ -2187,6 +2214,7 @@ struct Mistral5Engine::Impl {
     if (Rk.z_rot_done) { cudaEventDestroy(Rk.z_rot_done); Rk.z_rot_done = nullptr; }
     if (Rk.z_d2h_done) { cudaEventDestroy(Rk.z_d2h_done); Rk.z_d2h_done = nullptr; }
     if (Rk.cpu_z_h2d_done) { cudaEventDestroy(Rk.cpu_z_h2d_done); Rk.cpu_z_h2d_done = nullptr; }
+    if (Rk.lru_compute_done) { cudaEventDestroy(Rk.lru_compute_done); Rk.lru_compute_done = nullptr; }
     if (Rk.moe_t0) { cudaEventDestroy(Rk.moe_t0); Rk.moe_t0 = nullptr; }
     if (Rk.moe_t1) { cudaEventDestroy(Rk.moe_t1); Rk.moe_t1 = nullptr; }
     if (Rk.stream) { cudaStreamDestroy(Rk.stream); Rk.stream = nullptr; }
@@ -3529,15 +3557,34 @@ struct Mistral5Engine::Impl {
     VX_CK(cudaMemGetInfo(&vram_free, &vram_total));
     uint64_t margin_b = static_cast<uint64_t>(std::max(0.25, cfg.vram_margin_gb) * 1e9);
 #ifdef _WIN32
-    if (!cfg.vram_margin_explicit) {
+    if (vram_total > 0) {
       int is_tcc = 0;
       if (cudaDeviceGetAttribute(&is_tcc, cudaDevAttrTccDriver, Rk.dev) == cudaSuccess && is_tcc == 0) {
-        // Windows WDDM enforces a per-process dedicated GPU memory budget (~85-90% of VRAM minus DWM); reserve
-        // ~8.3% (clamped to [800 MiB, 1150 MiB], ~1.0 GiB on 12 GB) so WDDM never demotes lm_head/GDP weights to
-        // Shared GPU Memory over PCIe while maximizing VRAM expert residency!
-        const uint64_t wddm_min =
-            std::min<uint64_t>(1150ULL << 20, std::max<uint64_t>(800ULL << 20, vram_total / 12ULL));
-        margin_b = std::max(margin_b, wddm_min);
+        const size_t raw_free = vram_free;
+        const size_t dev_used = (vram_total > raw_free) ? (vram_total - raw_free) : 0;
+        const size_t wddm_cap = gpu::wddm_proc_cap_bytes(vram_total, false);
+        const size_t cap_left = (wddm_cap > dev_used) ? (wddm_cap - dev_used) : 0;
+        vram_free = std::min(vram_free, cap_left);
+        char pci_bus[32] = {};
+        if (cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), Rk.dev) == cudaSuccess) {
+          const uint64_t nvml_free = plan::nvml_phys_free_bytes_for_pci(pci_bus);
+          if (nvml_free > 0) vram_free = std::min<size_t>(vram_free, static_cast<size_t>(nvml_free));
+        }
+        const uint64_t wddm_clamped = (raw_free > vram_free) ? static_cast<uint64_t>(raw_free - vram_free) : 0ULL;
+        if (!cfg.vram_margin_explicit) {
+          // Windows WDDM enforces a per-process dedicated GPU memory budget (~85-90% of VRAM minus DWM); credit
+          // wddm_clamped already removed by wddm_proc_cap/NVML down to a post-allocation floor (>= 256 MiB) so we
+          // neither double-deduct nor demote lm_head/GDP weights to Shared GPU Memory over PCIe.
+          uint64_t post_floor = 256ULL << 20;
+          if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm) {
+            const double pm = std::atof(s_pm);
+            if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) post_floor = static_cast<uint64_t>(pm * 1e6);
+          }
+          const uint64_t wddm_min =
+              std::min<uint64_t>(1150ULL << 20, std::max<uint64_t>(800ULL << 20, vram_total / 12ULL));
+          const uint64_t target_margin = std::max(margin_b, wddm_min);
+          margin_b = (target_margin > wddm_clamped) ? std::max(post_floor, target_margin - wddm_clamped) : post_floor;
+        }
       } else {
         (void)cudaGetLastError();
       }
@@ -3714,6 +3761,10 @@ struct Mistral5Engine::Impl {
           ce = cudaMalloc(&new_streams, static_cast<size_t>(cand) * stream_row_b);
           if (ce != cudaSuccess) {
             (void)cudaGetLastError();
+            free_dev(reinterpret_cast<void*&>(new_zi8));
+            free_dev(reinterpret_cast<void*&>(new_zsc));
+            free_dev(reinterpret_cast<void*&>(new_zsu));
+            free_dev(reinterpret_cast<void*&>(new_zout));
             VX_CK_ALLOC(cudaMalloc(&Rk.d_streams, existing_stream_b));
           }
         }
@@ -4818,11 +4869,15 @@ struct Mistral5Engine::Impl {
                                const fitq1::Fitq1ExpertDesc* up_src, const fitq1::Fitq1ExpertDesc* dn_src,
                                const int32_t* st_src, const int32_t* row_src, const float* w_src,
                                int ng, int n_cells) {
+    if (ng < 0 || ng > E || n_cells < 0 || n_cells > Rk.max_cells_cap) {
+      fail("mistral5: upload_fitq1_meta_async out-of-bounds (ng={}, E={}, n_cells={}, cap={})",
+           ng, E, n_cells, Rk.max_cells_cap);
+    }
     const size_t b_up = static_cast<size_t>(ng) * sizeof(fitq1::Fitq1ExpertDesc);
     const size_t b_st = static_cast<size_t>(ng + 1) * sizeof(int32_t);
     const size_t b_row = static_cast<size_t>(n_cells) * sizeof(int32_t);
     const size_t b_w = static_cast<size_t>(n_cells) * sizeof(float);
-    if (Rk.h_fitq1_act_up[0] && ng <= E && n_cells <= Rk.max_cells_cap) {
+    if (Rk.h_fitq1_act_up[0]) {
       const int slot = Rk.fitq1_meta_slot;
       Rk.fitq1_meta_slot = (slot + 1) & (RankCtx::kMetaSlots - 1);
       if (Rk.meta_h2d_inflight[slot]) {
@@ -5492,6 +5547,12 @@ struct Mistral5Engine::Impl {
           dr.n_miss = static_cast<int>(dr.miss_jobs.size());
           dr.chunk_sz = std::min(std::max(1, Rk.stage_slots_per_buf), 4);
           st.expert_misses += static_cast<uint64_t>(dr.n_miss);
+          if (!promote_les.empty()) {
+            // Ensure prior chunks/layers on Rk.stream finish reading evicted resident VRAM slots before copy_stream overwrites them
+            // (still overlaps 100% with this layer's pinned hit_les enqueued below).
+            VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
+            VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+          }
           if (dr.n_miss > 0) {
             dr.cur_cb = enqueue_par_miss(r, 0, std::min(dr.chunk_sz, dr.n_miss), 0);
           }
@@ -6061,6 +6122,10 @@ struct Mistral5Engine::Impl {
             };
 
             // 1. Kick off Chunk 0 DMA on copy_stream IMMEDIATELY (overlaps with shared expert + hit_les compute!)
+            if (!promote_les.empty()) {
+              VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
+              VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+            }
             ChunkBatch cur_cb;
             if (n_miss > 0) {
               cur_cb = enqueue_miss_chunk(0, std::min(chunk_sz, n_miss), 0);
@@ -6127,6 +6192,10 @@ struct Mistral5Engine::Impl {
           if (need_dma) {
             st.expert_misses += static_cast<uint64_t>(promote_les.size() + (single_batch ? stage_les.size() : 0u));
             VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.stage_free[0], 0));
+            if (!promote_les.empty()) {
+              VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
+              VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+            }
             int bounce_buf = 0;
             int bounce_used = 0;
             bool synced_buf[2] = {false, false};
@@ -8313,7 +8382,8 @@ struct Mistral5Engine::Impl {
   }
 
   void enqueue_fast_pass_rank(int r, FastPassKind kind, int R, int n_chains, bool need_sparse,
-                              bool want_logits, bool has_mask, bool use_draft_q4) {
+                              bool want_logits, bool has_mask, bool use_draft_q4,
+                              bool* out_used_draft_lm = nullptr) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     const bool det = det_mode();
     int sync_id = 0;
@@ -8496,6 +8566,7 @@ struct Mistral5Engine::Impl {
     const uint32_t* mw = has_mask ? Rk.d_mask_words : nullptr;
     const int ms = has_mask ? mask_stride_words : 0;
     bool fused_lm_ok = false;
+    bool used_draft_lm = false;
     if (use_draft_q4) {
       prepare_fitq1_input(Rk, Rk.lm_head, Rk.d_h_final, R, false);
       if (want_logits) {
@@ -8512,6 +8583,7 @@ struct Mistral5Engine::Impl {
             Rk.fitq1_act.x_i8, Rk.fitq1_act.x_scale, R, Rk.draft_lm.V_draft, D,
             Rk.d_lm_blk_val, Rk.d_lm_blk_idx, Rk.d_argmax_val, Rk.d_argmax_idx, Rk.stream, mw, ms);
       }
+      used_draft_lm = fused_lm_ok;
     }
     if (!fused_lm_ok && can_use_fused_lm_argmax(R, want_logits)) {
       if (Rk.lm_head.fitq1_kind == 0 && Rk.lm_head.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
@@ -8534,7 +8606,8 @@ struct Mistral5Engine::Impl {
       run_linear_mat(Rk, Rk.lm_head, Rk.d_h_final, Rk.d_logits, R, Rk.V_l, D, D, Rk.V_l, false, det);
       kern::launch_m5_argmax(Rk.d_logits, R, Rk.V_l, Rk.v0, Rk.d_argmax_val, Rk.d_argmax_idx, Rk.stream, mw, ms);
     }
-    if (!(use_draft_q4 && want_logits)) {
+    if (out_used_draft_lm) *out_used_draft_lm = used_draft_lm;
+    if (!(used_draft_lm && want_logits)) {
       VX_CK(cudaMemcpyAsync(Rk.h_argmax_val, Rk.d_argmax_val, static_cast<size_t>(R) * sizeof(float),
                             cudaMemcpyDeviceToHost, Rk.stream));
       VX_CK(cudaMemcpyAsync(Rk.h_argmax_idx, Rk.d_argmax_idx, static_cast<size_t>(R) * sizeof(int32_t),
@@ -8583,7 +8656,8 @@ struct Mistral5Engine::Impl {
           VX_CK(cudaStreamBeginCapture(Rk.stream, cudaStreamCaptureModeThreadLocal));
           cudaGraph_t g = nullptr;
           try {
-            enqueue_fast_pass_rank(r, kind, R, n_chains, need_sparse, graph_want_logits, graph_has_mask, use_draft_q4);
+            enqueue_fast_pass_rank(r, kind, R, n_chains, need_sparse, graph_want_logits, graph_has_mask,
+                                   use_draft_q4, &entry.used_draft_lm[r]);
             VX_CK(cudaStreamEndCapture(Rk.stream, &g));
             VX_CK(cudaGraphInstantiate(&entry.exec[r], g, nullptr, nullptr, 0));
             VX_CK(cudaGraphDestroy(g));
@@ -8669,9 +8743,10 @@ struct Mistral5Engine::Impl {
         const uint32_t* mw = any_mask ? Rk.d_mask_words : nullptr;
         const int ms = any_mask ? mask_stride_words : 0;
         if (eff_topk > 0) {
-          kern::launch_m5_logits_topk(Rk.d_logits, R, use_draft_q4 ? Rk.draft_lm.V_draft : Rk.V_l, Rk.v0,
+          const bool draft_lm_here = entry.used_draft_lm[r];
+          kern::launch_m5_logits_topk(Rk.d_logits, R, draft_lm_here ? Rk.draft_lm.V_draft : Rk.V_l, Rk.v0,
                                       eff_topk, mw, ms, Rk.d_topk_vals, Rk.d_topk_ids, Rk.d_topk_cnt, Rk.stream,
-                                      use_draft_q4 ? Rk.draft_lm.d_ids : nullptr);
+                                      draft_lm_here ? Rk.draft_lm.d_ids : nullptr);
           VX_CK(cudaMemcpyAsync(Rk.h_topk_vals, Rk.d_topk_vals,
                                 static_cast<size_t>(R) * static_cast<size_t>(eff_topk) * sizeof(float),
                                 cudaMemcpyDeviceToHost, Rk.stream));
@@ -8896,14 +8971,26 @@ struct Mistral5Engine::Impl {
                             std::vector<int32_t>& argmax_out) {
     if (!mtp_mf || req_slots.empty()) return;
     const int B = static_cast<int>(req_slots.size());
+    if (tokens.size() != req_slots.size()) {
+      fail("mistral5: mtp_draft_batch token count {} != slot count {}", tokens.size(), req_slots.size());
+    }
+    if (B > ranks[0].buf_rows) {
+      fail("mistral5: mtp_draft_batch B={} exceeds buf_rows={}", B, ranks[0].buf_rows);
+    }
     std::vector<int32_t> sids(static_cast<size_t>(B));
     std::vector<int32_t> pids(static_cast<size_t>(B));
     int max_kv_len = 1;
     bool any_pen = false;
     for (int i = 0; i < B; ++i) {
       const int sl = req_slots[static_cast<size_t>(i)];
+      if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) {
+        fail("mistral5: mtp_draft_batch invalid or inactive slot {}", sl);
+      }
       SlotMeta& sm = slots[static_cast<size_t>(sl)];
       const int mp = use_trunk_h ? (sm.pos - 1) : sm.mtp_draft_pos;
+      if (mp < 0 || mp >= cfg.max_context) {
+        fail("mistral5: mtp_draft_batch position {} out of range [0, {}) for slot {}", mp, cfg.max_context, sl);
+      }
       sm.mtp_draft_pos = mp + 1;
       if (use_trunk_h) sm.mtp_kv_pos = std::max(sm.mtp_kv_pos, sm.pos);
       sids[static_cast<size_t>(i)] = sl;
@@ -9131,14 +9218,26 @@ struct Mistral5Engine::Impl {
 
   // ---- Exact GDP/Conv/KV/MTP Commit & Rollback ----
   void commit_chains(const std::vector<ChainCommitIn>& commits) {
+    if (commits.size() > last_ver_offs.size()) {
+      fail("mistral5: commit_chains count {} exceeds verified chains {}", commits.size(), last_ver_offs.size());
+    }
     for (size_t ci = 0; ci < commits.size(); ++ci) {
       const auto& cm = commits[ci];
       const int sl = cm.slot;
       const int n_acc = cm.n_accept_total;
+      if (sl < 0 || sl >= cfg.max_requests || !slots[static_cast<size_t>(sl)].active) {
+        fail("mistral5: commit_chains invalid or inactive slot {}", sl);
+      }
+      if (n_acc < 1 || n_acc > kMaxVerifyChain || n_acc > static_cast<int>(cm.tokens.size())) {
+        fail("mistral5: commit_chains invalid n_accept_total={} (tokens={})", n_acc, cm.tokens.size());
+      }
       const int step_idx = n_acc - 1;  // [0 .. cl-1]
       const int row_off = last_ver_offs[ci];
       SlotMeta& sm = slots[static_cast<size_t>(sl)];
       const int old_pos = sm.pos;
+      if (old_pos + n_acc > cfg.max_context) {
+        fail("mistral5: commit_chains position {} + {} exceeds max_context {}", old_pos, n_acc, cfg.max_context);
+      }
 
       // 0. If draft step 0 was skipped (e.g. lossless Grammar Jump), backfill MTP KV at old_pos - 1
       //    using the still-intact committed d_slot_h_final BEFORE overwriting it below!

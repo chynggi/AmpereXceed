@@ -224,6 +224,8 @@ struct StageConfig {
   // Post-placement VRAM left free for a co-resident DFlash2 / DMTP draft engine on this device
   // (independent of S4 prefill reserve; honored even when vram_reserve_gb == 0 or S4 is disabled).
   uint64_t dflash2_reserve_bytes = 0;
+  // Post-placement transient VRAM left free for on-demand CUDA Vision encoder (--mmproj).
+  uint64_t vision_reserve_bytes = 0;
   // Extra HBM margin (MB) kept free alongside a deferred reserve for post-placement allocations (CUDA Graph
   // variants, ...): the reserve itself is spent by S4's prefill workspace only (s3:reserve_extra_mb; 0 = the old rule)
   double vram_reserve_extra_mb = 256;
@@ -445,7 +447,7 @@ class MoeStage {
   struct PreparedPlacement {
     int device = 0, global_layer_begin = 0, layers = 0, experts = 0;
     uint64_t placement_budget_bytes = 0, workspace_bytes = 0, deferred_reserve_bytes = 0, dflash2_reserve_bytes = 0,
-             ram_budget_bytes = 0;
+             vision_reserve_bytes = 0, ram_budget_bytes = 0;
     std::vector<size_t> planned_global_ids;  // entire planned set, original order; before cold seed clearing
     bool operator==(const PreparedPlacement&) const = default;
   };

@@ -957,7 +957,15 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     // pass 0 of the commit included) for tools that fit the window cost per row count on the BIN under test
     struct WlogHolder {
       std::FILE* f = nullptr;
-      WlogHolder() { const char* p = std::getenv("VX_SPEC_WINLOG"); if (p && *p) f = std::fopen(p, "a"); }
+      WlogHolder() {
+        if (const auto p = platform::env_utf8("VX_SPEC_WINLOG"); p && !p->empty()) {
+#if defined(_WIN32)
+          f = _wfopen(platform::utf8_path(*p).c_str(), L"a");
+#else
+          f = std::fopen(p->c_str(), "a");
+#endif
+        }
+      }
       ~WlogHolder() { if (f) std::fclose(f); }
     };
     static WlogHolder wlog_holder;
@@ -2141,8 +2149,8 @@ static std::string strip_auto_policy_tokens(const std::string& s3) {
 }
 
 static std::filesystem::path profile_cache_path(const std::string& model_path, const Opt& o, const std::string& base_s3, std::string* out_sig = nullptr) {
-  if (has(o, "profile-cache")) return std::filesystem::path(get(o, "profile-cache"));
-  if (const char* ec = std::getenv("VX_PROFILE_CACHE"); ec && *ec) return std::filesystem::path(ec);
+  if (has(o, "profile-cache")) return platform::utf8_path(get(o, "profile-cache"));
+  if (const auto ec = platform::env_utf8("VX_PROFILE_CACHE"); ec && !ec->empty()) return platform::utf8_path(*ec);
 
   probe::Options po;
   po.measure_memory = false;

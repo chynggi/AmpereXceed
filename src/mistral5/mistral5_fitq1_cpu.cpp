@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/error.h"
 #include "platform/platform.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1037,7 +1038,7 @@ inline __m256 apply_signs8_avx2(__m256 v, const uint32_t* signs, int idx0) {
 
 void inv_rot_out_range_avx2(float* y, const uint32_t* out_signs, int row0, int n_rows, int rot_out) {
   if (rot_out <= 1) return;
-  if (rot_out < 8 || (row0 & 7) != 0) {
+  if (rot_out < 8 || (row0 & 7) != 0 || (n_rows % rot_out) != 0) {
     inv_rot_out_range_scalar(y, out_signs, row0, n_rows, rot_out);
     return;
   }
@@ -1079,7 +1080,7 @@ inline __m256 clamped_relu2_avx2(__m256 x, __m256 v_clamp, __m256 v_inv_clamp, b
 
 void rot_in_range_avx2(float* h, const uint32_t* sign_in, int col0, int n_cols, int rot_in) {
   if (rot_in <= 1) return;
-  if ((col0 & 7) != 0 || (n_cols & 7) != 0) {
+  if (rot_in < 8 || (col0 & 7) != 0 || (n_cols & 7) != 0 || (n_cols % rot_in) != 0) {
     rot_in_range_scalar(h, sign_in, col0, n_cols, rot_in);
     return;
   }
@@ -1095,7 +1096,7 @@ void rot_in_range_avx2(float* h, const uint32_t* sign_in, int col0, int n_cols, 
 }
 
 void relu2_rot_in_range_avx2(float* h, const uint32_t* sign_in, int col0, int n_cols, int rot_in, float clamp_c) {
-  if ((col0 & 7) != 0 || (n_cols & 7) != 0) {
+  if ((col0 & 7) != 0 || (n_cols & 7) != 0 || (rot_in > 1 && (rot_in < 8 || (n_cols % rot_in) != 0))) {
     relu2_rot_in_range_scalar(h, sign_in, col0, n_cols, rot_in, clamp_c);
     return;
   }
@@ -1904,9 +1905,14 @@ struct Fitq1CpuPool::Impl {
     double reduce_ms = 0.0;
     if (use_local_z && job.R > 0 && job.D_lat > 0 && job.z_out) {
       const uint64_t r0_ns = steady_now_ns();
-      const int n_elems = job.R * job.D_lat;
+      const size_t n_elems = static_cast<size_t>(job.R) * static_cast<size_t>(job.D_lat);
       for (int t = 0; t < n_threads; ++t) {
-        run_add(isa, job.z_out, scratch[static_cast<size_t>(t)].z_local.data(), n_elems);
+        const float* src_z = scratch[static_cast<size_t>(t)].z_local.data();
+        for (size_t off = 0; off < n_elems;) {
+          const int chunk = static_cast<int>(std::min<size_t>(n_elems - off, 1u << 28));
+          run_add(isa, job.z_out + off, src_z + off, chunk);
+          off += static_cast<size_t>(chunk);
+        }
       }
       const uint64_t r1_ns = steady_now_ns();
       if (r1_ns > r0_ns) reduce_ms = static_cast<double>(r1_ns - r0_ns) * 1e-6;
@@ -1943,11 +1949,19 @@ void packed_linear_a8_cpu(uint8_t code, const uint32_t* streams, const uint16_t*
                           const int8_t* x_i8, const float* x_scale, const int32_t* x_sum,
                           int R, int M, int K, float* y_out, CpuIsa isa) {
   if (R <= 0 || M <= 0 || K <= 0) return;
+  if ((M & 15) != 0 || (K & 15) != 0) {
+    fail("mistral5_fitq1_cpu: packed_linear_a8_cpu requires M ({}) and K ({}) divisible by 16", M, K);
+  }
   const bool need_i16 = (isa == CpuIsa::Avx2) && code_needs_i16(code);
   std::vector<int16_t> x16;
   if (need_i16) {
-    x16.resize(static_cast<size_t>(R) * static_cast<size_t>(K));
-    run_widen_i8(isa, x_i8, x16.data(), R * K);
+    const size_t total_rk = static_cast<size_t>(R) * static_cast<size_t>(K);
+    x16.resize(total_rk);
+    for (size_t off = 0; off < total_rk;) {
+      const int chunk = static_cast<int>(std::min<size_t>(total_rk - off, 1u << 28));
+      run_widen_i8(isa, x_i8 + off, x16.data() + off, chunk);
+      off += static_cast<size_t>(chunk);
+    }
   }
   const int8_t* xp[kMaxChunkT];
   const int16_t* x16p[kMaxChunkT];

@@ -31,6 +31,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_KV_RAM", "1", "memory", "Allow lossless active KvTier::Ram overflow when pinned --ctx exceeds VRAM budget (default 1; 0 disables)."},
     {"VX_KV_RAM_PAGES", "0", "memory", "Explicit pinned host RAM KV page count for active KvTier::Ram pool (0=auto when overflow enabled)."},
     {"VX_API_KEY", "", "serve", "Bearer/x-api-key authentication token for vx serve HTTP endpoints.", true},
+    {"VX_SWAP_DIR", "", "serve", "Root directory allowlist for POST /v1/models/swap paths (same as --swap-dir)."},
     {"VX_MMPROJ", "", "vision", "Path to standalone mmproj-*.gguf multimodal vision projector (auto-discovered beside model when unset)."},
     {"VX_VISION_MAX_PIXELS", "1003520", "vision", "Maximum smart-resized image pixel budget for Qwen4 vision encoding (up to 16777216)."},
     {"VX_VISION_CACHE_ENTRIES", "16", "vision", "Maximum SHA-256 LRU cached image embedding entries in VisionEncoder (0 disables, max 256)."},

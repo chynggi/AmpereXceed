@@ -600,9 +600,10 @@ int cmd_plan(const Args& a) {
     if (!a.has("cards")) {
       for (const auto& g : r.gpus)
         if (g.error.empty() && dev_selected(g.index)) {
-          const uint64_t eff_vram =
-              plan::effective_card_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
-          in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
+          uint64_t wddm_clamped = 0;
+          const uint64_t eff_vram = plan::effective_card_vram_budget(
+              g.vram_total, g.vram_free, g.driver_model, g.index, nullptr, &wddm_clamped);
+          in.cards.push_back({eff_vram, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated, wddm_clamped});
           probed_card_devs.push_back(g.index);
         }
       in.per_card_fixed = 1100000000ull;  // vram_free already excludes the context; keep workspace [assumption]
@@ -2182,28 +2183,7 @@ int cmd_env(const Args& a) {
 }  // namespace
 
 int main(int argc, char** argv) {
-#if defined(_WIN32)
-  SetConsoleCP(CP_UTF8);
-  SetConsoleOutputCP(CP_UTF8);
-  std::vector<std::string> u8_args;
-  std::vector<char*> u8_argv;
-  int wargc = 0;
-  if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
-    u8_args.reserve(static_cast<size_t>(wargc));
-    u8_argv.reserve(static_cast<size_t>(wargc) + 1);
-    for (int i = 0; i < wargc; ++i) {
-      const int n = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-      std::string s(n > 0 ? static_cast<size_t>(n - 1) : 0, '\0');
-      if (n > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, s.data(), n, nullptr, nullptr);
-      u8_args.push_back(std::move(s));
-    }
-    LocalFree(wargv);
-    for (auto& s : u8_args) u8_argv.push_back(s.data());
-    u8_argv.push_back(nullptr);
-    argc = static_cast<int>(u8_args.size());
-    argv = u8_argv.data();
-  }
-#endif
+  const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   vx::platform::ensure_cuda_runtime_env();
   if (argc < 2) {
     usage();

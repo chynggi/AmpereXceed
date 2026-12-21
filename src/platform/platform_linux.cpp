@@ -203,7 +203,9 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
   const uint64_t clamped_len = std::min(length, size_ - offset);
   const uint64_t end_raw = offset + clamped_len;
   const uint64_t b = offset & ~(kPage - 1);
-  const uint64_t e = (end_raw > size_ - (kPage - 1)) ? size_ : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
+  const uint64_t e = (size_ <= kPage - 1 || end_raw > size_ - (kPage - 1))
+                         ? size_
+                         : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
   if (e > b) {
     {
       std::lock_guard<std::mutex> lk(keep_mu_);

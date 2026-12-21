@@ -29,7 +29,9 @@ namespace vx::plan {
 // applies VX_SIM_VRAM_GB, subtracts kPreCtxMargin (250 MB) from vram_free, and applies Windows WDDM process cap.
 inline uint64_t effective_card_vram_budget(uint64_t phys_vram, uint64_t vram_free,
                                            std::string_view driver_model, int dev_idx,
-                                           bool* sim_applied_out = nullptr) {
+                                           bool* sim_applied_out = nullptr,
+                                           uint64_t* wddm_clamped_out = nullptr) {
+  if (wddm_clamped_out) *wddm_clamped_out = 0;
   const uint64_t sim_b = gpu::sim_vram_bytes_for_device(dev_idx, phys_vram);
   const bool sim_applied = (sim_b > 0 && sim_b != phys_vram);
   if (sim_applied_out) *sim_applied_out = sim_applied;
@@ -42,8 +44,10 @@ inline uint64_t effective_card_vram_budget(uint64_t phys_vram, uint64_t vram_fre
   }
 #if defined(_WIN32)
   if (driver_model != "TCC") {
+    const uint64_t before_wddm = budget;
     const uint64_t wddm_cap = static_cast<uint64_t>(gpu::wddm_proc_cap_bytes(static_cast<size_t>(phys_vram), false));
     budget = std::min(budget, wddm_cap);
+    if (wddm_clamped_out && before_wddm > budget) *wddm_clamped_out = before_wddm - budget;
   }
 #else
   (void)driver_model;

@@ -68,6 +68,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 - **`--lora <adapter.gguf>[:scale]`**: loads one or more standard GGUF LoRA adapters (repeatable or comma-separated; dynamically scalable at runtime via `GET/POST /v1/lora` or `vx ctl lora`).
 - **`--no-async-overlap`**: disables the single-GPU async CPU detokenize/SSE delivery overlap worker (`VX_ASYNC_OVERLAP=0`).
 - **`--api-key <key>`** & **`--cors-allow-origin <origin>`**: Bearer/API-key auth and CORS origin allowlist.
+- **`--enable-swap`** & **`--swap-dir <dir>`**: Controls `POST /v1/models/swap` live model hot-swap (enabled by default on loopback; opt-in on non-loopback binds via `--enable-swap` or `--swap-dir`, which confines swap model/drafter/LoRA paths under `<dir>`).
 - **`--expert-ram-gb <GB>`** & **`--expert-vram-gb <GB>`**: caps pinned host RAM pool or GPU VRAM expert cache (`-1` = auto).
 - **`--max-context <tokens>`** (or `--ctx <tokens>`): per-slot max context (`VX_AUTO_MAX_CONTEXT=1` clamps automatically to VRAM).
 - **`--mode exact|lossless|reproducible|default|fast`** (`VX_MODE`), **`--no-relax`**, **`--relax R`**, **`--route-tau F`**, **`--pf-far-topk N`**, **`--pf-far-near N`**, **`--pf-lastdead 0|1`**, **`--disable <name>`**, **`--opt-in <feature>`**: controls precision presets and individual lossy levers (see [PRECISION_MODES.md](PRECISION_MODES.md)).
@@ -96,6 +97,7 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_ASYNC_OVERLAP`** | `1` | Single-GPU async CPU detokenize/SSE delivery worker thread overlapped with GPU decode (`0` = off; auto-off in `reproducible`/`exact`). |
 | **`VX_S3_EVICT`** / **`VX_S3_LRFU_LAMBDA`** / **`VX_S3_PF_REUSE`** / **`VX_S3_SLOT_LEND`** | `s3fifo` / `0.02` / `1` / `1` | S3 VRAM L1 dynamic expert eviction policy (`s3fifo\|lrfu\|val`), LRFU half-life decay constant, S4 prefill routing histogram reuse into S3 (`0` = off), and idle slot/KV-tail lending to S3 expert cache in default mode (`0` = off). |
 | **`VX_API_KEY`** | *(unset)* | Bearer / `x-api-key` authentication token for `vx serve` HTTP endpoints (redacted in `vx env`). |
+| **`VX_SWAP_DIR`** | *(unset)* | Root directory allowlist confining `POST /v1/models/swap` file paths (same as `--swap-dir`). |
 | **`VX_MMPROJ`** | *(auto-detect)* | Explicit path to standalone `mmproj-*.gguf` vision projector (`0`/`off` disables auto-discovery beside the model). |
 | **`VX_VISION_MAX_PIXELS`** / **`VX_VISION_CACHE_ENTRIES`** | `1003520` / `16` | Maximum smart-resized pixel budget (`[65536, 16777216]`) and SHA-256 LRU embedding cache capacity (`0` disables, max `256`) for Qwen4 vision encoding. |
 | **`VX_AUTO_TP_EP`** / **`VX_PARALLEL_MODE`** | `1` / `auto` | Automatic `TP+EP`, `Dual TP+EP`, and `Hybrid` selection under `--stages auto` (`VX_PARALLEL_MODE`: `auto\|pp\|tp_ep\|hybrid`). |

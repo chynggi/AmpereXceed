@@ -1142,6 +1142,7 @@ inline bool ensure_ws(PfFitqImmaDev& S, int dev, int n_local, int H, int ff, int
       drop(S.inv_pos, S.inv_cap, inv_need);
       drop(S.chunks, S.chunks_cap, ch_need);
     }
+    bool synced_for_free = (free_b < add_b + kGuardB && reclaim_b > 0);
     auto grow = [&](auto*& ptr, auto& cap, auto need) -> bool {
       if (cap >= need) return true;
       using T = std::remove_pointer_t<std::remove_reference_t<decltype(ptr)>>;
@@ -1150,7 +1151,13 @@ inline bool ensure_ws(PfFitqImmaDev& S, int dev, int n_local, int H, int ff, int
         (void)cudaGetLastError();
         return false;
       }
-      if (ptr) (void)cudaFree(ptr);
+      if (ptr) {
+        if (!synced_for_free) {
+          (void)cudaDeviceSynchronize();
+          synced_for_free = true;
+        }
+        (void)cudaFree(ptr);
+      }
       ptr = np;
       cap = need;
       return true;

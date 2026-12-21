@@ -4094,6 +4094,7 @@ void release_or_retire_locked(DevState& D, void* ptr) {
   if (D.graph_pinned) {
     D.retired_bufs.push_back(ptr);
   } else {
+    (void)cudaDeviceSynchronize();
     (void)cudaFree(ptr);
   }
 }

@@ -3664,6 +3664,45 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
     ck.line(hc_err < 1e-5, std::format("hc-mix  hc_norm_kernel + hc_mix_kernel (4 x 2560): max |err| = {:.2e}", hc_err));
     cudaFree(d_hyper), cudaFree(d_w), cudaFree(d_mw), cudaFree(d_normed), cudaFree(d_mixed);
 
+    // P0-1 regression: multi-row R=24 (R > 16) hc_mix_kernel with distinct mw vs normed
+    {
+      constexpr int R_hc = 24;
+      exec::WindowHeader hdr24{R_hc, 1, 1, 0};
+      exec::WindowHeader* dh24 = nullptr;
+      VX_CK(cudaMalloc(&dh24, sizeof hdr24));
+      VX_CK(cudaMemcpy(dh24, &hdr24, sizeof hdr24, cudaMemcpyHostToDevice));
+      std::vector<float> h_mw24(static_cast<size_t>(R_hc) * d.HCH);
+      std::vector<float> h_n24(static_cast<size_t>(R_hc) * d.HCH);
+      for (size_t i = 0; i < h_mw24.size(); ++i) {
+        h_mw24[i] = 1.5f + 0.3f * nd(rng);
+        h_n24[i] = -2.0f + 0.5f * nd(rng);
+      }
+      float *dmw24 = nullptr, *dn24 = nullptr, *dmix24 = nullptr;
+      VX_CK(cudaMalloc(&dmw24, h_mw24.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dn24, h_n24.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&dmix24, static_cast<size_t>(R_hc) * d.H * sizeof(float)));
+      VX_CK(cudaMemcpy(dmw24, h_mw24.data(), h_mw24.size() * sizeof(float), cudaMemcpyHostToDevice));
+      VX_CK(cudaMemcpy(dn24, h_n24.data(), h_n24.size() * sizeof(float), cudaMemcpyHostToDevice));
+      hc_mix_kernel<<<dim3((d.H + 255) / 256, R_hc), 256>>>(dh24, dmw24, dn24, d, dmix24);
+      VX_CK(cudaGetLastError());
+      std::vector<float> got24(static_cast<size_t>(R_hc) * d.H);
+      VX_CK(cudaMemcpy(got24.data(), dmix24, got24.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      double err24 = 0.0;
+      for (int r = 0; r < R_hc; ++r) {
+        for (int i = 0; i < d.H; ++i) {
+          double acc = 0.0;
+          for (int s = 0; s < d.HC; ++s) {
+            const size_t idx = static_cast<size_t>(r) * d.HCH + static_cast<size_t>(s) * d.H + i;
+            acc += (1.0 / (1.0 + std::exp(-static_cast<double>(h_mw24[idx])))) * static_cast<double>(h_n24[idx]);
+          }
+          acc /= d.HC;
+          err24 = std::max(err24, std::fabs(got24[static_cast<size_t>(r) * d.H + i] - acc));
+        }
+      }
+      ck.line(err24 < 1e-5, std::format("hc-mix  hc_mix_kernel R=24 (>16) mw/normed arg order: max |err| = {:.2e}", err24));
+      cudaFree(dh24), cudaFree(dmw24), cudaFree(dn24), cudaFree(dmix24);
+    }
+
     // GDN conv + step + out_norm check across 4 sequential steps from non-zero initial gdn_state and gdn_conv
     const int n_gdn_steps = 4;
     std::vector<float> h_qkv(static_cast<size_t>(n_gdn_steps) * d.conv_dim);

@@ -574,6 +574,7 @@ int cmd_qsa(const std::vector<std::string>& pos, const Opt& o) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  const auto utf8_cli = vx::platform::init_cli_utf8(argc, argv);
   try {
     auto print_usage = [] {
       std::printf(

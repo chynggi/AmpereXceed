@@ -4,6 +4,7 @@
 // and batch-invariance check), vx fetch-mtp (download MTP drafter weights after explicit user confirmation), vx ctl
 // (status / sleep / wake / cancel daemon control), and vx export-tokenizer. CUDA builds pass a GPU backend factory;
 // host-only builds use the mock backend.
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -41,6 +42,12 @@ struct GpuHooks {
 // Partition `devs` into `n_rep` equal-sized DP replica groups while preserving NVLink islands intact.
 std::vector<std::vector<int>> group_dp_replicas_by_topology(
     const std::vector<int>& devs, int n_rep, const std::vector<probe::PairTopologyInfo>& pairs);
+
+// Validate a hot-swap file/model path against optional `--swap-dir` containment.
+// When `allow_fitq_dir` is true, also accepts a FITQ model directory containing a single `.fitq` regular file
+// (and verifies both the directory and the resolved `.fitq` file remain inside `swap_root`).
+bool validate_swap_path(const std::string& raw, const char* kind, const std::filesystem::path& swap_root,
+                        bool loopback_host, bool allow_fitq_dir, std::string& err_out);
 
 void usage();
 // -1 = not an S6 command

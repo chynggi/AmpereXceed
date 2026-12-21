@@ -456,7 +456,7 @@ class GpuBackend final : public Backend {
     }();
     const std::string lp_opt_early = [&]() -> std::string {
       if (o.count("lang-profile")) return o.at("lang-profile");
-      if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) return elp;
+      if (const auto elp = platform::env_utf8("VX_LANG_PROFILE"); elp && !elp->empty()) return *elp;
       return "";
     }();
     spec::LangGuardMode lg_mode_early = spec::LangGuardMode::Off;
@@ -479,12 +479,13 @@ class GpuBackend final : public Backend {
     const bool allow_mtp_lru_early = !c.sel.has_disable("mtp_resident") && !c.sel.has_disable("lru");
     const bool has_explicit_main_head_early = o.count("main-head") > 0;
     const bool explicit_main_head_early = get(o, "main-head", "0") != "0";
-    const char* env_dv_early = allow_auto_vocab_early ? std::getenv("VX_DRAFT_VOCAB") : nullptr;
+    const auto env_dv_early = allow_auto_vocab_early ? platform::env_utf8("VX_DRAFT_VOCAB") : std::nullopt;
     const bool has_explicit_draft_vocab_cli_early = o.count("draft-vocab") > 0;
-    const bool has_explicit_draft_vocab_early = has_explicit_draft_vocab_cli_early || (env_dv_early && *env_dv_early);
+    const bool has_explicit_draft_vocab_early =
+        has_explicit_draft_vocab_cli_early || (env_dv_early && !env_dv_early->empty());
     const std::string explicit_draft_vocab_early =
         has_explicit_draft_vocab_cli_early ? get(o, "draft-vocab", "")
-                                           : (env_dv_early ? std::string(env_dv_early) : std::string());
+                                           : (env_dv_early ? *env_dv_early : std::string());
     const bool has_explicit_mtp_resident_early = o.count("mtp-resident") > 0;
     const int explicit_mtp_resident_early =
         has_explicit_mtp_resident_early ? parse_strict_int(o.at("mtp-resident"), "--mtp-resident") : -1;
@@ -1434,8 +1435,8 @@ class GpuBackend final : public Backend {
         return "";
       };
       std::vector<fs::path> public_asset_dirs;
-      if (const char* ad = std::getenv("VX_ASSETS_DIR"); ad && *ad) {
-        public_asset_dirs.push_back(utf8_path(ad));
+      if (const auto ad = platform::env_utf8("VX_ASSETS_DIR"); ad && !ad->empty()) {
+        public_asset_dirs.push_back(utf8_path(*ad));
       }
       if (const fs::path cdir = platform::cache_dir(); !cdir.empty()) {
         public_asset_dirs.push_back(cdir);
@@ -1457,7 +1458,8 @@ class GpuBackend final : public Backend {
       const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
       if (c.popularity.empty() && !o.count("popularity")) {
         std::vector<fs::path> pop_cands;
-        if (const char* ep = std::getenv("VX_POPULARITY"); ep && *ep) pop_cands.push_back(utf8_path(ep));
+        if (const auto ep = platform::env_utf8("VX_POPULARITY"); ep && !ep->empty())
+          pop_cands.push_back(utf8_path(*ep));
         if (!model_dir.empty()) {
           if (is_flash_next) pop_cands.push_back(model_dir / "qwen38fn_popularity.txt");
           else if (is_qwen4_35b) pop_cands.push_back(model_dir / "qwen4_popularity.txt");
@@ -1487,19 +1489,19 @@ class GpuBackend final : public Backend {
         return pick_valid_drafter(d_cands);
       };
       if (sc.drafter.empty() && !o.count("drafter") && draft_enabled_opt) {
-        const char* env_drafter = std::getenv("VX_DRAFTER");
-        const bool explicit_env_drafter = (env_drafter && *env_drafter);
+        const auto env_drafter = platform::env_utf8("VX_DRAFTER");
+        const bool explicit_env_drafter = (env_drafter && !env_drafter->empty());
         if (explicit_env_drafter) {
-          const std::string_view ev(env_drafter);
+          const std::string_view ev(*env_drafter);
           if (ev == "@embedded" || ev == "embedded") {
             if (!mb.has_embedded_mtp) {
               fail("VX_DRAFTER=@embedded requested, but model has no embedded MTP layer");
             }
             sc.drafter = "@embedded";
           } else {
-            sc.drafter = pick_valid_drafter({utf8_path(env_drafter)});
+            sc.drafter = pick_valid_drafter({utf8_path(*env_drafter)});
             if (sc.drafter.empty()) {
-              fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", env_drafter);
+              fail("VX_DRAFTER='{}' does not point to a valid .vxd or .gguf drafter", *env_drafter);
             }
           }
         } else if (d2_standalone) {
@@ -1527,8 +1529,8 @@ class GpuBackend final : public Backend {
       }
       const bool prefer_en_vocab = prefer_en_vocab_early;
       auto resolve_auto_vocab = [&](const std::string& drafter_ref) -> std::string {
-        const char* ev = std::getenv("VX_DRAFT_VOCAB");
-        const std::string_view ev_sv = (ev && *ev) ? std::string_view(ev) : std::string_view{};
+        const auto ev = platform::env_utf8("VX_DRAFT_VOCAB");
+        const std::string_view ev_sv = (ev && !ev->empty()) ? std::string_view(*ev) : std::string_view{};
         if (!ev_sv.empty() && spec::dflash2::is_full_draft_vocab_spec(ev_sv)) return "";
         const fs::path d_dir = (drafter_ref == "@embedded" || drafter_ref == "embedded")
                                    ? model_dir
@@ -1536,7 +1538,7 @@ class GpuBackend final : public Backend {
         const uint64_t vocab_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
         const bool prefer_128k = !prefer_en_vocab && (vocab_vram == 0 || vocab_vram >= (10ULL << 30));
         std::vector<fs::path> v_cands;
-        if (!ev_sv.empty()) v_cands.push_back(utf8_path(ev));
+        if (!ev_sv.empty()) v_cands.push_back(utf8_path(ev_sv));
         if (prefer_en_vocab) {
           auto push_en64k = [&](const fs::path& dir) {
             if (dir.empty()) return;
@@ -1768,6 +1770,21 @@ class GpuBackend final : public Backend {
     };
     if (!has_multi_stages) {
       apply_single_gpu_dflash2_s3_reserve(c, sc, slots, c.max_context);
+    }
+    // Reserve transient VRAM for on-demand CUDA Vision encoder when --mmproj or embedded ViT tensors are active.
+    {
+      const std::string explicit_mmproj_res = get(o, "mmproj", "");
+      const bool vis_disabled = !explicit_mmproj_res.empty() &&
+                                (explicit_mmproj_res == "0" || explicit_mmproj_res == "off" || explicit_mmproj_res == "none");
+      if (!vis_disabled) {
+        const std::string mpath_res = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
+        const std::string mm_res = vision::discover_mmproj_path(mpath_res, explicit_mmproj_res);
+        if (!mm_res.empty() || vision::has_vision_tensors(mf)) {
+          const uint64_t ref_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
+          const uint64_t cap_b = (ref_vram > 0) ? std::min<uint64_t>(384ULL << 20, ref_vram / 8ULL) : (256ULL << 20);
+          c.vision_reserve_bytes = std::min<uint64_t>(256ULL << 20, cap_b);
+        }
+      }
     }
     sc.draft_topk = parse_strict_int(get(o, "draft-topk", "10"), "--draft-topk");
     if (sc.draft_topk < 1) fail("--draft-topk {}: expected >= 1", sc.draft_topk);

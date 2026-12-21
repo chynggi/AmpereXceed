@@ -298,12 +298,17 @@ inline bool try_launch_dense_q8_imma(const vx::kern::PfGemmArgs& a, cudaStream_t
   const size_t xqs_need = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.K >> 2);
   const size_t xsc_need = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.K >> 5);
   if (D.xqs_cap < xqs_need || D.xsc_cap < xsc_need) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+      return false;
+    }
     size_t free_b = 0, tot_b = 0;
     const size_t need_b = xqs_need * sizeof(int32_t) + xsc_need * sizeof(float);
     if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < need_b + (32ULL << 20)) {
       (void)cudaGetLastError();
       return false;
     }
+    bool synced_for_free = false;
     auto grow = [&](auto*& ptr, size_t& cap, size_t need) -> bool {
       if (cap >= need) return true;
       using T = std::remove_pointer_t<std::remove_reference_t<decltype(ptr)>>;
@@ -312,7 +317,13 @@ inline bool try_launch_dense_q8_imma(const vx::kern::PfGemmArgs& a, cudaStream_t
         (void)cudaGetLastError();
         return false;
       }
-      if (ptr) (void)cudaFree(ptr);
+      if (ptr) {
+        if (!synced_for_free) {
+          (void)cudaStreamSynchronize(s);
+          synced_for_free = true;
+        }
+        (void)cudaFree(ptr);
+      }
       ptr = np;
       cap = need;
       return true;

@@ -954,6 +954,9 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   s.dflash2_reserve_bytes = e.cfg.dflash2_reserve_bytes;
   if (s.dflash2_reserve_bytes > 0)
     note += std::format("DFlash2/DMTP co-resident reserve {:.0f} MB. ", static_cast<double>(s.dflash2_reserve_bytes) / 1e6);
+  s.vision_reserve_bytes = e.cfg.vision_reserve_bytes;
+  if (s.vision_reserve_bytes > 0)
+    note += std::format("Vision encoder transient reserve {:.0f} MB. ", static_cast<double>(s.vision_reserve_bytes) / 1e6);
   s.vram_reserve_extra_mb = s3_parse_d(get("reserve_extra_mb", "256"));
   if (!std::isfinite(s.vram_reserve_extra_mb) || s.vram_reserve_extra_mb < 0 || s.vram_reserve_extra_mb > 16384)
     fail("VX_S3 reserve_extra_mb={}: 0 .. 16384 (MB kept free beside a deferred reserve)", s.vram_reserve_extra_mb);

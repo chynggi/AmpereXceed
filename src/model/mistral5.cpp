@@ -374,11 +374,10 @@ ModelBinding bind_mistral5_fitq(const gguf::ModelFiles& mf) {
                             "shared_experts.w1.weight", "shared_experts.w2.weight"}) {
         req_rec(p + s);
       }
-      req_rec(p + epfx + ".0.gate_up");
-      req_rec(p + epfx + ".0.down");
-      if (hp.n_expert > 1) {
-        req_rec(p + epfx + "." + std::to_string(hp.n_expert - 1) + ".gate_up");
-        req_rec(p + epfx + "." + std::to_string(hp.n_expert - 1) + ".down");
+      for (int e = 0; e < hp.n_expert; ++e) {
+        const std::string ep = p + epfx + "." + std::to_string(e);
+        req_rec(ep + ".gate_up");
+        req_rec(ep + ".down");
       }
     } else {
       ++hp.n_mixer_only_layer;

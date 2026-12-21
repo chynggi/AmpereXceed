@@ -32,7 +32,7 @@ bool latin_letter(uint32_t cp) {  // Latin-1 / Latin Extended letters below U+02
 }
 
 // tok_class.py classify(): counts 0 hangul, 1 latin, 2 digit, 5 punct, 6 sym, 7 quote, 8 pipe, 9 md, 10 other; backticks
-void classify(const std::string& b, int (&c)[11], int& lead, int& trail, int& all, int& inner, int& br_delta) {
+void classify(std::string_view b, int (&c)[11], int& lead, int& trail, int& all, int& inner, int& br_delta) {
   std::fill(std::begin(c), std::end(c), 0);
   br_delta = 0;
   const std::string sym = "{}[]<>=_/\\|&^%$@~+`:", pun = ".,!?;'-()";
@@ -100,6 +100,31 @@ void classify(const std::string& b, int (&c)[11], int& lead, int& trail, int& al
 
 }  // namespace
 
+namespace {
+void fill_prose_entry(ProseTable& t, size_t i, std::string_view raw, bool is_ctrl, std::string_view decoded_bytes) {
+  if (raw == "<think>" || raw == "<|thought|>" || raw == "<thought>" || raw == "[THINK]") {
+    t.think_tag[i] = 1;
+  } else if (raw == "</think>" || raw == "<|/thought|>" || raw == "</thought>" || raw == "[/THINK]") {
+    t.think_tag[i] = 2;
+  }
+  if (is_ctrl) return;  // control token: no bytes
+  int c[11], lead, trail, all, inner, br_delta = 0;
+  classify(decoded_bytes, c, lead, trail, all, inner, br_delta);
+  t.br[i] = static_cast<int8_t>(std::clamp(br_delta, -64, 64));
+  auto cap = [](int x) { return std::min(255, x); };
+  for (int& x : c) x = cap(x);
+  t.v[5 * i + 0] = static_cast<int16_t>(c[0] + c[1]);                                              // letters
+  t.v[5 * i + 1] = static_cast<int16_t>(c[0] + c[1] + c[2] + c[5] + c[6] + c[7] + c[9] + c[10]);  // nonspace
+  t.v[5 * i + 2] = static_cast<int16_t>(c[6] + c[7]);                                              // symq
+  t.v[5 * i + 3] = static_cast<int16_t>(c[8]);                                                     // pipe
+  t.v[5 * i + 4] = static_cast<int16_t>(c[2]);                                                     // digits
+  t.f[4 * i + 0] = static_cast<uint8_t>(cap(lead));
+  t.f[4 * i + 1] = static_cast<uint8_t>(cap(trail));
+  t.f[4 * i + 2] = static_cast<uint8_t>(all);
+  t.f[4 * i + 3] = static_cast<uint8_t>(cap(inner));
+}
+}  // namespace
+
 std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles& mf) {
   const auto* tok = mf.kv("tokenizer.ggml.tokens");
   if (!tok) return nullptr;
@@ -119,27 +144,27 @@ std::shared_ptr<const ProseTable> ProseTable::from_model(const gguf::ModelFiles&
   t->think_tag.assign(V, 0);
   for (size_t i = 0; i < V; ++i) {
     const std::string& raw = tok->strings[i];
-    if (raw == "<think>" || raw == "<|thought|>" || raw == "<thought>") {
-      t->think_tag[i] = 1;
-    } else if (raw == "</think>" || raw == "<|/thought|>" || raw == "</thought>") {
-      t->think_tag[i] = 2;
-    }
-    if (tt && i < tt->ints.size() && tt->ints[i] == 3) continue;  // control token: no bytes
-    const std::string b = token_bytes(raw, byte_of);
-    int c[11], lead, trail, all, inner, br_delta = 0;
-    classify(b, c, lead, trail, all, inner, br_delta);
-    t->br[i] = static_cast<int8_t>(std::clamp(br_delta, -64, 64));
-    auto cap = [](int x) { return std::min(255, x); };
-    for (int& x : c) x = cap(x);
-    t->v[5 * i + 0] = static_cast<int16_t>(c[0] + c[1]);                                       // letters
-    t->v[5 * i + 1] = static_cast<int16_t>(c[0] + c[1] + c[2] + c[5] + c[6] + c[7] + c[9] + c[10]);  // nonspace
-    t->v[5 * i + 2] = static_cast<int16_t>(c[6] + c[7]);                                       // symq
-    t->v[5 * i + 3] = static_cast<int16_t>(c[8]);                                              // pipe
-    t->v[5 * i + 4] = static_cast<int16_t>(c[2]);                                              // digits
-    t->f[4 * i + 0] = static_cast<uint8_t>(cap(lead));
-    t->f[4 * i + 1] = static_cast<uint8_t>(cap(trail));
-    t->f[4 * i + 2] = static_cast<uint8_t>(all);
-    t->f[4 * i + 3] = static_cast<uint8_t>(cap(inner));
+    const bool is_ctrl = (tt && i < tt->ints.size() && tt->ints[i] == 3);
+    const std::string b = is_ctrl ? std::string() : token_bytes(raw, byte_of);
+    fill_prose_entry(*t, i, raw, is_ctrl, b);
+  }
+  return t;
+}
+
+std::shared_ptr<const ProseTable> ProseTable::from_tokens(
+    size_t n_vocab,
+    const std::function<std::string_view(size_t)>& token_bytes_fn,
+    const std::function<bool(size_t)>& is_control_fn) {
+  if (n_vocab == 0 || !token_bytes_fn) return nullptr;
+  auto t = std::make_shared<ProseTable>();
+  t->v.assign(5 * n_vocab, 0);
+  t->f.assign(4 * n_vocab, 0);
+  t->br.assign(n_vocab, 0);
+  t->think_tag.assign(n_vocab, 0);
+  for (size_t i = 0; i < n_vocab; ++i) {
+    const std::string_view bytes = token_bytes_fn(i);
+    const bool is_ctrl = is_control_fn ? is_control_fn(i) : false;
+    fill_prose_entry(*t, i, bytes, is_ctrl, bytes);
   }
   return t;
 }

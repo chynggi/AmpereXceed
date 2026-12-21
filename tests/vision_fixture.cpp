@@ -365,6 +365,16 @@ void test_image_and_mrope() {
   check((sh % 32) == 0 && (sw % 32) == 0 && static_cast<int64_t>(sh) * sw <= 1003520, "smart_resize downscale");
   const auto [sh2, sw2] = vx::vision::smart_resize(64, 64, 32, 65536, 1003520);
   check(static_cast<int64_t>(sh2) * sw2 >= 65536 && (sh2 % 32) == 0 && (sw2 % 32) == 0, "smart_resize upscale");
+  // P1-C5 regression: extreme aspect ratios must never overshoot max_pixels after factor alignment
+  const auto [sh3, sw3] = vx::vision::smart_resize(16, 3200, 32, 65536, 1003520);
+  check(sh3 >= 32 && sw3 >= 32 && (sh3 % 32) == 0 && (sw3 % 32) == 0 && static_cast<int64_t>(sh3) * sw3 <= 1003520,
+        "smart_resize extreme wide aspect respects max_pixels");
+  const auto [sh4, sw4] = vx::vision::smart_resize(3200, 16, 32, 65536, 1003520);
+  check(sh4 >= 32 && sw4 >= 32 && (sh4 % 32) == 0 && (sw4 % 32) == 0 && static_cast<int64_t>(sh4) * sw4 <= 1003520,
+        "smart_resize extreme tall aspect respects max_pixels");
+  const auto [sh5, sw5] = vx::vision::smart_resize(32, 6400, 32, 65536, 65536);
+  check(sh5 >= 32 && sw5 >= 32 && (sh5 % 32) == 0 && (sw5 % 32) == 0 && static_cast<int64_t>(sh5) * sw5 <= 65536,
+        "smart_resize tight max_pixels==min_pixels never overshoots");
 
   const auto flat = make_bmp_rgb(32, 32, 128, 64, 255, false);
   const auto flat_img = vx::vision::decode_image_bytes(flat.data(), flat.size());

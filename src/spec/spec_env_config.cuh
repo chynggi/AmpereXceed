@@ -1130,8 +1130,12 @@ struct SpecEngine::Impl {
   // then K and V of positions [0, n_mtp) (k_t / v_t), the pooled keys of the blocks before n_mtp, the raw-key ring and
   // d_pend row 0 (fp32), and the history (int32). The MTP pools' block table is the identity: a slot's positions are contiguous.
   void mtp_state_dump(int req) {
-    static const char* path = std::getenv("VX_S4_MTP_DUMP");
-    if (!path || !*path || !mtp) return;
+    static const std::string path_s = [] {
+      auto v = platform::env_utf8("VX_S4_MTP_DUMP");
+      return v ? std::move(*v) : std::string();
+    }();
+    if (path_s.empty() || !mtp) return;
+    const char* path = path_s.c_str();
     const SReq& q = rq(req);
     VX_CK(cudaStreamSynchronize(st));
     VX_CK(cudaDeviceSynchronize());
@@ -1154,7 +1158,11 @@ struct SpecEngine::Impl {
     VX_CK(cudaMemcpy(ring.data(), mp.raw_keys + (static_cast<size_t>(slot.state) * mp.n_qsa) * 4 * D.ix_dim, ring.size() * 4,
                      cudaMemcpyDeviceToHost));
     VX_CK(cudaMemcpy(pend0.data(), d_pend + static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) * D.HCH, pend0.size() * 4, cudaMemcpyDeviceToHost));
+#if defined(_WIN32)
+    std::FILE* f = _wfopen(platform::utf8_path(path_s).c_str(), L"wb");
+#else
     std::FILE* f = std::fopen(path, "wb");
+#endif
     if (!f) fail("spec: cannot write the MTP state dump {}", path);
     std::fprintf(f, "VXMTPDUMP1 n_mtp %d pos %d hist %zu pend %zu", q.n_mtp, q.pos, q.hist.size(), q.pend.size());
     for (const auto& pt : q.pend) std::fprintf(f, " [%d %d %d]", pt.pos, pt.token, pt.row);
