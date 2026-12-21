@@ -4,6 +4,26 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.6.1] - 2026-12-21
+
+### Real-World Cross-Audit Hardening: 4 P0 Fixes, 23 P1 Fixes & CUDA 13.3+ Build Fix (PR #46)
+- **P0 Correctness, Memory Safety & Lifecycle Fixes**:
+  - **Qwen4 Ampere `hc_mix` (`R > 16`) Argument Order (`src/gpu/engine_impl.cuh`)**: Fixed swapped `normed`/`mw` arguments in `hc_mix_kernel` for multi-row windows (`R > 16`, concurrent `C >= 17` or `R = 24/32/64` verify windows) and added `R=24` synthetic regression check in `vx gpu-kcheck`.
+  - **Mistral 5 FITQ 1.0 LRU Slab Synchronization (`src/mistral5/mistral5_engine.cu`)**: Synchronized `Rk.copy_stream` against `Rk.stream` (`moe_compute_done`) before overwriting victim VRAM expert slabs during multi-chunk prefill / decode promotion.
+  - **Mistral 5 `mtp_draft_batch_impl` Bounds & Kernel Clamps (`src/mistral5/{mistral5_engine.cu,mistral5_kernels.cu}`)**: Added full slot, batch, and `0 <= mp < max_context` bounds validation plus kernel-level `pos < max_ctx` clamping in DSA top-k and MQA decode.
+  - **`vx serve` Shutdown & Live Hot-Swap Concurrency (`src/serve/{http_server.h,http_server.cpp,cli.cpp}`)**: Replaced blocking `shared_mutex` with ref-counted `ApiLease` + `HttpServer::begin_shutdown()`, preventing shutdown UAF and `/v1/models/swap` head-of-line stalls on `/health` and `/v1/cancel`; drained in-flight `POST /v1/lora` updates via `publish(nullptr)` before snapshotting `prev_lora` for rollback.
+- **Serving, Thinking, Tool Calling & Sampling Hardening (`src/spec/prose.{h,cpp}`, `src/serve/{openai,ollama,grammar,tokenizer,cli,sched}.{h,cpp}`, `src/spec/sampler.cpp`)**:
+  - Built `ProseTable::from_tokens()` directly from live tokenizer vocab so Mistral 5 & FITQ models enforce lossless `Reasoning` (`[THINK]`/`[/THINK]`) and `Json` (`R=0.0`) guards under `--mode fast` / `--relax`.
+  - Fixed lazy `[TOOL_CALLS]` GBNF prematurely triggering inside `[THINK]...[/THINK]`, multi-segment thinking re-entry, `tool_choice: "none"` prompt suppression, unified XML `scan_param_close()` preserving inner `</function>`/`<tool_call>` payloads across streaming & `strict: true`, empty `img_pfx` `shared_prefix` system-prompt snapshot reuse, Tekken `role: "developer"` mapping, Ollama `tool_calls[].id` preservation, and `O(W)` repeat/frequency/presence/DRY penalty computation with zero-mass `restrict_to()` NaN guard.
+  - Added `--swap-dir` / `VX_SWAP_DIR` & `--enable-swap` hot-swap path containment (supporting FITQ model folders via `FitqFile::resolve_folder_file()` across GPU and mock backends), JSON-escaped swap errors, and slow-body Slowloris request header timeout guards.
+- **Windows Portability, WDDM VRAM Planning, Probe, Vision & CUDA 13.3+ (`cmake/utf8.manifest`, `src/platform/*`, `src/plan/*`, `src/probe/*`, `src/gpu/cublas_loader.h`, `src/vision/*`, `src/quant/fitq.h`)**:
+  - Eliminated Windows WDDM VRAM safety-margin double-deduction consistently across `compute()`, `evaluate()`, and TP+EP `startup_candidates()` (`eff_card_fixed(..., const Card&)`).
+  - Embedded `cmake/utf8.manifest` + UTF-8 `argv` across all 5 CLI binaries (`vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`) and migrated path-bearing `getenv` / `cache_dir()` / `path::string()` sites to `env_utf8()` / `utf8_path()` / `path_to_utf8()`.
+  - Added `#include <cuda_fp16.h>` under `#if defined(__CUDACC__)` in `src/quant/fitq.h` (fixes CUDA 13.3+ standalone build errors), hardened `cublas_loader.h` CUDA 12/13 priority and NVML fallback, fixed `probe_cuda` GPU 0 context leaks, budgeted `--mmproj` VRAM, fixed `smart_resize` `max_pixels` overshoot, and bounded multi-image request counts.
+- **Verification**: Windows MSVC 2022 + CUDA 13.5 (`sm_86`, `-DVX_WERROR=ON`) 47/47 targets zero-warning build, `CTest` **14/14 PASS** (`PASS 60` + `test_v061_cross_audit_regressions`), RTX 3060 `vx gpu-kcheck --synthetic` (`0 failure(s)`) & real 95B FITQ `gpu-kcheck` (`bit_diffs=0, kl=0`), Linux x86_64 Host CI PASS, and Codex PR Review Gate (`gpt-6.3-astra`, `max`) **`# READY TO MERGE` (P0=0, P1=0)**.
+
+---
+
 ## [0.6.0] - 2026-12-20
 
 ### Native Ampere (`sm_80` + `sm_86`) Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview`), Native FITQ 1.0 (`.fitq`), Multi-GPU PCIe `TP+EP` (`LL128-F16` + Zero-Sync FP16 AR), & Tekken v15 Serving (PRs #36–#45)
