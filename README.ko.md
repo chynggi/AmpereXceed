@@ -11,8 +11,13 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-**AmpereXceed**는 **NVIDIA Ampere (`sm_80` + `sm_86`)** — **A100 40/80 GB**, **풀언락 CMP 170HX 64/80 GB**, **RTX 30시리즈 / A40 / A6000** 전용 독립형 C++20/CUDA 추론 엔진입니다.
-**`qwen4exp`** MoE 모델(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`**(**NemoChonk-Nano-95B-A7B-Preview**), **`gemma4`**(**Gemma 4 26B-A4B MoE**)을 네이티브 **FITQ-128** · **FITQ 1.0 (`.fitq`)** 및 표준 GGUF 커널, **DFlash / DFlash2 / DMTP / Native MTP** 투기 디코딩, **AVX2 / 제로카피 `mmap` CPU 오프로드**, `--lang-guard`, OpenAI/Anthropic/Ollama 호환 HTTP 서버와 함께 구동합니다.
+**AmpereXceed**는 **NVIDIA Ampere (`sm_80` + `sm_86`)** 전용 독립형 C++20/CUDA 추론 엔진입니다.
+
+**A100 40/80 GB**, **풀언락 CMP 170HX 64/80 GB**, **RTX 30시리즈 / A40 / A6000**을 타깃으로 아래 구성을 지원합니다:
+
+- **지원 모델**: **`qwen4exp`** MoE(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`**(**NemoChonk-Nano-95B-A7B-Preview**), **`gemma4`**(**Gemma 4 26B-A4B MoE**).
+- **커널 · 투기 디코딩**: 네이티브 **FITQ-128** · **FITQ 1.0 (`.fitq`)** 및 표준 GGUF 커널, **DFlash / DFlash2 / DMTP / Native MTP** 투기 디코딩.
+- **오프로드 · 서빙**: **AVX2 / 제로카피 `mmap` CPU 오프로드**, `--lang-guard`, OpenAI/Anthropic/Ollama 호환 HTTP 서버.
 
 **빠른 이동:** [빠른 시작](#빠른-시작) · [v0.7.2 신기능](#v072-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [타깃 하드웨어](#주요-타깃-하드웨어) · [상세 문서](#상세-문서-안내)
 
@@ -108,44 +113,68 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 ## `v0.7.2` 주요 변경 사항
 
 - **네이티브 Mistral 5 / NemoChonk Pixtral 비전 인코더 (CPU + 1레이어 CUDA 스트리밍)**:
-  - 30레이어 Pixtral ViT(`VisionArch::Mistral5`), 인접 쌍 2D 축 RoPE, `Mistral3PatchMerger`, `vision_language_adapter`를 내장 FITQ 1.0 및 단독 GGUF `mmproj` 양쪽에서 지원하며, Tekken `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` 서빙과 상주 VRAM `0 B` 스트리밍을 제공합니다.
-  - 불변 참조 카운트 `VisionWeights`로 동시 이미지 인코딩·절전(`sleep()`) 경쟁을 원천 차단하고, FITQ companion SHA-256 검증, `--vision-max-tokens` 엄격 상한, `/v1/models/swap` 및 3개 백엔드 공통 `mmproj` 사전 호환성 검사를 통합했습니다.
+  - 30레이어 Pixtral ViT(`VisionArch::Mistral5`), 인접 쌍 2D 축 RoPE, `Mistral3PatchMerger`, `vision_language_adapter` 지원.
+  - 내장 FITQ 1.0 및 단독 GGUF `mmproj` 양쪽 지원, Tekken `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` 서빙, 상주 VRAM `0 B` 스트리밍 제공.
+  - 불변 참조 카운트 `VisionWeights`로 동시 이미지 인코딩·절전(`sleep()`) 경쟁을 원천 차단하고 FITQ companion SHA-256 검증 추가.
+  - `--vision-max-tokens` 엄격 상한 및 `/v1/models/swap` 포함 Qwen 4·Gemma 4·Mistral 5 3개 백엔드 공통 `mmproj` 사전 호환성 검사 통합.
 - **비전 RAM·VRAM·디스크 절감 및 무손실 FITQ 비전 스트리퍼**:
-  - 기본 지연 로딩(`VX_VISION_LAZY=1` → 텍스트 전용 서빙 시 RAM/VRAM `0 B`), 경량 `--vision-quant int8`(`-52%` RAM) / `q4`(`-72%` RAM) / `fp16`(`exact`/`lossless` 강제), 통합 `--no-vision` / `VX_MMPROJ=off`, 트랜잭션 롤백·무결성 검증 지원 [`scripts/fitq_strip_vision.py`](scripts/fitq_strip_vision.py)(`~1.56~1.70 GB` 무손실 디스크 절감) 추가.
+  - 기본 지연 로딩(`VX_VISION_LAZY=1` → 텍스트 전용 서빙 시 RAM/VRAM `0 B`) 및 통합 `--no-vision` / `VX_MMPROJ=off` 제어.
+  - 경량 `--vision-quant int8`(`-52%` RAM) / `q4`(`-72%` RAM) / `fp16`(`exact`/`lossless` 강제) 지원.
+  - 트랜잭션 롤백·무결성 검증 지원 [`scripts/fitq_strip_vision.py`](scripts/fitq_strip_vision.py)로 `~1.56~1.70 GB` 무손실 디스크 절감.
 - **REAP 및 무손실 프루닝 Mistral 5 MoE 지원**:
-  - REAP 및 데드뉴런 프루닝 NemoChonk 모델을 위해 가변 전문가 수(`E in [1..512]`, 독립 `mtp_E`)와 레이어별 128-정렬 가변 `exp_ff`(`1792..7168`)를 지원합니다.
+  - REAP 및 데드뉴런 프루닝 NemoChonk 모델을 위해 가변 전문가 수(`E in [1..512]`, 독립 `mtp_E`)와 레이어별 128-정렬 가변 `exp_ff`(`1792..7168`) 지원.
 
 <details>
 <summary><b>이전 릴리스 주요 성과 (<code>v0.7.1</code> · <code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
 
 ### `v0.7.1` — 프로덕션 완성도 강화 (Gemma 4 SigLIP 비전·Q4 FWHT, Mistral 5 범용 양자화, 임베딩, `n=1..16`, 런타임 LoRA 핫로드 & HTTP 하드닝)
-- **Gemma 4 SigLIP 비전·Q4/K8V4 FWHT & 엔진 완성도**: 27레이어 Gemma 4 SigLIP 비전(CPU+CUDA), 양방향 SWA 다중 이미지, SSRF 방어 원격 이미지, 256-pt FWHT(`Q4`/`K8V4`), 다중 슬롯 DFlash + 스냅샷/복원, `KvTier::Ram`, `embed()`, `sleep()`/`wake()` 추가.
-- **Mistral 5·Qwen 4 & OpenAI/HTTP 완성도**: Mistral 5 범용 GGML 양자화, 통합 4-상태 `KvRamPolicy`, `POST /v1/embeddings`, `GET /slots`, `GET /props`, Prometheus 히스토그램, `n=1..16` 다중 후보, 런타임 LoRA 핫로드/언로드(`POST /v1/lora`), HTTP Keep-Alive, 폴백 토크나이저/템플릿 추가.
+
+- **Gemma 4 SigLIP 비전**: 27레이어 Gemma 4 SigLIP 비전 인코더(CPU+CUDA), 양방향 SWA 다중 이미지 어텐션, SSRF 방어 원격 `http(s)://` 이미지 패치.
+- **Q4/K8V4 FWHT & 엔진 완성도**: 256-pt FWHT(`Q4`/`K8V4`), 다중 슬롯 DFlash + 스냅샷/복원, `KvTier::Ram`, `embed()`, `sleep()`/`wake()`.
+- **Mistral 5·Qwen 4 완성도**: Mistral 5 범용 GGML 양자화 및 통합 4-상태 `KvRamPolicy` 지원.
+- **OpenAI / HTTP 엔드포인트**: `POST /v1/embeddings`, `GET /slots`, `GET /props`, Prometheus 히스토그램, HTTP Keep-Alive.
+- **서빙 기능 확장**: `n=1..16` 다중 후보, 런타임 LoRA 핫로드/언로드(`POST /v1/lora`), 폴백 토크나이저/템플릿 추가.
 
 ### `v0.7.0` — 네이티브 Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, 포터블 Linux 릴리스 & 고속 `mmap`/RQ-Cache 기동
-- `general.architecture == "gemma4"` 전용 `sm_80`/`sm_86` 네이티브 CUDA 엔진(`25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE`, `128E/8A` MoE + 병렬 GeGLU FFN, 30종+ GGML 양자화, 7종 KV, 3-Tier 오프로드, PCIe `TP+EP`) 및 네이티브 `z-lab/gemma-4-26B-A4B-it-DFlash`(`B=16`), SentencePiece-BPE, `<|channel>thought`, `<|tool_call>` 지원.
-- Ubuntu 22.04 포터블 Linux 타르볼(`glibc <= 2.35`, 정적 `libstdc++`, `ldd`/`readelf` 게이트), 공식 [`Dockerfile`](Dockerfile), [`scripts/package_windows_release.ps1`](scripts/package_windows_release.ps1), 8–12 GB 소비자 GPU OOB 기본값(`slots=1`, `ctx=8K/16K`), `VX_RQ_CACHE=1`, 제로카피 `VX_MMAP_OFFLOAD=auto`.
+
+- **네이티브 `gemma4` 엔진**: `general.architecture == "gemma4"` 전용 `sm_80`/`sm_86` CUDA 엔진(`25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE`).
+- **MoE · 오프로드**: `128E/8A` MoE + 병렬 GeGLU FFN, 30종+ GGML 양자화, 7종 KV, 3-Tier 오프로드, PCIe `TP+EP`.
+- **드래프터 · 서빙**: 네이티브 `z-lab/gemma-4-26B-A4B-it-DFlash`(`B=16`), SentencePiece-BPE, `<|channel>thought`, `<|tool_call>` 지원.
+- **포터블 패키징**: Ubuntu 22.04 Linux 타르볼(`glibc <= 2.35`, 정적 `libstdc++`, `ldd`/`readelf` 게이트), 공식 [`Dockerfile`](Dockerfile), [`scripts/package_windows_release.ps1`](scripts/package_windows_release.ps1).
+- **소비자 OOB · 고속 기동**: 8–12 GB 소비자 GPU OOB 기본값(`slots=1`, `ctx=8K/16K`), `VX_RQ_CACHE=1`, 제로카피 `VX_MMAP_OFFLOAD=auto`.
 
 ### `v0.6.1` — 실사용 교차 감사 안정화 (P0 4건 + P1 23건)
-- `qwen4exp` `hc_mix` `R>16` 인자 반전, `mistral5` FITQ 1.0 LRU 슬랩 동기화, `mistral5` `mtp_draft_batch_impl` 경계 클램프, `vx serve` 종료 UAF + `ApiLease` 논블로킹 `/v1/models/swap` 수정.
-- FITQ/Mistral 5 무손실 `[THINK]`/`Json` 가드, 지연 `[TOOL_CALLS]` GBNF, XML 툴콜 스트리밍 및 `shared_prefix` 재사용, `--swap-dir` 경계 검증, `O(W)` 페널티, Windows WDDM VRAM 이중 차감 해소, 5개 바이너리 UTF-8 매니페스트, `--mmproj` VRAM 예산, CUDA 13.3+ `fitq.h` 헤더 보강.
+
+- **커널 · 엔진 수정**: `qwen4exp` `hc_mix` `R>16` 인자 반전, `mistral5` FITQ 1.0 LRU 슬랩 동기화, `mistral5` `mtp_draft_batch_impl` 경계 클램프 수정.
+- **서버 수명 주기**: `vx serve` 종료 UAF 수정, `ApiLease` 논블로킹 `/v1/models/swap`, `--swap-dir` 경계 검증.
+- **가드 · 툴 스트리밍**: FITQ/Mistral 5 무손실 `[THINK]`/`Json` 가드, 지연 `[TOOL_CALLS]` GBNF, XML 툴콜 스트리밍 및 `shared_prefix` 재사용.
+- **플랫폼 안정화**: `O(W)` 페널티, Windows WDDM VRAM 이중 차감 해소, 5개 바이너리 UTF-8 매니페스트, `--mmproj` VRAM 예산, CUDA 13.3+ `fitq.h` 헤더 보강.
 
 ### `v0.6.0` — 네이티브 Ampere `Mistral 5` (`NemoChonk-Nano-95B`) + FITQ 1.0 + PCIe `TP+EP`
-- `general.architecture == "mistral5"` (`40`블록: `32 GDP + 8 Sparse MQA+DSA`, `4 Dense ReLU² + 28 Latent Shortcut MoE [512E/10A] + 8 Mixer-only`) 전용 `sm_80`/`sm_86` 네이티브 엔진.
-- 로드 타임 리패킹 없는 **네이티브 FITQ 1.0 (`.fitq`)** + GGUF **FITQ-128 (`58..63`)** + 표준 GGUF(`Q8_0`/`BF16`/`F16`/`F32`), Layer-First 슈퍼청크 프리필, `128×128` IMMA, 워프셔플 FWHT-256/512/1024, GPU+CPU AVX2 하이브리드 오프로드.
-- **Zero-Sync Mapped-Host FP16 프리필 AllReduce**(`2× RTX 3090` PCIe `4K` **`4,247.5 tok/s`**, `3.46×`) 및 **Coalesced `LL128-F16` 호스트링 AllReduce**(무손실 MTP 피크 **`222.8 tok/s`**, 10종 평균 **`162.5 tok/s`**).
-- `Q4` 드래프트 LM 쇼트리스트, CUDA Graphs, Suffix 2.0, **Tekken v15** rank-BPE + `[THINK]` / `[TOOL_CALLS]` / `strict:true` 서빙.
+
+- **아키텍처 (`sm_80`/`sm_86`)**: `general.architecture == "mistral5"` (`40`블록: `32 GDP + 8 Sparse MQA+DSA`, `4 Dense ReLU² + 28 Latent Shortcut MoE [512E/10A] + 8 Mixer-only`).
+- **가중치 포맷**: 로드 타임 리패킹 없는 **네이티브 FITQ 1.0 (`.fitq`)** + GGUF **FITQ-128 (`58..63`)** + 표준 GGUF(`Q8_0`/`BF16`/`F16`/`F32`).
+- **연산 · 오프로드**: Layer-First 슈퍼청크 프리필, `128×128` IMMA, 워프셔플 FWHT-256/512/1024, GPU+CPU AVX2 하이브리드 오프로드.
+- **PCIe 프리필 AllReduce**: Zero-Sync Mapped-Host FP16 AllReduce(`2× RTX 3090` PCIe `4K` **`4,247.5 tok/s`**, `3.46×`).
+- **PCIe 디코드 AllReduce**: Coalesced `LL128-F16` 호스트링 AllReduce(무손실 MTP 피크 **`222.8 tok/s`**, 10종 평균 **`162.5 tok/s`**).
+- **투기 · 토크나이저**: `Q4` 드래프트 LM 쇼트리스트, CUDA Graphs, Suffix 2.0, **Tekken v15** rank-BPE + `[THINK]` / `[TOOL_CALLS]` / `strict:true` 서빙.
 
 ### `v0.5.0` — Suffix 2.0, 비대칭 KV + TurboQuant QJL, HiCache L2/L3 & 무중단 Hot-Swap
+
 - **Suffix Decoding 2.0** (`SharedSuffixPool` 256K 링): `--no-drafter` 코드 편집 **`+43.5%` (`T=0.0`) / `+41.2%` (`T=0.7`)**, 드래프터 VRAM `0 MB`.
 - **비대칭 KV & TurboQuant**: `--kv k16v8`(`-23%`), `--kv k8v4`(`-57%`), `Q4` 1-bit QJL 잔차 보정(3.4K 문서 탐색 **F16과 100% 일치**).
 - **Radix `HiCache` L2 RAM + L3 NVMe (`--prefix-cache-dir`)**: 서버 재시작 후에도 3.4K TTFT **`5.4×`** 가속(비트 일치).
-- **런타임 확장**: `VX_ASYNC_OVERLAP`, `S3-FIFO`/`LRFU` L1 VRAM, HOBBIT 혼합정밀(`--opt-in hobbit`), 런타임 GGUF LoRA(`--lora`, `/v1/lora`), 무중단 Hot-Swap(`POST /v1/models/swap`, `vx ctl swap`).
+- **오버랩 · VRAM 정책**: `VX_ASYNC_OVERLAP`, `S3-FIFO`/`LRFU` L1 VRAM, HOBBIT 혼합정밀(`--opt-in hobbit`).
+- **LoRA · 무중단 교체**: 런타임 GGUF LoRA(`--lora`, `/v1/lora`) 및 무중단 Hot-Swap(`POST /v1/models/swap`, `vx ctl swap`).
 
 ### `v0.4.2` / `v0.4.1` / `v0.4.0` — Grammar 점프, Anthropic API, 품질 근본 수정 & OOB 프리필
+
 - **`v0.4.2`**: 무손실 Grammar/Tool Jump-Forward(`+22~24%` Guided JSON), 네이티브 Anthropic Messages API(`POST /v1/messages`, `/count_tokens`), `Top-N-Sigma` 및 `XTC` 샘플러.
 - **`v0.4.1`**: 한국어 대화 전용 영문 혼입 억제(`--ko-en-penalty on`, 기본 `off`, `AI`/`GPU`/`VRAM`/`cm` 보존 및 영문·코딩·JSON·툴콜 자동 해제; [품질 가이드](docs/QUALITY_GUIDE.ko.md)).
-- **`v0.4.0`**: 안전 OOB 샘플링(외국어 혼입 `292자 → 0자`), 엄격 무손실 `--mode default`, 통합 `sm_80+` `pf_hi` OOB 프리필(RTX 3090 `2.64×` `7,715 tok/s`, RTX 3060 `+87%` `2,843 tok/s`), Grouped-MoE FITQ & S3 라우트 퓨전(`T=0.7` 산문 `+39~49%`), OOB 경량 `DMTP`(`-426 MB`), 동적 `slot_lend`, `5.5×` 고속 9-TU 병렬 빌드.
+- **`v0.4.0`**:
+  - 안전 OOB 샘플링(외국어 혼입 `292자 → 0자`) 및 엄격 무손실 `--mode default`.
+  - 통합 `sm_80+` `pf_hi` OOB 프리필(RTX 3090 `2.64×` `7,715 tok/s`, RTX 3060 `+87%` `2,843 tok/s`), Grouped-MoE FITQ & S3 라우트 퓨전(`T=0.7` 산문 `+39~49%`).
+  - OOB 경량 `DMTP`(`-426 MB`), 동적 `slot_lend`, `5.5×` 고속 9-TU 병렬 빌드.
 
 </details>
 
@@ -153,7 +182,10 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ## 실기 하드웨어 벤치마크
 
-모든 디코드 수치는 표준 **`sparkDash` (EN) + `sparkDash-KO`** 세트([`benchmarks/prompts/qwen4_35b/`](benchmarks/prompts/README.md)) 기준 **워밍업 제외 Best-of-3 (`--reps 4`)**, `invariance_mismatches = 0`으로 측정했습니다. 순수 프리필은 `vx-prefill` (`f16 KV`)로 TTFT와 분리 측정했습니다.
+모든 디코드 수치는 표준 **`sparkDash` (EN) + `sparkDash-KO`** 세트([`benchmarks/prompts/qwen4_35b/`](benchmarks/prompts/README.md)) 기준입니다:
+
+- **디코드**: **워밍업 제외 Best-of-3 (`--reps 4`)**, `invariance_mismatches = 0`으로 측정했습니다.
+- **순수 프리필**: `vx-prefill` (`f16 KV`)로 TTFT와 분리 측정했습니다.
 
 ### 1. NVIDIA A100-SXM4-80GB (`1×` & `2× NVLink 3.0`, `sm_80`, All-HBM)
 
@@ -220,7 +252,10 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ### 3. 소비자 오프로드 — `RTX 3060 12GB` (`sm_86`, Windows WDDM, PCIe 3.0 x16 + 64 GB RAM)
 
-별도 튜닝 플래그 없는 `v0.4.0` 순정 OOB 엄격 무손실(`f16 KV`, 외국어 혼입 `0건`) 결과입니다. WDDM 비페이징 가드, Rung 2 `DFlash2 Q4=2`, **8-wide AVX2 회전 CPU 전문가 레인**(`11.9×` 가속)이 자동 동작합니다.
+별도 튜닝 플래그 없는 `v0.4.0` 순정 OOB 엄격 무손실(`f16 KV`, 외국어 혼입 `0건`) 결과입니다:
+
+- WDDM 비페이징 가드와 Rung 2 `DFlash2 Q4=2`가 자동 동작합니다.
+- **8-wide AVX2 회전 CPU 전문가 레인**(`11.9×` 가속)이 자동 활성화됩니다.
 
 #### Qwen4-35B-A3B `FITQ-4.2bpw` (`32.03 GB` 모델을 `12 GB` VRAM에서 구동)
 
@@ -233,7 +268,11 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 | **EN / KO 산문 (`T=0.7` 무손실)** | **90.0 tok/s** *(EN)* | **90.8 / 78.8 tok/s** | EN **`+34.0% / +35.0%`**, KO **`+14.1%`** |
 | **순수 프리필 `4K` / `16K` OOB** | **`4K` `2,843.1 tok/s`** *(1.44 s)* | **`16K` `2,658.4 tok/s`** *(6.16 s)* | **`+87.0% / +80.9%`** (`H2D 13.0 GB/s`) |
 
-- **단일 사용자 한국어 대화 체감 속도 안내 (`RTX 3060 12GB`, `FITQ-4.2bpw`)**: 최고 `255+ tok/s`(구조화) · `158–219 tok/s`(코드)는 높은 투기 수락률(`E[τ]=7.5–9.8`) 구간 기준이며, 자유로운 **단일 사용자 한국어 산문 대화(`T=0.7`)**는 무손실 **`70–84 tok/s`**(`E[τ]≈2.0–2.3`)로 동작합니다(동일 12 GB 카드 llama.cpp 오프로드 대비 `2–3배`). Open WebUI 등 채팅 UI 연결 시 `--lang-guard auto`로 한자 혼입을 원천 차단하고, 긴 추론 체인은 `--max-think-tokens <N>`(또는 요청별 `reasoning_budget_tokens`)으로 깔끔하게 제어할 수 있습니다.
+- **단일 사용자 한국어 대화 체감 속도 안내 (`RTX 3060 12GB`, `FITQ-4.2bpw`)**:
+  - 최고 `255+ tok/s`(구조화) · `158–219 tok/s`(코드)는 높은 투기 수락률(`E[τ]=7.5–9.8`) 구간 기준입니다.
+  - 자유로운 **단일 사용자 한국어 산문 대화(`T=0.7`)**는 무손실 **`70–84 tok/s`**(`E[τ]≈2.0–2.3`)로 동작합니다(동일 12 GB 카드 llama.cpp 오프로드 대비 `2–3배`).
+  - Open WebUI 등 채팅 UI 연결 시 `--lang-guard auto`로 한자 혼입을 원천 차단할 수 있습니다.
+  - 긴 추론 체인은 `--max-think-tokens <N>`(또는 요청별 `reasoning_budget_tokens`)으로 깔끔하게 제어할 수 있습니다.
 - **12 GB 다중 요청 `C8` (`FITQ-2.2bpw`, 8명 동시)**: **`1,032.3 tok/s` steady** (`129.0 tok/s/유저`, `1,126.7 tok/s` overlap-dec) — 단일 RTX 3060 12 GB에서 `1,000+ tok/s` 돌파!
 - **추가 검증 티어 (`@embedded MTP`, `EXIT=0`)**:
   - `FITQ-2.2bpw` (`73.5%` VRAM): EN/KO 구조화 **`188.1 / 187.1`**, 코드 **`159.1 / 167.3`**, 산문 **`100.8 / 106.1 tok/s`** (`TTFT 170 ms`, `152.3 us/row`).
@@ -251,7 +290,8 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
   - `DFlash2`/`DMTP`는 타깃의 5개 중간 레이어 탭(`Qwen4-35B`: `L20/24/28/32/36`, `Flash-Next`: `L5/15/25/35/45`)을 한 랭크에서 수집해야 하므로 `PP`에서는 1-레이어 Native MTP로 폴백됩니다.
   - **`TP+EP`**(NVLink 없는 **Pure-PCIe Auto-TP** 포함)는 모든 레이어를 전 카드가 함께 실행해 **`B=16` `DFlash2`/`DMTP`**를 활성화합니다(`PP` + MTP 대비 **`+47~80%`**, 코드·구조화 최대 **`2×+`**).
 - **`--stages auto`의 Pure-PCIe `TP+EP` 자동 선택**:
-  - `VX_DFLASH2_MODEL=<폴더>`와 함께 `--stages auto`를 지정하면 `K ∈ {2, 4}`, `min_link >= 6.0 GB/s`, `min_spd >= 0.70 × max_spd`, 랭크별 전문가 `100%` 상주 충족 시 `0.70×` 지연 우대로 `TP+EP`를 우선 선택합니다.
+  - `VX_DFLASH2_MODEL=<폴더>`와 함께 `--stages auto`를 지정하세요.
+  - `K ∈ {2, 4}`, `min_link >= 6.0 GB/s`, `min_spd >= 0.70 × max_spd`, 랭크별 전문가 `100%` 상주를 충족하면 `0.70×` 지연 우대로 `TP+EP`를 우선 선택합니다.
   - 폴백 없이 `TP+EP`를 강제하려면 `--stages 0,1 --parallel tp_ep`를 명시하세요.
 - **`2× 12 GB` / `2× 16 GB` 사이징 팁**:
   - 큰 양자화로 `PP`/오프로드에 빠지기보다 FITQ 티어를 한 단계 낮춰 **All-VRAM `TP-2` + `DFlash2 B=16`**을 켜는 편이 훨씬 빠릅니다.
@@ -274,7 +314,8 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ```bash
 # 1× RTX 3070 8 GB 원라이너 (OOB 1×8192 + 1× RAM mmap + Open WebUI lang-guard)
-VX_MMAP_OFFLOAD=1 ./build-ampere/vx serve ./models/qwen4-2.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw-00001-of-00002.gguf \
+VX_MMAP_OFFLOAD=1 \
+  ./build-ampere/vx serve ./models/qwen4-2.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw-00001-of-00002.gguf \
   --lang-guard auto --max-think-tokens 2048 --host 127.0.0.1 --port 8080
 
 # 2× RTX 3060 12 GB PCIe — All-VRAM TP-2 + DFlash2 B=16 (Gemma 4 26B-A4B + gemma4-26b-dflash도 동일 방식)
@@ -285,18 +326,32 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 VX_DFLASH2_Q4=2 \
 
 ### 3. 드래프터 선택 한눈에 보기
 
-- **`DFlash2 B=16`** (`qwen4-dflash2-b16` / `flash-dflash2`): **기본 추천.** `T=0.0`, 코딩, 구조화 출력, Grammar JSON, 다중 요청(`C8`) 최강; 미사용 `@embedded` MTP 생략(`~0.8 GB` 절약).
-- **`DMTP B=16`** (`qwen4-dmtp-b16` / `flash-dmtp-b16`): **`T=0.7` 무손실 샘플링·창작 산문·자유 JSON 최강**(`T=0.7`에서 `+16~35%`). `@embedded` 또는 `mtp.vxd`의 `T1` 예측을 조건으로 사용.
-- **Native MTP 단독** *(`VX_DFLASH2_MODEL` 미설정; 자동 탐색 또는 `--drafter @embedded` / `mtp.vxd`)*: 추가 VRAM 부담 최소; `PP` 환경이나 8–12 GB 단일 카드 산문용.
+- **`DFlash2 B=16`** (`qwen4-dflash2-b16` / `flash-dflash2`) — **기본 추천**:
+  - `T=0.0`, 코딩, 구조화 출력, Grammar JSON, 다중 요청(`C8`) 최강.
+  - 미사용 `@embedded` MTP 생략(`~0.8 GB` 절약).
+- **`DMTP B=16`** (`qwen4-dmtp-b16` / `flash-dmtp-b16`) — **`T=0.7` 무손실 샘플링 최강**:
+  - 창작 산문·자유 JSON 최강(`T=0.7`에서 `+16~35%`).
+  - `@embedded` 또는 `mtp.vxd`의 `T1` 예측을 조건으로 사용.
+- **Native MTP 단독** *(`VX_DFLASH2_MODEL` 미설정; 자동 탐색 또는 `--drafter @embedded` / `mtp.vxd`)*:
+  - 추가 VRAM 부담 최소; `PP` 환경이나 8–12 GB 단일 카드 산문용.
 
 ---
 
 ## 주요 타깃 하드웨어
 
-- **GA100 (`sm_80`)**: **NVIDIA A100 40/80 GB**(PCIe 4.0 / SXM4 NVLink 3.0 `600 GB/s`, 108 SMs, 164 KB SMEM/SM) 및 **풀언락 CMP 170HX 64/80 GB**(70 SM SW 언락 / 108~128 SM VFI 풀언락, `~1,493–1,900 GB/s` HBM2e).
-- **소비자 / 워크스테이션 Ampere (`sm_86`)**: **RTX 3050~3090 Ti / RTX A2000~A6000 / A40**(`100 KB` SMEM/SM, 풀레이트 `m16n8k32` INT8 TC) — 기본 `CX_CUDA_ARCH="80-real;86-real"`로 `sm_80`과 동시 빌드.
-- **플랫폼**: **Linux `x86_64`**(`AVX2`/`AVX-VNNI`/`AVX-512`, CUDA 12.9 / 13.x, GCC 13+ 또는 Clang 17+) 및 **Windows `x86_64`**(MSVC 2022 + Ninja + CUDA 12.9 / 13.x, WDDM 안전 VRAM 가드).
-- **모델**: `qwen4exp`(`Qwen3.8-Flash-Next 48L/512E`, `Qwen4-35B-A3B 40L/256E`, 38종 포맷), `mistral5`(`NemoChonk-Nano-95B-A7B-Preview`, 네이티브 `.fitq` + GGUF FITQ-128 + `Q8_0`/`BF16`/`F16`/`F32` + `mistral5_mtp`), **`gemma4`(`Gemma 4 26B-A4B-it` MoE, 30종+ 표준 GGUF + `z-lab/gemma-4-26B-A4B-it-DFlash` `B=16`)**.
+- **GA100 (`sm_80`)**:
+  - **NVIDIA A100 40/80 GB**(PCIe 4.0 / SXM4 NVLink 3.0 `600 GB/s`, 108 SMs, 164 KB SMEM/SM).
+  - **풀언락 CMP 170HX 64/80 GB**(70 SM SW 언락 / 108~128 SM VFI 풀언락, `~1,493–1,900 GB/s` HBM2e).
+- **소비자 / 워크스테이션 Ampere (`sm_86`)**:
+  - **RTX 3050~3090 Ti / RTX A2000~A6000 / A40**(`100 KB` SMEM/SM, 풀레이트 `m16n8k32` INT8 TC).
+  - 기본 `CX_CUDA_ARCH="80-real;86-real"`로 `sm_80`과 동시 빌드.
+- **플랫폼**:
+  - **Linux `x86_64`**(`AVX2`/`AVX-VNNI`/`AVX-512`, CUDA 12.9 / 13.x, GCC 13+ 또는 Clang 17+).
+  - **Windows `x86_64`**(MSVC 2022 + Ninja + CUDA 12.9 / 13.x, WDDM 안전 VRAM 가드).
+- **모델**:
+  - **`qwen4exp`**: `Qwen3.8-Flash-Next 48L/512E`, `Qwen4-35B-A3B 40L/256E` (38종 포맷).
+  - **`mistral5`**: `NemoChonk-Nano-95B-A7B-Preview` (네이티브 `.fitq` + GGUF FITQ-128 + `Q8_0`/`BF16`/`F16`/`F32` + `mistral5_mtp`).
+  - **`gemma4`**: `Gemma 4 26B-A4B-it` MoE (30종+ 표준 GGUF + `z-lab/gemma-4-26B-A4B-it-DFlash` `B=16`).
 
 ---
 
