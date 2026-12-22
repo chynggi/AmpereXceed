@@ -200,7 +200,7 @@ const std::set<std::string> kValueOpts = {
     "cors-allow-origin", "threads", "http-write-timeout-s", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
-    "plan-hit-threshold", "vision-max-tokens"};
+    "plan-hit-threshold", "vision-max-tokens", "cvec", "cvec-scale", "cvec-layers"};
 
 Args parse(int argc, char** argv, int from) {
   Args a;

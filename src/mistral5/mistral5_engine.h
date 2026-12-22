@@ -50,6 +50,10 @@ struct Mistral5Config {
   bool reproducible = false;        // deterministic reductions and exact greedy/sampling replay
   bool timing = false;              // collect per-phase timing counters
   bool trace_layers = false;        // print per-layer L2 norms and s0_head4 (also via VX_M5_TRACE=1)
+  std::string cvec_path;            // optional NCV1 control vector file (.ncb)
+  float cvec_scale = 1.0f;          // multiplier for per-direction NCV1 scales (e.g., 0.7)
+  int cvec_first = 0;               // inclusive first block index for cvec projection
+  int cvec_last = 1000000;          // inclusive last block index for cvec projection
 };
 
 // Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break).

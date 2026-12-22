@@ -1657,6 +1657,27 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   else if (has_opt(norm, "mtp")) c.drafter_path = get_opt(norm, "mtp");
   else if (const auto env_dr = platform::env_utf8("VX_DRAFTER"); env_dr && !env_dr->empty()) c.drafter_path = *env_dr;
 
+  if (has_opt(norm, "cvec")) c.cvec_path = get_opt(norm, "cvec");
+  else if (const auto env_cv = platform::env_utf8("VX_M5_CVEC"); env_cv && !env_cv->empty()) c.cvec_path = *env_cv;
+  if (has_opt(norm, "cvec-scale")) {
+    c.cvec_scale = static_cast<float>(cli::parse_strict_double(get_opt(norm, "cvec-scale"), "--cvec-scale"));
+  } else if (const auto env_cs = platform::env_utf8("VX_M5_CVEC_SCALE"); env_cs && !env_cs->empty()) {
+    c.cvec_scale = static_cast<float>(cli::parse_strict_double(*env_cs, "VX_M5_CVEC_SCALE"));
+  }
+  if (!std::isfinite(c.cvec_scale)) fail("mistral5: --cvec-scale must be finite");
+  if (has_opt(norm, "cvec-layers")) {
+    const std::string spec = get_opt(norm, "cvec-layers");
+    const size_t sep = spec.find_first_of(",:-");
+    if (sep == std::string::npos) {
+      fail("mistral5: --cvec-layers '{}' expected 'A,B' or 'A:B' or 'A-B'", spec);
+    }
+    c.cvec_first = cli::parse_strict_int(spec.substr(0, sep), "--cvec-layers");
+    c.cvec_last = cli::parse_strict_int(spec.substr(sep + 1), "--cvec-layers");
+    if (c.cvec_first < 0 || c.cvec_last < c.cvec_first) {
+      fail("mistral5: --cvec-layers '{}' expected 0 <= A <= B", spec);
+    }
+  }
+
   // Reuse canonical --draft parser (supports "auto" and non-negative integer; rejects invalid tokens).
   c.draft_depth = default_draft_depth;
   if (has_opt(norm, "draft")) {

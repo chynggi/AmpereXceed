@@ -5837,6 +5837,62 @@ void launch_m5_wide_res_dual_read_rmsnorm(const float* streams,
       streams, r0_a, r1_a, r2_a, nw_a, r0_b, r1_b, r2_b, nw_b, eps, out_a, out_b, R, D);
 }
 
+template <int K>
+__global__ void m5_cvec_project_kernel(float* __restrict__ streams,
+                                       const float* __restrict__ basis,
+                                       const float* __restrict__ scales,
+                                       int rank, int D) {
+  float* x = streams + static_cast<int64_t>(blockIdx.x) * D;
+  if constexpr (K == 3) rank = 3;
+  float acc[K] = {};
+  for (int h = threadIdx.x; h < D; h += blockDim.x) {
+    const float v = x[h];
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+      if (k < rank) acc[k] = fmaf(v, basis[static_cast<int64_t>(k) * D + h], acc[k]);
+    }
+  }
+  __shared__ float sums[K][8];
+  __shared__ float proj[K];
+  #pragma unroll
+  for (int k = 0; k < K; ++k) {
+    if (k < rank) {
+      float a = acc[k];
+      #pragma unroll
+      for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+      if ((threadIdx.x & 31) == 0) sums[k][threadIdx.x >> 5] = a;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < rank) {
+    const int k = threadIdx.x;
+    float dot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) dot += sums[k][w];
+    proj[k] = dot * scales[k];
+  }
+  __syncthreads();
+  for (int h = threadIdx.x; h < D; h += blockDim.x) {
+    float v = x[h];
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+      if (k < rank) v = fmaf(-proj[k], basis[static_cast<int64_t>(k) * D + h], v);
+    }
+    x[h] = v;
+  }
+}
+
+void launch_m5_cvec_project(float* streams, const float* basis, const float* scales,
+                            int rank, int R, int D, int n_streams, cudaStream_t s) {
+  if (rank <= 0 || rank > kM5CvecMaxRank || R <= 0 || n_streams <= 0 || D <= 0) return;
+  const unsigned grid = static_cast<unsigned>(R * n_streams);
+  if (rank == 3) {
+    m5_cvec_project_kernel<3><<<grid, 256, 0, s>>>(streams, basis, scales, rank, D);
+  } else {
+    m5_cvec_project_kernel<kM5CvecMaxRank><<<grid, 256, 0, s>>>(streams, basis, scales, rank, D);
+  }
+}
+
 void launch_m5_wide_res_write(float* streams, float ret0, float ret1, float ret2,
                               float wr0, float wr1, float wr2,
                               const float* u1, const float* u2, int R, int D, cudaStream_t s) {

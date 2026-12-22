@@ -70,6 +70,11 @@ void launch_m5_wide_res_dual_read_rmsnorm(const float* streams,
 void launch_m5_wide_res_write(float* streams, float ret0, float ret1, float ret2,
                               float wr0, float wr1, float wr2,
                               const float* u1, const float* u2, int R, int D, cudaStream_t s);
+// NCV1 control-vector orthogonal projection on wide residual streams [R, n_streams, D]:
+//   x <- x - sum_{k=0..rank-1} scales[k] * (x . basis[k]) * basis[k]
+constexpr int kM5CvecMaxRank = 16;
+void launch_m5_cvec_project(float* streams, const float* basis, const float* scales,
+                            int rank, int R, int D, int n_streams, cudaStream_t s);
 // Bit-exact fused WideResWrite(u1 [+ u2]) + next WideRes[Dual]Read_RMSNorm (eliminates 1 launch + 3*R*D read!).
 void launch_m5_wide_res_write_read_rmsnorm(float* streams,
                                            float ret0, float ret1, float ret2,

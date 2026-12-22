@@ -717,6 +717,13 @@ struct LayerWeights {
   WideResWeights attn_wr;
   WideResWeights ffn_wr;
   float sc_read_w[3] = {1.0f, 1.0f, 1.0f};
+  float* d_cvec = nullptr;  // optional device NCV1 row: [rank scales, rank * D basis]
+  int cvec_rank = 0;
+  void project_cvec(float* streams, int R, int D_dim, cudaStream_t s) const {
+    if (cvec_rank > 0 && d_cvec) {
+      kern::launch_m5_cvec_project(streams, d_cvec + cvec_rank, d_cvec, cvec_rank, R, D_dim, 3, s);
+    }
+  }
   GdpLayerWeights gdp;
   MqaLayerWeights mqa;
   DenseFfnWeights dense;
@@ -1028,6 +1035,7 @@ struct Mistral5Engine::Impl {
   Mistral5Config cfg;
   EngineInfo info{};
   EngineStats st{};
+  std::vector<std::vector<float>> cvec_rows;  // host NCV1 rows per block (empty if unused)
 
   int W = 1;
   int n_gdp = 0;
@@ -1182,6 +1190,51 @@ struct Mistral5Engine::Impl {
     ll8_use_f16 = m5_resolve_ll8_f16(ll8_f16_policy, false, det_mode());
     const char* router_f32_env = std::getenv("VX_M5_ROUTER_F32");
     router_f16 = !det_mode() && !(router_f32_env && *router_f32_env && std::atoi(router_f32_env) != 0);
+
+    // Optional NCV1 control vector (.ncb): projects wide residual streams after each attn & FFN write.
+    if (!cfg.cvec_path.empty()) {
+      if (!std::isfinite(cfg.cvec_scale) || cfg.cvec_first < 0 || cfg.cvec_last < cfg.cvec_first) {
+        fail("mistral5: invalid cvec scale or block range");
+      }
+      std::ifstream cf(std::filesystem::path(reinterpret_cast<const char8_t*>(cfg.cvec_path.c_str())),
+                       std::ios::binary);
+      if (!cf) fail("mistral5: cannot open cvec file '{}'", cfg.cvec_path);
+      char magic[4] = {};
+      int32_t nb = 0, dim = 0, mr = 0;
+      cf.read(magic, 4);
+      cf.read(reinterpret_cast<char*>(&nb), 4);
+      cf.read(reinterpret_cast<char*>(&dim), 4);
+      cf.read(reinterpret_cast<char*>(&mr), 4);
+      if (!cf || std::memcmp(magic, "NCV1", 4) != 0) fail("mistral5: bad NCV1 cvec header in '{}'", cfg.cvec_path);
+      if (dim != D || dim <= 0) fail("mistral5: cvec dim {} != model dim {}", dim, D);
+      if (nb < 1 || nb > hp.n_layer || mr < 1 || mr > kern::kM5CvecMaxRank) {
+        fail("mistral5: bad cvec block count {} or max rank {}", nb, mr);
+      }
+      cvec_rows.resize(static_cast<size_t>(nb));
+      int active = 0;
+      for (int b = 0; b < nb; ++b) {
+        int32_t rk = 0;
+        cf.read(reinterpret_cast<char*>(&rk), 4);
+        if (!cf || rk < 0 || rk > mr) fail("mistral5: bad cvec rank {} at block {}", rk, b);
+        if (rk == 0) continue;
+        auto& row = cvec_rows[static_cast<size_t>(b)];
+        row.resize(static_cast<size_t>(rk) * (static_cast<size_t>(dim) + 1));
+        cf.read(reinterpret_cast<char*>(row.data()), static_cast<std::streamsize>(row.size() * sizeof(float)));
+        if (!cf) fail("mistral5: truncated cvec file '{}' at block {}", cfg.cvec_path, b);
+        for (int k = 0; k < rk; ++k) row[static_cast<size_t>(k)] *= cfg.cvec_scale;
+        for (float v : row) {
+          if (!std::isfinite(v)) fail("mistral5: non-finite cvec value at block {}", b);
+        }
+        if (b < cfg.cvec_first || b > cfg.cvec_last || cfg.cvec_scale == 0.0f) {
+          row.clear();
+        } else {
+          ++active;
+        }
+      }
+      std::fprintf(stderr, "[mistral5] cvec: loaded '%s' (%d/%d active blocks, max_rank=%d, scale=%.3f, layers=%d..%d)\n",
+                   cfg.cvec_path.c_str(), active, nb, mr, cfg.cvec_scale, cfg.cvec_first,
+                   std::min(nb - 1, cfg.cvec_last));
+    }
 
     const unsigned hw = std::thread::hardware_concurrency();
     load_threads = cfg.load_threads > 0 ? cfg.load_threads : static_cast<int>(std::clamp<unsigned>(hw ? hw : 4, 1, 16));
@@ -2029,6 +2082,8 @@ struct Mistral5Engine::Impl {
       free_dev_mat(lw.dense.ffn_up);
       free_dev_mat(lw.dense.ffn_down);
       free_moe(lw.moe);
+      free_dev(reinterpret_cast<void*&>(lw.d_cvec));
+      lw.cvec_rank = 0;
     }
     free_dev(reinterpret_cast<void*&>(Rk.output_norm));
     free_dev_mat(Rk.lm_head);
@@ -3344,6 +3399,16 @@ struct Mistral5Engine::Impl {
         }
         draft_lm_dyn_v += dyn_cap;
       }
+    }
+
+    // Upload optional NCV1 control-vector rows per layer onto this rank's GPU.
+    for (int l = 0; l < hp.n_layer && l < static_cast<int>(cvec_rows.size()); ++l) {
+      const auto& row = cvec_rows[static_cast<size_t>(l)];
+      if (row.empty()) continue;
+      LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
+      VX_CK_ALLOC(cudaMalloc(&lw.d_cvec, row.size() * sizeof(float)));
+      VX_CK(cudaMemcpy(lw.d_cvec, row.data(), row.size() * sizeof(float), cudaMemcpyHostToDevice));
+      lw.cvec_rank = static_cast<int>(row.size() / static_cast<size_t>(D + 1));
     }
 
     // Optional MTP sidecar dense weights
@@ -7562,12 +7627,30 @@ struct Mistral5Engine::Impl {
       }
 
       // 3. Mixer Wide Residual Writer fused with FFN Reader (or next layer / final readout if FfnKind::None!)
+      bool mixer_cvec_active = false;
       for (int r = 0; r < W; ++r) {
         RankCtx& Rk = ranks[static_cast<size_t>(r)];
         VX_CK(cudaSetDevice(Rk.dev));
         if (prof_on && r == 0) prof_begin();
         const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
-        if (fk == model::FfnKind::DenseReLU2) {
+        if (lw.cvec_rank > 0) {
+          mixer_cvec_active = true;
+          kern::launch_m5_wide_res_write(
+              Rk.d_streams,
+              lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+              lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+              Rk.d_ar_buf, nullptr, R, D, Rk.stream);
+          lw.project_cvec(Rk.d_streams, R, D, Rk.stream);
+          if (fk == model::FfnKind::DenseReLU2) {
+            kern::launch_m5_wide_res_read_rmsnorm(
+                Rk.d_streams, lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+                lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
+          } else if (fk == model::FfnKind::MoE) {
+            kern::launch_m5_wide_res_read_rmsnorm(
+                Rk.d_streams, lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+                lw.moe.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
+          }
+        } else if (fk == model::FfnKind::DenseReLU2) {
           kern::launch_m5_wide_res_write_read_rmsnorm(
               Rk.d_streams,
               lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
@@ -7588,7 +7671,7 @@ struct Mistral5Engine::Impl {
         }
         if (prof_on && r == 0) prof_end(prof.wide_res);
       }
-      if (fk == model::FfnKind::None) {
+      if (fk == model::FfnKind::None && !mixer_cvec_active) {
         if (l + 1 < hp.n_layer) next_attn_ready = true;
         else final_ready = true;
       }
@@ -7604,29 +7687,55 @@ struct Mistral5Engine::Impl {
           if (prof_on && r == 0) prof_end(prof.dense_ffn);
         }
         allreduce_ar_buf(static_cast<int64_t>(R) * D);
+        bool ffn_cvec_active = false;
         for (int r = 0; r < W; ++r) {
           RankCtx& Rk = ranks[static_cast<size_t>(r)];
           VX_CK(cudaSetDevice(Rk.dev));
           if (prof_on && r == 0) prof_begin();
           const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
-          enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
+          if (lw.cvec_rank > 0) {
+            ffn_cvec_active = true;
+            kern::launch_m5_wide_res_write(
+                Rk.d_streams,
+                lw.ffn_wr.ret_w[0], lw.ffn_wr.ret_w[1], lw.ffn_wr.ret_w[2],
+                lw.ffn_wr.write_w[0], lw.ffn_wr.write_w[1], lw.ffn_wr.write_w[2],
+                Rk.d_ar_buf, nullptr, R, D, Rk.stream);
+            lw.project_cvec(Rk.d_streams, R, D, Rk.stream);
+          } else {
+            enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
+          }
           if (prof_on && r == 0) prof_end(prof.wide_res);
         }
-        if (l + 1 < hp.n_layer) next_attn_ready = true;
-        else final_ready = true;
+        if (!ffn_cvec_active) {
+          if (l + 1 < hp.n_layer) next_attn_ready = true;
+          else final_ready = true;
+        }
       } else if (fk == model::FfnKind::MoE) {
         run_latent_moe(R, l, false);
+        bool ffn_cvec_active = false;
         for (int r = 0; r < W; ++r) {
           RankCtx& Rk = ranks[static_cast<size_t>(r)];
           VX_CK(cudaSetDevice(Rk.dev));
           if (prof_on && r == 0) prof_begin();
           const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
           const float* u_sh = Rk.d_ar_buf + static_cast<size_t>(R) * D_lat;
-          enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_u_routed, u_sh, l + 1, R);
+          if (lw.cvec_rank > 0) {
+            ffn_cvec_active = true;
+            kern::launch_m5_wide_res_write(
+                Rk.d_streams,
+                lw.ffn_wr.ret_w[0], lw.ffn_wr.ret_w[1], lw.ffn_wr.ret_w[2],
+                lw.ffn_wr.write_w[0], lw.ffn_wr.write_w[1], lw.ffn_wr.write_w[2],
+                Rk.d_u_routed, u_sh, R, D, Rk.stream);
+            lw.project_cvec(Rk.d_streams, R, D, Rk.stream);
+          } else {
+            enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_u_routed, u_sh, l + 1, R);
+          }
           if (prof_on && r == 0) prof_end(prof.wide_res);
         }
-        if (l + 1 < hp.n_layer) next_attn_ready = true;
-        else final_ready = true;
+        if (!ffn_cvec_active) {
+          if (l + 1 < hp.n_layer) next_attn_ready = true;
+          else final_ready = true;
+        }
       }
 
       if (trace_on) {
@@ -7782,9 +7891,26 @@ struct Mistral5Engine::Impl {
 
           if (prof_on && r == 0) prof_begin();
           if (prev_moe_layer >= 0) {
-            const WideResWeights& pwr = Rk.layers[static_cast<size_t>(prev_moe_layer)].ffn_wr;
+            const LayerWeights& plw = Rk.layers[static_cast<size_t>(prev_moe_layer)];
+            const WideResWeights& pwr = plw.ffn_wr;
             const float* u_sh = Rk.d_ar_buf + static_cast<size_t>(mb) * D_lat;
-            if (fk == model::FfnKind::MoE) {
+            if (plw.cvec_rank > 0) {
+              kern::launch_m5_wide_res_write(
+                  d_s, pwr.ret_w[0], pwr.ret_w[1], pwr.ret_w[2],
+                  pwr.write_w[0], pwr.write_w[1], pwr.write_w[2],
+                  Rk.d_u_routed, u_sh, mb, D, Rk.stream);
+              plw.project_cvec(d_s, mb, D, Rk.stream);
+              if (fk == model::FfnKind::MoE) {
+                kern::launch_m5_wide_res_dual_read_rmsnorm(
+                    d_s, lw.attn_wr.read_w[0], lw.attn_wr.read_w[1], lw.attn_wr.read_w[2], anorm,
+                    lw.sc_read_w[0], lw.sc_read_w[1], lw.sc_read_w[2], lw.moe.sc_norm,
+                    rms_eps, Rk.d_x_mix, Rk.d_x_sc, mb, D, Rk.stream);
+              } else {
+                kern::launch_m5_wide_res_read_rmsnorm(
+                    d_s, lw.attn_wr.read_w[0], lw.attn_wr.read_w[1], lw.attn_wr.read_w[2], anorm,
+                    rms_eps, Rk.d_x_mix, mb, D, Rk.stream);
+              }
+            } else if (fk == model::FfnKind::MoE) {
               kern::launch_m5_wide_res_write_dual_read_rmsnorm(
                   d_s,
                   pwr.ret_w[0], pwr.ret_w[1], pwr.ret_w[2],
@@ -7904,13 +8030,25 @@ struct Mistral5Engine::Impl {
             const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
             float* d_s = Rk.d_streams + static_cast<size_t>(m0) * 3 * D;
             if (prof_on && r == 0) prof_begin();
-            kern::launch_m5_wide_res_write_read_rmsnorm(
-                d_s,
-                lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
-                lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
-                Rk.d_ar_buf, nullptr,
-                lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
-                lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, mb, D, Rk.stream);
+            if (lw.cvec_rank > 0) {
+              kern::launch_m5_wide_res_write(
+                  d_s,
+                  lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+                  lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+                  Rk.d_ar_buf, nullptr, mb, D, Rk.stream);
+              lw.project_cvec(d_s, mb, D, Rk.stream);
+              kern::launch_m5_wide_res_read_rmsnorm(
+                  d_s, lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+                  lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, mb, D, Rk.stream);
+            } else {
+              kern::launch_m5_wide_res_write_read_rmsnorm(
+                  d_s,
+                  lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+                  lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+                  Rk.d_ar_buf, nullptr,
+                  lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+                  lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, mb, D, Rk.stream);
+            }
             if (prof_on && r == 0) prof_end(prof.wide_res);
             if (prof_on && r == 0) prof_begin();
             run_clamped_mlp(Rk, lw.dense.ffn_up, lw.dense.ffn_down, Rk.d_x_ffn, Rk.d_ar_buf, mb, Rk.F_l, false);
@@ -7928,6 +8066,7 @@ struct Mistral5Engine::Impl {
                 lw.ffn_wr.ret_w[0], lw.ffn_wr.ret_w[1], lw.ffn_wr.ret_w[2],
                 lw.ffn_wr.write_w[0], lw.ffn_wr.write_w[1], lw.ffn_wr.write_w[2],
                 Rk.d_ar_buf, nullptr, mb, D, Rk.stream);
+            lw.project_cvec(d_s, mb, D, Rk.stream);
             if (prof_on && r == 0) prof_end(prof.wide_res);
           }
         } else {
@@ -7942,6 +8081,7 @@ struct Mistral5Engine::Impl {
                 lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
                 lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
                 Rk.d_ar_buf, nullptr, mb, D, Rk.stream);
+            lw.project_cvec(d_s, mb, D, Rk.stream);
             if (prof_on && r == 0) prof_end(prof.wide_res);
           }
         }
@@ -7963,7 +8103,8 @@ struct Mistral5Engine::Impl {
         for (int r = 0; r < W; ++r) {
           RankCtx& Rk = ranks[static_cast<size_t>(r)];
           VX_CK(cudaSetDevice(Rk.dev));
-          const WideResWeights& pwr = Rk.layers[static_cast<size_t>(prev_moe_layer)].ffn_wr;
+          const LayerWeights& plw = Rk.layers[static_cast<size_t>(prev_moe_layer)];
+          const WideResWeights& pwr = plw.ffn_wr;
           float* d_s = Rk.d_streams + static_cast<size_t>(m0) * 3 * D;
           const float* u_sh = Rk.d_ar_buf + static_cast<size_t>(mb) * D_lat;
           if (prof_on && r == 0) prof_begin();
@@ -7972,6 +8113,7 @@ struct Mistral5Engine::Impl {
               pwr.ret_w[0], pwr.ret_w[1], pwr.ret_w[2],
               pwr.write_w[0], pwr.write_w[1], pwr.write_w[2],
               Rk.d_u_routed, u_sh, mb, D, Rk.stream);
+          plw.project_cvec(d_s, mb, D, Rk.stream);
           if (prof_on && r == 0) prof_end(prof.wide_res);
         }
       }
@@ -8487,6 +8629,14 @@ struct Mistral5Engine::Impl {
               lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
               lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
               R, D, Rk.stream, ll8_use_f16);
+          lw.project_cvec(Rk.d_streams, R, D, Rk.stream);
+        } else if (lw.cvec_rank > 0) {
+          kern::launch_m5_wide_res_write(
+              Rk.d_streams,
+              lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+              lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+              Rk.d_ar_buf, nullptr, R, D, Rk.stream);
+          lw.project_cvec(Rk.d_streams, R, D, Rk.stream);
         } else if (fk == model::FfnKind::DenseReLU2) {
           kern::launch_m5_wide_res_write_read_rmsnorm(
               Rk.d_streams,
@@ -8530,6 +8680,14 @@ struct Mistral5Engine::Impl {
                 lw.ffn_wr.ret_w[0], lw.ffn_wr.ret_w[1], lw.ffn_wr.ret_w[2],
                 lw.ffn_wr.write_w[0], lw.ffn_wr.write_w[1], lw.ffn_wr.write_w[2],
                 R, D, Rk.stream, ll8_use_f16);
+            lw.project_cvec(Rk.d_streams, R, D, Rk.stream);
+          } else if (lw.cvec_rank > 0) {
+            kern::launch_m5_wide_res_write(
+                Rk.d_streams,
+                lw.ffn_wr.ret_w[0], lw.ffn_wr.ret_w[1], lw.ffn_wr.ret_w[2],
+                lw.ffn_wr.write_w[0], lw.ffn_wr.write_w[1], lw.ffn_wr.write_w[2],
+                Rk.d_ar_buf, nullptr, R, D, Rk.stream);
+            lw.project_cvec(Rk.d_streams, R, D, Rk.stream);
           } else {
             enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
             if (l + 1 < hp.n_layer) next_attn_ready = true;
@@ -8543,9 +8701,18 @@ struct Mistral5Engine::Impl {
           }
           enqueue_resident_moe_rank(r, R, l, false, true, sync_id);
           const float* u_sh = Rk.d_ar_buf + static_cast<size_t>(R) * D_lat;
-          enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_u_routed, u_sh, l + 1, R);
-          if (l + 1 < hp.n_layer) next_attn_ready = true;
-          else final_ready = true;
+          if (lw.cvec_rank > 0) {
+            kern::launch_m5_wide_res_write(
+                Rk.d_streams,
+                lw.ffn_wr.ret_w[0], lw.ffn_wr.ret_w[1], lw.ffn_wr.ret_w[2],
+                lw.ffn_wr.write_w[0], lw.ffn_wr.write_w[1], lw.ffn_wr.write_w[2],
+                Rk.d_u_routed, u_sh, R, D, Rk.stream);
+            lw.project_cvec(Rk.d_streams, R, D, Rk.stream);
+          } else {
+            enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_u_routed, u_sh, l + 1, R);
+            if (l + 1 < hp.n_layer) next_attn_ready = true;
+            else final_ready = true;
+          }
         }
       }
 

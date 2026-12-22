@@ -113,7 +113,7 @@ const std::set<std::string> kMainValueOpts = {
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
     "stages", "split", "parallel", "draft", "draft-depth", "drafter", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
-    "lang-guard", "lang-profile"};
+    "lang-guard", "lang-profile", "cvec", "cvec-scale", "cvec-layers"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
   Args a;
