@@ -103,6 +103,23 @@ inline bool parse_cli_draft_allowed(bool no_drafter_flag, std::optional<std::str
   return !no_drafter_flag && (!d.has_value() || *d != 0);
 }
 
+// Canonical tri-state --kv-ram / VX_KV_RAM resolver shared across Qwen, Mistral 5, and Gemma 4.
+// Explicit CLI flag always takes precedence over VX_KV_RAM (e.g. --kv-ram=0 overrides VX_KV_RAM=1,
+// --kv-ram=auto overrides VX_KV_RAM=0/1, and --kv-ram / --kv-ram=1 overrides VX_KV_RAM=0).
+inline KvRamPolicy resolve_cli_kv_ram(const std::map<std::string, std::string>& opt) {
+  auto parse_strict = [](std::string_view raw, const char* src) -> KvRamPolicy {
+    if (const auto parsed = try_parse_kv_ram_policy(raw)) return *parsed;
+    fail("{}: expected auto, 0/off/false, or 1/on/true (got '{}')", src, std::string(raw));
+  };
+  if (auto it = opt.find("kv-ram"); it != opt.end()) {
+    return parse_strict(it->second, "--kv-ram");
+  }
+  if (const auto env_v = platform::env_utf8("VX_KV_RAM"); env_v && !env_v->empty()) {
+    return parse_strict(*env_v, "VX_KV_RAM");
+  }
+  return KvRamPolicy::Auto;
+}
+
 // Normalize --parallel option to determine whether explicit TP+EP sharding applies for multi-card plans.
 inline bool resolve_cli_parallel_is_tp_ep(std::string_view parallel_opt, size_t n_cards) {
   if (n_cards < 2 || parallel_opt.empty()) return false;
@@ -534,13 +551,7 @@ inline void validate_gemma4_cli_opts(const std::map<std::string, std::string>& o
     auto it = opts.find(k);
     return it == opts.end() ? nullptr : &it->second;
   };
-  if (const auto* mm = find_opt("mmproj")) {
-    if (!is_disabled_tok(*mm)) {
-      fail("gemma4: --mmproj '{}' is not yet supported on gemma4 MoE models (text-only MoE engine)", *mm);
-    }
-  } else if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !is_disabled_tok(*env_mm)) {
-    fail("gemma4: VX_MMPROJ='{}' is not yet supported on gemma4 MoE models (text-only MoE engine)", *env_mm);
-  }
+  // Remove mmproj block on Gemma 4: Gemma 4 27L SigLIP Vision (--mmproj / VX_MMPROJ / embedded v.*) is natively supported!
   if (const auto* lr = find_opt("lora")) {
     if (!is_disabled_tok(*lr)) {
       fail("gemma4: --lora '{}' is not yet supported by the gemma4 backend", *lr);
@@ -553,11 +564,37 @@ inline void validate_gemma4_cli_opts(const std::map<std::string, std::string>& o
     if (m != spec::LangGuardMode::Off) {
       fail("gemma4: --lang-guard '{}' is not yet supported by the gemma4 backend", *lg);
     }
+  } else if (const auto env_lg = platform::env_utf8("VX_LANG_GUARD"); env_lg && !trim_sv(*env_lg).empty()) {
+    spec::LangGuardMode m = spec::LangGuardMode::Off;
+    spec::LangGuardProfile p = spec::LangGuardProfile::KoEn;
+    spec::parse_lang_guard_spec(trim_sv(*env_lg), {}, m, p);
+    if (m != spec::LangGuardMode::Off) {
+      fail("gemma4: VX_LANG_GUARD='{}' is not yet supported by the gemma4 backend", *env_lg);
+    }
+  }
+  if (const auto* lp = find_opt("lang-profile")) {
+    if (!is_disabled_tok(*lp)) {
+      fail("gemma4: --lang-profile '{}' is not yet supported by the gemma4 backend", *lp);
+    }
+  } else if (const auto env_lp = platform::env_utf8("VX_LANG_PROFILE"); env_lp && !is_disabled_tok(*env_lp)) {
+    fail("gemma4: VX_LANG_PROFILE='{}' is not yet supported by the gemma4 backend", *env_lp);
+  }
+  if (const auto* bm = find_opt("ban-mask")) {
+    if (!is_disabled_tok(*bm)) {
+      fail("gemma4: --ban-mask '{}' is not yet supported by the gemma4 backend", *bm);
+    }
+  } else if (const auto env_bm = platform::env_utf8("VX_BAN_MASK"); env_bm && !is_disabled_tok(*env_bm)) {
+    fail("gemma4: VX_BAN_MASK='{}' is not yet supported by the gemma4 backend", *env_bm);
   }
   if (const auto* kp = find_opt("ko-en-penalty")) {
     const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*kp), /*auto_default_on=*/false);
     if (parsed.enabled) {
       fail("gemma4: --ko-en-penalty '{}' is not yet supported by the gemma4 backend", *kp);
+    }
+  } else if (const auto env_kp = platform::env_utf8("VX_KO_EN_PENALTY"); env_kp && !trim_sv(*env_kp).empty()) {
+    const spec::KoEnPenaltyConfig parsed = spec::parse_ko_en_penalty_opt(trim_sv(*env_kp), /*auto_default_on=*/false);
+    if (parsed.enabled) {
+      fail("gemma4: VX_KO_EN_PENALTY='{}' is not yet supported by the gemma4 backend", *env_kp);
     }
   }
   if (const auto* dr = find_opt("draft")) (void)parse_cli_draft_nodes(*dr);

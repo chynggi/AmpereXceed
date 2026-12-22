@@ -19,6 +19,7 @@
 #include "core/ggml_types.h"
 #include "gpu/arch_policy.cuh"
 #include "gpu/cublas_loader.h"
+#include "kern/deq.cuh"
 #include "kern/kcommon.cuh"
 #include "kern/kv_q4.cuh"
 #include "kern/kv_q8.cuh"
@@ -616,6 +617,249 @@ __global__ void __launch_bounds__(256) m5_argmax_pairs_stage2_kernel(
     max_val_out[r] = fv;
     argmax_out[r] = (fi == INT_MAX) ? -1 : fi;
   }
+}
+
+// Universal GGML GEMV + dual-output split2 (exact deq32<T>, up to 8 rows per tile, deterministic warp butterfly).
+// Used as fallback for community GGML quants (Q4_K, Q5_K, Q6_K, Q4_0, IQ4_XS, MXFP4, etc.) outside Q8_0/BF16/F16/F32.
+template <int T>
+__global__ void __launch_bounds__(128) m5_gemv_ggml_kernel(
+    const uint8_t* __restrict__ W, size_t row_bytes,
+    const float* __restrict__ X,
+    float* __restrict__ Y1, int ld_y1, float* __restrict__ Y2, int ld_y2, int split_m,
+    int R, int M, int K, int ld_x, bool add_to_y) {
+  constexpr int GPB = vx::kern::Fmt<T>::BE / 32;
+  constexpr int BB = vx::kern::Fmt<T>::BB;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int o = static_cast<int>(blockIdx.x) * 4 + warp;
+  if (o >= M) return;
+
+  const uint8_t* wrow = W + static_cast<size_t>(o) * row_bytes;
+  const int G = K >> 5;
+
+  for (int r0 = 0; r0 < R; r0 += 8) {
+    const int n = (R - r0 < 8) ? (R - r0) : 8;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int g = lane; g < G; g += 32) {
+      float wv[32];
+      vx::kern::deq32<T>(wrow + static_cast<size_t>(g / GPB) * BB, g % GPB, wv);
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        if (r >= n) break;
+        const float4* xp = reinterpret_cast<const float4*>(
+            X + static_cast<size_t>(r0 + r) * ld_x + static_cast<size_t>(g) * 32);
+        float t = acc[r];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const float4 xv = __ldg(xp + k);
+          t = fmaf(wv[4 * k], xv.x, t);
+          t = fmaf(wv[4 * k + 1], xv.y, t);
+          t = fmaf(wv[4 * k + 2], xv.z, t);
+          t = fmaf(wv[4 * k + 3], xv.w, t);
+        }
+        acc[r] = t;
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      if (r >= n) break;
+      const float sum = m5_warp_sum(acc[r]);
+      if (lane == 0) {
+        float* dst = (Y2 != nullptr && o >= split_m)
+                         ? (Y2 + static_cast<size_t>(r0 + r) * ld_y2 + (o - split_m))
+                         : (Y1 + static_cast<size_t>(r0 + r) * ld_y1 + o);
+        *dst = add_to_y ? (*dst + sum) : sum;
+      }
+    }
+  }
+}
+
+template <int T>
+__global__ void __launch_bounds__(128) m5_deq_ggml_to_f16_kernel(
+    const uint8_t* __restrict__ W, size_t row_bytes,
+    int m0, int mb, int K, __half* __restrict__ dst_f16) {
+  constexpr int GPB = vx::kern::Fmt<T>::BE / 32;
+  constexpr int BB = vx::kern::Fmt<T>::BB;
+  const int G = K >> 5;
+  const int total_groups = mb * G;
+  const int idx = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+  if (idx >= total_groups) return;
+  const int mr = idx / G;
+  const int g = idx - mr * G;
+  const uint8_t* wrow = W + static_cast<size_t>(m0 + mr) * row_bytes;
+  float wv[32];
+  vx::kern::deq32<T>(wrow + static_cast<size_t>(g / GPB) * BB, g % GPB, wv);
+  __half2* out2 = reinterpret_cast<__half2*>(dst_f16 + static_cast<size_t>(mr) * K + static_cast<size_t>(g) * 32);
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    out2[k] = __floats2half2_rn(wv[2 * k], wv[2 * k + 1]);
+  }
+}
+
+// Universal GGML grouped routed-expert Up / Down kernel (exact deq32<T>, supports all community GGUF quants).
+template <int T, bool IsDown, bool AtomicOut>
+__global__ void __launch_bounds__(128) m5_std_moe_ggml_kernel(
+    const uint64_t* __restrict__ ptrs, const int* __restrict__ starts,
+    const int* __restrict__ cell_row, const float* __restrict__ cell_w,
+    const float* __restrict__ x_f32, float* __restrict__ out,
+    int ng_max, int K, int M, size_t row_bytes, const int* __restrict__ d_counts) {
+  constexpr int GPB = vx::kern::Fmt<T>::BE / 32;
+  constexpr int BB = vx::kern::Fmt<T>::BB;
+  constexpr int kGrpNc = 4;
+
+  const int ng = d_counts ? d_counts[0] : ng_max;
+  const int g = static_cast<int>(blockIdx.y);
+  if (g >= ng) return;
+
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int o = static_cast<int>(blockIdx.x) * 4 + warp;
+  if (o >= M) return;
+
+  const int c0 = starts[g];
+  const int c1 = starts[g + 1];
+  const uint8_t* wrow = reinterpret_cast<const uint8_t*>(ptrs[g]) + static_cast<size_t>(o) * row_bytes;
+  const int G = K >> 5;
+
+  for (int ec = c0; ec < c1; ec += kGrpNc) {
+    const int nc = min(kGrpNc, c1 - ec);
+    float acc[kGrpNc] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int grp = lane; grp < G; grp += 32) {
+      float wv[32];
+      vx::kern::deq32<T>(wrow + static_cast<size_t>(grp / GPB) * BB, grp % GPB, wv);
+#pragma unroll
+      for (int c = 0; c < kGrpNc; ++c) {
+        if (c >= nc) break;
+        const int ar = IsDown ? (ec + c) : cell_row[ec + c];
+        const float4* xp = reinterpret_cast<const float4*>(
+            x_f32 + static_cast<size_t>(ar) * K + static_cast<size_t>(grp) * 32);
+        float t = acc[c];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          const float4 xv = __ldg(xp + k);
+          t = fmaf(wv[4 * k], xv.x, t);
+          t = fmaf(wv[4 * k + 1], xv.y, t);
+          t = fmaf(wv[4 * k + 2], xv.z, t);
+          t = fmaf(wv[4 * k + 3], xv.w, t);
+        }
+        acc[c] = t;
+      }
+    }
+#pragma unroll
+    for (int c = 0; c < kGrpNc; ++c) {
+      if (c >= nc) break;
+      const float sum = m5_warp_sum(acc[c]);
+      if (lane == 0) {
+        if constexpr (!IsDown) {
+          out[static_cast<size_t>(ec + c) * M + o] = sum;
+        } else {
+          const float val = sum * cell_w[ec + c];
+          if constexpr (AtomicOut) {
+            atomicAdd(&out[static_cast<size_t>(cell_row[ec + c]) * M + o], val);
+          } else {
+            out[static_cast<size_t>(ec + c) * M + o] = val;
+          }
+        }
+      }
+    }
+  }
+}
+
+#define M5_DISPATCH_GGML_EXTRA(WTYPE, FN, ...)                                    \
+  do {                                                                            \
+    switch (static_cast<int>(WTYPE)) {                                            \
+      case vx::kern::T_Q4_0:       FN<vx::kern::T_Q4_0>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q4_1:       FN<vx::kern::T_Q4_1>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q5_0:       FN<vx::kern::T_Q5_0>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q5_1:       FN<vx::kern::T_Q5_1>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q8_1:       FN<vx::kern::T_Q8_1>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q2_K:       FN<vx::kern::T_Q2_K>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q3_K:       FN<vx::kern::T_Q3_K>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q4_K:       FN<vx::kern::T_Q4_K>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q5_K:       FN<vx::kern::T_Q5_K>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q6_K:       FN<vx::kern::T_Q6_K>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q8_K:       FN<vx::kern::T_Q8_K>(__VA_ARGS__); break;      \
+      case vx::kern::T_IQ1_S:      FN<vx::kern::T_IQ1_S>(__VA_ARGS__); break;     \
+      case vx::kern::T_IQ1_M:      FN<vx::kern::T_IQ1_M>(__VA_ARGS__); break;     \
+      case vx::kern::T_IQ2_XXS:    FN<vx::kern::T_IQ2_XXS>(__VA_ARGS__); break;   \
+      case vx::kern::T_IQ2_XS:     FN<vx::kern::T_IQ2_XS>(__VA_ARGS__); break;    \
+      case vx::kern::T_IQ2_S:      FN<vx::kern::T_IQ2_S>(__VA_ARGS__); break;     \
+      case vx::kern::T_IQ3_XXS:    FN<vx::kern::T_IQ3_XXS>(__VA_ARGS__); break;   \
+      case vx::kern::T_IQ3_S:      FN<vx::kern::T_IQ3_S>(__VA_ARGS__); break;     \
+      case vx::kern::T_IQ4_NL:     FN<vx::kern::T_IQ4_NL>(__VA_ARGS__); break;    \
+      case vx::kern::T_IQ4_XS:     FN<vx::kern::T_IQ4_XS>(__VA_ARGS__); break;    \
+      case vx::kern::T_TQ1_0:      FN<vx::kern::T_TQ1_0>(__VA_ARGS__); break;     \
+      case vx::kern::T_TQ2_0:      FN<vx::kern::T_TQ2_0>(__VA_ARGS__); break;     \
+      case vx::kern::T_MXFP4:      FN<vx::kern::T_MXFP4>(__VA_ARGS__); break;     \
+      case vx::kern::T_GGML_NVFP4: FN<vx::kern::T_GGML_NVFP4>(__VA_ARGS__); break;\
+      case vx::kern::T_Q1_0:       FN<vx::kern::T_Q1_0>(__VA_ARGS__); break;      \
+      case vx::kern::T_Q2_0:       FN<vx::kern::T_Q2_0>(__VA_ARGS__); break;      \
+      default:                                                                    \
+        fail("mistral5: unsupported GGML weight type {} ({})",                    \
+             ggml_type_name(static_cast<uint32_t>(WTYPE)), static_cast<uint32_t>(WTYPE)); \
+    }                                                                             \
+  } while (0)
+
+template <int T>
+static void call_m5_gemv_ggml(const uint8_t* W, size_t rb, const float* X,
+                              float* Y1, int ld_y1, float* Y2, int ld_y2, int split_m,
+                              int R, int M, int K, int ld_x, bool add_to_y, cudaStream_t s) {
+  if ((K % vx::kern::Fmt<T>::BE) != 0) {
+    fail("mistral5: K={} not divisible by GGML block size {} for type {}", K, vx::kern::Fmt<T>::BE, T);
+  }
+  const int gx = (M + 3) >> 2;
+  m5_gemv_ggml_kernel<T><<<gx, 128, 0, s>>>(W, rb, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y);
+}
+
+template <int T>
+static void call_m5_deq_ggml_f16(const uint8_t* W, size_t rb, int m0, int mb, int K,
+                                 __half* dst, cudaStream_t s) {
+  if ((K % vx::kern::Fmt<T>::BE) != 0) {
+    fail("mistral5: K={} not divisible by GGML block size {} for type {}", K, vx::kern::Fmt<T>::BE, T);
+  }
+  const int total_groups = mb * (K >> 5);
+  m5_deq_ggml_to_f16_kernel<T><<<(total_groups + 127) >> 7, 128, 0, s>>>(W, rb, m0, mb, K, dst);
+}
+
+template <int T>
+static void call_m5_std_moe_ggml_up(int ng_max, int K, int M, size_t rb,
+                                    const uint64_t* ptrs, const int* starts,
+                                    const int* cell_row, const float* x_f32, float* out,
+                                    const int* d_counts, cudaStream_t s) {
+  if ((K % vx::kern::Fmt<T>::BE) != 0) {
+    fail("mistral5: MoE Up K={} not divisible by GGML block size {} for type {}", K, vx::kern::Fmt<T>::BE, T);
+  }
+  const dim3 grid(static_cast<unsigned>((M + 3) >> 2), static_cast<unsigned>(ng_max));
+  m5_std_moe_ggml_kernel<T, false, false><<<grid, 128, 0, s>>>(
+      ptrs, starts, cell_row, nullptr, x_f32, out, ng_max, K, M, rb, d_counts);
+}
+
+template <int T>
+static void call_m5_std_moe_ggml_down_atomic(int ng_max, int K, int M, size_t rb,
+                                             const uint64_t* ptrs, const int* starts,
+                                             const int* cell_row, const float* cell_w,
+                                             const float* x_f32, float* out,
+                                             const int* d_counts, cudaStream_t s) {
+  if ((K % vx::kern::Fmt<T>::BE) != 0) {
+    fail("mistral5: MoE Down K={} not divisible by GGML block size {} for type {}", K, vx::kern::Fmt<T>::BE, T);
+  }
+  const dim3 grid(static_cast<unsigned>((M + 3) >> 2), static_cast<unsigned>(ng_max));
+  m5_std_moe_ggml_kernel<T, true, true><<<grid, 128, 0, s>>>(
+      ptrs, starts, cell_row, cell_w, x_f32, out, ng_max, K, M, rb, d_counts);
+}
+
+template <int T>
+static void call_m5_std_moe_ggml_down_cells(int ng_max, int K, int M, size_t rb,
+                                            const uint64_t* ptrs, const int* starts,
+                                            const int* cell_row, const float* cell_w,
+                                            const float* x_f32, float* out,
+                                            const int* d_counts, cudaStream_t s) {
+  if ((K % vx::kern::Fmt<T>::BE) != 0) {
+    fail("mistral5: MoE Down K={} not divisible by GGML block size {} for type {}", K, vx::kern::Fmt<T>::BE, T);
+  }
+  const dim3 grid(static_cast<unsigned>((M + 3) >> 2), static_cast<unsigned>(ng_max));
+  m5_std_moe_ggml_kernel<T, true, false><<<grid, 128, 0, s>>>(
+      ptrs, starts, cell_row, cell_w, x_f32, out, ng_max, K, M, rb, d_counts);
 }
 
 // Grouped standard GGUF (Q8_0, MXFP4, BF16, F16, F32) routed-expert Up / Down kernel (8 warps/CTA, 4 cells/pass).
@@ -5371,17 +5615,68 @@ void cublas_destroy(CublasCtx& ctx) {
   ctx = {};
 }
 
+bool is_supported_m5_ggml_type(uint32_t w_type) {
+  switch (static_cast<int>(w_type)) {
+    case vx::kern::T_F32:
+    case vx::kern::T_F16:
+    case vx::kern::T_BF16:
+    case vx::kern::T_Q8_0:
+    case vx::kern::T_Q4_0:
+    case vx::kern::T_Q4_1:
+    case vx::kern::T_Q5_0:
+    case vx::kern::T_Q5_1:
+    case vx::kern::T_Q8_1:
+    case vx::kern::T_Q2_K:
+    case vx::kern::T_Q3_K:
+    case vx::kern::T_Q4_K:
+    case vx::kern::T_Q5_K:
+    case vx::kern::T_Q6_K:
+    case vx::kern::T_Q8_K:
+    case vx::kern::T_IQ1_S:
+    case vx::kern::T_IQ1_M:
+    case vx::kern::T_IQ2_XXS:
+    case vx::kern::T_IQ2_XS:
+    case vx::kern::T_IQ2_S:
+    case vx::kern::T_IQ3_XXS:
+    case vx::kern::T_IQ3_S:
+    case vx::kern::T_IQ4_NL:
+    case vx::kern::T_IQ4_XS:
+    case vx::kern::T_TQ1_0:
+    case vx::kern::T_TQ2_0:
+    case vx::kern::T_MXFP4:
+    case vx::kern::T_GGML_NVFP4:
+    case vx::kern::T_Q1_0:
+    case vx::kern::T_Q2_0:
+      return true;
+    default:
+      return false;
+  }
+}
+
 static bool is_supported_m5_linear_type(uint32_t w_type) {
-  return w_type == static_cast<uint32_t>(GgmlType::Q8_0) ||
-         w_type == static_cast<uint32_t>(GgmlType::F16) ||
-         w_type == static_cast<uint32_t>(GgmlType::BF16) ||
-         w_type == static_cast<uint32_t>(GgmlType::F32);
+  return is_supported_m5_ggml_type(w_type);
 }
 
 static void require_m5_linear_type(uint32_t w_type) {
   if (!is_supported_m5_linear_type(w_type)) {
     fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);
   }
+}
+
+static size_t m5_row_bytes_for_type(uint32_t w_type, int K) {
+  if (w_type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+    return static_cast<size_t>(K >> 5) * 34ULL;
+  }
+  if (w_type == static_cast<uint32_t>(GgmlType::F32)) {
+    return static_cast<size_t>(K) * 4ULL;
+  }
+  if (w_type == static_cast<uint32_t>(GgmlType::F16) ||
+      w_type == static_cast<uint32_t>(GgmlType::BF16)) {
+    return static_cast<size_t>(K) * 2ULL;
+  }
+  const auto rb = ggml_tensor_bytes(w_type, static_cast<uint64_t>(K));
+  if (rb && *rb > 0) return static_cast<size_t>(*rb);
+  fail("mistral5: unsupported linear weight type {} ({}) for K={}", ggml_type_name(w_type), w_type, K);
 }
 
 static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float* X, float* Y,
@@ -5408,9 +5703,7 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
   }
   // Never capture resizable 16-bit dequant scratch (w_f16/x_f16) into a CUDA graph (prevents UAF on prefill resize).
   if (is_capturing) return false;
-  if (w_type != static_cast<uint32_t>(GgmlType::Q8_0) &&
-      w_type != static_cast<uint32_t>(GgmlType::BF16) &&
-      w_type != static_cast<uint32_t>(GgmlType::F16)) {
+  if (!is_supported_m5_ggml_type(w_type)) {
     return false;
   }
 
@@ -5486,11 +5779,18 @@ static bool try_cublas_linear(CublasCtx* cb, uint32_t w_type, const void* W, con
   }
 
   m5_x_f32_to_f16_kernel<<<gx, 256, 0, s>>>(X, R, K, ld_x, cb->x_f16);
+  const bool is_q8 = (w_type == static_cast<uint32_t>(GgmlType::Q8_0));
+  const size_t rb = is_q8 ? 0ULL : m5_row_bytes_for_type(w_type, K);
   for (int m0 = 0; m0 < M; m0 += kMTile) {
     const int mb = std::min(kMTile, M - m0);
-    const int64_t blks = static_cast<int64_t>(mb) * (K >> 5);
-    const int gw = static_cast<int>(std::min<int64_t>((blks + 255) >> 8, 65535));
-    m5_deq_q8_0_to_f16_kernel<<<gw, 256, 0, s>>>(static_cast<const uint8_t*>(W), m0, mb, K, cb->w_f16);
+    if (is_q8) {
+      const int64_t blks = static_cast<int64_t>(mb) * (K >> 5);
+      const int gw = static_cast<int>(std::min<int64_t>((blks + 255) >> 8, 65535));
+      m5_deq_q8_0_to_f16_kernel<<<gw, 256, 0, s>>>(static_cast<const uint8_t*>(W), m0, mb, K, cb->w_f16);
+    } else {
+      M5_DISPATCH_GGML_EXTRA(w_type, call_m5_deq_ggml_f16,
+                             static_cast<const uint8_t*>(W), rb, m0, mb, K, cb->w_f16, s);
+    }
     const int st = g_cb_api.gemm_ex_fn(
         cb->handle, M5CublasApi::OP_T, M5CublasApi::OP_N,
         mb, R, K, &alpha,
@@ -5574,20 +5874,6 @@ static void launch_gemv_float_t(const void* W, const float* X,
   } else {
     launch_gemv_float_r<T, 4>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, add_to_y, fixed_ks, s);
   }
-}
-
-static size_t m5_row_bytes_for_type(uint32_t w_type, int K) {
-  if (w_type == static_cast<uint32_t>(GgmlType::Q8_0)) {
-    return static_cast<size_t>(K >> 5) * 34ULL;
-  }
-  if (w_type == static_cast<uint32_t>(GgmlType::F32)) {
-    return static_cast<size_t>(K) * 4ULL;
-  }
-  if (w_type == static_cast<uint32_t>(GgmlType::F16) ||
-      w_type == static_cast<uint32_t>(GgmlType::BF16)) {
-    return static_cast<size_t>(K) * 2ULL;
-  }
-  fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);
 }
 
 static bool m5_use_q8_imma() {
@@ -5682,7 +5968,10 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
   } else if (w_type == static_cast<uint32_t>(GgmlType::BF16)) {
     launch_gemv_float_t<30>(W, X, Y, ld_y, nullptr, 0, M, R, M, K, ld_x, add_to_y, det, s);
   } else {
-    fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);
+    const size_t rb = m5_row_bytes_for_type(w_type, K);
+    M5_DISPATCH_GGML_EXTRA(w_type, call_m5_gemv_ggml,
+                           static_cast<const uint8_t*>(W), rb, X, Y, ld_y, nullptr, 0, M,
+                           R, M, K, ld_x, add_to_y, s);
   }
 }
 
@@ -5742,7 +6031,10 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
     launch_gemv_float_t<30>(W, X, Y1, ld_y1, Y2, ld_y2, split_m, R, M, K, ld_x, false, det, s);
     return;
   }
-  fail("mistral5: unsupported linear weight type {} ({})", ggml_type_name(w_type), w_type);
+  const size_t rb = m5_row_bytes_for_type(w_type, K);
+  M5_DISPATCH_GGML_EXTRA(w_type, call_m5_gemv_ggml,
+                         static_cast<const uint8_t*>(W), rb, X, Y1, ld_y1, Y2, ld_y2, split_m,
+                         R, M, K, ld_x, false, s);
 }
 
 bool launch_m5_lm_head_q8_0_argmax(const void* W, const float* X, int R, int V_local, int v0, int K,
@@ -6301,7 +6593,17 @@ static void dispatch_m5_std_moe(uint32_t w_type, int ng_max, int K, int M, bool 
         ptrs, starts, cell_row, cell_w, x_f32, nullptr, out, ng_max, K, M, d_counts);
     return;
   }
-  fail("mistral5: unsupported standard routed expert weight type {} ({})", ggml_type_name(w_type), w_type);
+  const size_t rb = m5_row_bytes_for_type(w_type, K);
+  if constexpr (!IsDown) {
+    M5_DISPATCH_GGML_EXTRA(w_type, call_m5_std_moe_ggml_up,
+                           ng_max, K, M, rb, ptrs, starts, cell_row, x_f32, out, d_counts, s);
+  } else if constexpr (AtomicOut) {
+    M5_DISPATCH_GGML_EXTRA(w_type, call_m5_std_moe_ggml_down_atomic,
+                           ng_max, K, M, rb, ptrs, starts, cell_row, cell_w, x_f32, out, d_counts, s);
+  } else {
+    M5_DISPATCH_GGML_EXTRA(w_type, call_m5_std_moe_ggml_down_cells,
+                           ng_max, K, M, rb, ptrs, starts, cell_row, cell_w, x_f32, out, d_counts, s);
+  }
 }
 
 void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_mode,
@@ -7892,6 +8194,90 @@ int run_synthetic_kcheck(int dev) {
 
     cudaFree(d_ep); cudaFree(d_src0); cudaFree(d_st);
     cudaFreeHost(h_ring);
+  }
+
+  // Test 8: Universal GGML quant linear GEMV + split2 + routed MoE (Q4_0) vs CPU exact reference!
+  {
+    const int R_q = 3, M_q = 64, K_q = 256;
+    const uint32_t q4_t = static_cast<uint32_t>(GgmlType::Q4_0);
+    const int nb = K_q / 32;
+    std::vector<uint8_t> h_wq4(static_cast<size_t>(M_q) * nb * 18, 0);
+    std::vector<float> h_wf(static_cast<size_t>(M_q) * K_q, 0.0f);
+    std::vector<float> h_xq(static_cast<size_t>(R_q) * K_q, 0.0f);
+    uint32_t qrng = 0x94012345u;
+    for (auto& v : h_xq) v = lcg(qrng);
+    for (int o = 0; o < M_q; ++o) {
+      for (int b = 0; b < nb; ++b) {
+        uint8_t* blk = h_wq4.data() + (static_cast<size_t>(o) * nb + b) * 18;
+        const float d = 0.05f + 0.05f * std::fabs(lcg(qrng));
+        const __half dh = __float2half_rn(d);
+        const float df = __half2float(dh);
+        std::memcpy(blk, &dh, 2);
+        for (int j = 0; j < 16; ++j) {
+          const int q0 = static_cast<int>((qrng >> 4) & 15u);
+          qrng = qrng * 1664525u + 1013904223u;
+          const int q1 = static_cast<int>((qrng >> 4) & 15u);
+          qrng = qrng * 1664525u + 1013904223u;
+          blk[2 + j] = static_cast<uint8_t>((q1 << 4) | q0);
+          h_wf[static_cast<size_t>(o) * K_q + b * 32 + j] = static_cast<float>(q0 - 8) * df;
+          h_wf[static_cast<size_t>(o) * K_q + b * 32 + j + 16] = static_cast<float>(q1 - 8) * df;
+        }
+      }
+    }
+    uint8_t* d_wq4 = nullptr;
+    float *d_xq = nullptr, *d_yq = nullptr, *d_y1 = nullptr, *d_y2 = nullptr, *d_zm = nullptr;
+    uint64_t* d_ptrs = nullptr;
+    int *d_st = nullptr, *d_cr = nullptr;
+    float* d_cw = nullptr;
+    VX_CK(cudaMalloc(&d_wq4, h_wq4.size()));
+    VX_CK(cudaMalloc(&d_xq, h_xq.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_yq, static_cast<size_t>(R_q) * M_q * sizeof(float)));
+    VX_CK(cudaMalloc(&d_y1, static_cast<size_t>(R_q) * (M_q / 2) * sizeof(float)));
+    VX_CK(cudaMalloc(&d_y2, static_cast<size_t>(R_q) * (M_q / 2) * sizeof(float)));
+    VX_CK(cudaMalloc(&d_zm, static_cast<size_t>(R_q) * M_q * sizeof(float)));
+    VX_CK(cudaMalloc(&d_ptrs, sizeof(uint64_t)));
+    VX_CK(cudaMalloc(&d_st, 2 * sizeof(int)));
+    VX_CK(cudaMalloc(&d_cr, static_cast<size_t>(R_q) * sizeof(int)));
+    VX_CK(cudaMalloc(&d_cw, static_cast<size_t>(R_q) * sizeof(float)));
+    VX_CK(cudaMemcpyAsync(d_wq4, h_wq4.data(), h_wq4.size(), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_xq, h_xq.data(), h_xq.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    const uint64_t p_addr = reinterpret_cast<uint64_t>(d_wq4);
+    const int h_st[2] = {0, R_q};
+    const int h_cr[3] = {0, 1, 2};
+    const float h_cw[3] = {0.5f, 0.25f, 0.75f};
+    VX_CK(cudaMemcpyAsync(d_ptrs, &p_addr, sizeof(uint64_t), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_st, h_st, sizeof(h_st), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_cr, h_cr, sizeof(h_cr), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_cw, h_cw, sizeof(h_cw), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemsetAsync(d_zm, 0, static_cast<size_t>(R_q) * M_q * sizeof(float), s));
+
+    launch_m5_linear(nullptr, q4_t, d_wq4, d_xq, d_yq, R_q, M_q, K_q, K_q, M_q, false, false, true, nullptr, s);
+    launch_m5_linear_split2(nullptr, q4_t, d_wq4, d_xq, d_y1, M_q / 2, d_y2, M_q / 2,
+                            R_q, M_q / 2, M_q, K_q, K_q, false, true, nullptr, s);
+    launch_m5_moe_std_down(q4_t, 1, K_q, M_q, false, true, d_ptrs, d_st, d_cr, d_cw, d_xq, nullptr, d_zm, s, nullptr);
+
+    std::vector<float> o_yq(static_cast<size_t>(R_q) * M_q), o_y1(static_cast<size_t>(R_q) * (M_q / 2)),
+        o_y2(static_cast<size_t>(R_q) * (M_q / 2)), o_zm(static_cast<size_t>(R_q) * M_q);
+    VX_CK(cudaMemcpyAsync(o_yq.data(), d_yq, o_yq.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaMemcpyAsync(o_y1.data(), d_y1, o_y1.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaMemcpyAsync(o_y2.data(), d_y2, o_y2.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaMemcpyAsync(o_zm.data(), d_zm, o_zm.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaStreamSynchronize(s));
+
+    double ma_q = 0.0;
+    for (int r = 0; r < R_q; ++r) {
+      for (int o = 0; o < M_q; ++o) {
+        double ref = 0.0;
+        for (int k = 0; k < K_q; ++k) ref += static_cast<double>(h_xq[r * K_q + k]) * static_cast<double>(h_wf[o * K_q + k]);
+        const float ysp = (o < M_q / 2) ? o_y1[r * (M_q / 2) + o] : o_y2[r * (M_q / 2) + (o - M_q / 2)];
+        ma_q = std::max(ma_q, std::fabs(o_yq[r * M_q + o] - ref));
+        ma_q = std::max(ma_q, std::fabs(ysp - ref));
+        ma_q = std::max(ma_q, std::fabs(o_zm[r * M_q + o] - ref * h_cw[r]));
+      }
+    }
+    check_report("Universal GGML Q4_0 linear/split2/MoE vs CPU", ma_q < 1e-4, ma_q, 0.0);
+    cudaFree(d_wq4); cudaFree(d_xq); cudaFree(d_yq); cudaFree(d_y1); cudaFree(d_y2); cudaFree(d_zm);
+    cudaFree(d_ptrs); cudaFree(d_st); cudaFree(d_cr); cudaFree(d_cw);
   }
 
   cudaStreamDestroy(s);

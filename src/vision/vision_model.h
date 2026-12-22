@@ -20,6 +20,7 @@
 namespace vx::vision {
 
 struct VisionConfig {
+  VisionArch vision_arch = VisionArch::Qwen4VL;
   std::string projector_type;
   int n_layer = 27;
   int hidden_size = 1152;
@@ -28,9 +29,16 @@ struct VisionConfig {
   int intermediate_size = 4304;
   int projection_dim = 2048;
   int patch_size = 16;
-  int spatial_merge_size = 2;
-  int num_position_embeddings = 2304;
+  int spatial_merge_size = 2;          // Qwen4: 2 (2x2 merger); Gemma4: pooling_kernel_size (3 = 3x3 avg-pool)
+  int num_position_embeddings = 2304;  // Qwen4: S*S grid; Gemma4: 2 * position_embedding_size
+  int position_embedding_size = 10240; // Gemma4: lookup table size per axis [2, position_embedding_size, H]
+  int default_output_length = 280;     // Gemma4: default max soft tokens (70/140/280/560/1120)
   int default_image_size = 768;
+  float rope_theta = 100.0f;           // Gemma4 2D axial RoPE theta (100.0f)
+  bool standardize = false;            // Gemma4 optional `(h - std_bias) * std_scale` after spatial pool
+  int32_t image_token_id = 258880;     // Gemma4 soft token placeholder id
+  int32_t image_start_token_id = 255999;
+  int32_t image_end_token_id = 258882;
   float image_mean[3] = {0.5f, 0.5f, 0.5f};
   float image_std[3] = {0.5f, 0.5f, 0.5f};
   float ln_eps = 1e-6f;
@@ -115,8 +123,10 @@ class VisionEncoder {
   std::vector<float> post_ln_b_;       // [H] FP32
   std::vector<uint16_t> mm0_w_;        // [merge_dim, merge_dim] FP16
   std::vector<float> mm0_b_;           // [merge_dim] FP32
-  std::vector<uint16_t> mm2_w_;        // [out_dim, merge_dim] FP16
-  std::vector<float> mm2_b_;           // [out_dim] FP32
+  std::vector<uint16_t> mm2_w_;        // [out_dim, merge_dim] (Qwen4) or [out_dim, H] (Gemma4) FP16
+  std::vector<float> mm2_b_;           // [out_dim] FP32 (optional on Gemma4)
+  std::vector<float> std_bias_;        // Gemma4 optional [H] FP32
+  std::vector<float> std_scale_;       // Gemma4 optional [H] FP32
 
   void forward_cpu(const float* patches,
                    const float* pos_emb,
@@ -125,6 +135,16 @@ class VisionEncoder {
                    int n_patches,
                    int n_merged,
                    float* out_embeds) const;
+
+  void forward_cpu_gemma4(const float* patches,
+                          const float* pos_emb,
+                          const float* rope_cos,
+                          const float* rope_sin,
+                          int grid_h,
+                          int grid_w,
+                          int n_patches,
+                          int n_merged,
+                          float* out_embeds) const;
 
   VisionSpan encode_image_impl(const RgbImage& img,
                                const std::string& digest_hex,

@@ -66,6 +66,12 @@ struct DFlashTargetHooks {
   std::function<void(const float* d_h_norm, int R, float* d_logits_out, cudaStream_t s)> lm_head_fn;
 };
 
+struct DFlashSlotSnapshot {
+  int committed = -1;  // >= 0 when valid snapshot captured
+  std::vector<std::vector<uint8_t>> k;
+  std::vector<std::vector<uint8_t>> v;
+};
+
 class Gemma4DFlash {
  public:
   Gemma4DFlash(const gguf::ModelFiles& mf, int device, int max_slots, int max_context,
@@ -80,9 +86,15 @@ class Gemma4DFlash {
   int block_size() const;
   int committed_len(int slot) const;
   void reset_slot(int slot);
+  void invalidate_slot(int slot);
   void truncate_slot(int slot, int new_len);
 
+  // Per-slot DFlash KV snapshot / restore (prevents cross-request KV contamination on prefix/conversation restore!).
+  DFlashSlotSnapshot snapshot_slot(int slot, cudaStream_t s) const;
+  bool restore_slot(const DFlashSlotSnapshot& snap, int dst_slot, cudaStream_t s);
+
   // Ingests `n_tokens` contiguous BF16 tapped hidden states `[n_tokens, n_taps * n_embd]` starting at `start_pos`.
+  // Strictly verifies `committed_len(slot) == start_pos`; on mismatch, invalidates `slot` instead of corrupting KV.
   void ingest_taps(int slot, const uint16_t* d_taps_bf16, int start_pos, int n_tokens, cudaStream_t s);
 
   // Proposes `n_draft` (1 .. block_size - 1) tokens for `slot` rooted at `root_token`.

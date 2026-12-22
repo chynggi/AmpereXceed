@@ -1,10 +1,11 @@
 #pragma once
 // Ampere sm_80/sm_86 native execution engine and serving backend for Gemma 4 MoE (26B-A4B)
-// (GGUF general.architecture = "gemma4" or FITQ 1.0 .fitq + optional DFlash B=16 drafter).
+// (GGUF general.architecture = "gemma4" + optional DFlash B=16 drafter + 27L SigLIP Vision).
 //
 // Host-only header (no CUDA runtime includes) so both CUDA and host-only translation units
 // can include it cleanly on Linux (GCC/Clang) and Windows (MSVC).
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -12,6 +13,7 @@
 
 #include "core/kv_mode.h"
 #include "mistral5/mistral5_engine.h"
+#include "vision/vision_types.h"
 
 namespace vx::gguf {
 class ModelFiles;
@@ -41,7 +43,10 @@ struct Gemma4Config {
   int max_rows = 64;                    // max rows per batched decode/verify window
   int prefill_chunk = 512;              // chunk size for chunked prefill
   bool prefill_chunk_explicit = false;  // true if --chunk was explicitly provided
+  int vision_max_tokens = 0;            // > 0: ensure max_batch & SWA ring fit intact bidirectional image spans
   KvMode kv_mode = KvMode::F16;         // F16 (default), Int8, Q4, K16V8, K8V4, K32V16, or F32
+  bool kv_ram = false;                  // Force zero-copy mapped pinned-RAM KV allocation (auto-rescues on low VRAM if VX_KV_RAM!=0)
+  KvRamPolicy kv_ram_policy = KvRamPolicy::Unset;  // --kv-ram / VX_KV_RAM policy (ForceOff/Auto/ForceOn override VX_KV_RAM)
   double expert_vram_gb = -1.0;         // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;         // VRAM safety margin left free per GPU
   bool vram_margin_explicit = false;
@@ -68,6 +73,7 @@ struct EngineInfo {
   bool offloading = false;
   bool tp_ep = false;
   bool p2p_nvlink = false;
+  int kv_ram_layers = 0;                // number of layers whose KV cache resides in zero-copy mapped pinned host RAM
   double expert_residency = 1.0;
   uint64_t kv_bytes_per_token = 0;
   uint64_t snapshot_bytes = 0;
@@ -109,7 +115,13 @@ class Gemma4Engine {
   void prefill(int slot, const std::vector<int32_t>& tokens, bool want_last_logits,
                std::vector<float>* logits_out, int32_t* argmax_out = nullptr,
                bool want_all_logits = false, std::vector<std::vector<float>>* all_logits_out = nullptr,
-               int chunk_override = 0);
+               int chunk_override = 0,
+               const std::vector<vision::VisionSpan>* vision_spans = nullptr,
+               const std::function<bool()>& cancel_fn = {});
+
+  // Computes an L2-normalized contextual embedding `[n_embd]` from the post-final-RMSNorm hidden state
+  // of the last prompt token (used by `POST /v1/embeddings`).
+  void embed(const std::vector<int32_t>& tokens, std::vector<float>& out_hidden);
 
   void decode_batch(const std::vector<StepRowIn>& rows, StepOut& out);
 

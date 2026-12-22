@@ -55,6 +55,7 @@ struct BackendInfo {
   bool device_sampler = false;     // tree verification walk runs on the device
   bool drafter = false;            // MTP drafter loaded (speculative rows)
   bool snapshots = false;          // snapshot / restore of slot state supported
+  bool snapshots_survive_sleep = false;  // true ONLY if snapshot IDs & host state stay valid across sleep()/wake()
   uint64_t snapshot_bytes = 0;     // bytes one snapshot holds besides KV (GDN state, conv, rings)
   uint64_t kv_bytes_per_token = 0; // KV copied by a restore into another slot, per position
   std::optional<KvMode> kv_mode;   // effective resolved KV precision (after explicit flags / VramBudgetPlan)
@@ -148,6 +149,8 @@ struct PrefillItem {
   bool ko_en_penalty_force = false;     // true when request explicitly forces soft EN penalty regardless of prompt script
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
+  // Optional mid-prefill cancellation hook polled between engine chunks/passes on client disconnect.
+  std::function<bool()> cancel_fn;
 };
 
 // One request's part of a decode window.
@@ -207,6 +210,14 @@ class Backend {
 
   // Optional multimodal vision encoder loaded via --mmproj / VX_MMPROJ / embedded v.* tensors.
   virtual std::shared_ptr<vision::VisionEncoder> vision_encoder() const { return nullptr; }
+
+  // Optional contextual embedding extraction (`POST /v1/embeddings`): fills `out` with an L2-normalized
+  // hidden-state vector `[n_embd]` for `tokens`. Returns true if supported by this backend.
+  virtual bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) {
+    (void)tokens;
+    (void)out;
+    return false;
+  }
 
   // Synchronizes `slot`'s language-guard policy for the full `prompt` and `has_grammar`, and
   // applies the active language-guard mask (if enabled) in place to raw host `logits` before
@@ -284,12 +295,23 @@ class Backend {
   virtual bool wake() { return false; }
   virtual bool sleeping() const { return false; }
 
-  // v0.5.0 M6-B: Runtime LoRA adapters (live GPU scale adjustment / listing)
+  // v0.5.0 M6-B: Runtime LoRA adapters (live GPU scale adjustment / listing / hot-load & unload when idle)
   virtual std::vector<LoraAdapterState> lora_adapters_state() const { return {}; }
   virtual std::string lora_json() const { return "{\"adapters\":[]}"; }
   virtual bool set_lora_scale(const std::string& name_or_idx, float scale) {
     (void)name_or_idx;
     (void)scale;
+    return false;
+  }
+  virtual bool load_lora_adapter(const std::string& path, float scale, std::string& err) {
+    (void)path;
+    (void)scale;
+    err = "runtime LoRA hot-load is not supported by this backend";
+    return false;
+  }
+  virtual bool unload_lora_adapter(const std::string& name_or_idx, std::string& err) {
+    (void)name_or_idx;
+    err = "runtime LoRA hot-unload is not supported by this backend";
     return false;
   }
 
@@ -320,6 +342,11 @@ struct MockConfig {
   int inject_decode_err_min_batch = 0;  // > 0: throw a request error once on the first decode window with >= N items
   std::vector<LoraAdapterState> lora_adapters;  // optional synthetic LoRA adapters for host serving tests
   std::function<bool(const std::string&, float)> lora_scale_hook;  // optional test override for set_lora_scale
+  std::function<bool(const std::string&, float, std::string&)> lora_load_hook;  // optional test override for load_lora_adapter
+  std::function<bool(const std::string&, std::string&)> lora_unload_hook;       // optional test override for unload_lora_adapter
+  std::function<void(int)> decode_wait_hook;  // optional test hook invoked in decode_wait() (e.g. inject DeviceFaultError)
+  uint64_t kv_bytes_per_token = 0;            // optional simulated KV bytes/token for sleep/snapshot tests
+  bool clear_snapshots_on_sleep = false;      // simulate Gemma4/Mistral5 engine teardown on sleep() (resetting snapshot IDs)
   bool exact_prompt_reuse_only = false;  // simulate S4 pf_far exact-full-prompt-only cache contract
 };
 std::unique_ptr<Backend> make_mock_backend(const MockConfig& c);

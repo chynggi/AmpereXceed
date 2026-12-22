@@ -417,6 +417,9 @@ struct Gemma4DFlash::Impl {
   float* d_split_scratch = nullptr;
   size_t split_scratch_floats = 0;
 
+  // Pinned host staging for D2H argmax readback (slot/pos/tok metadata is generated stream-ordered on GPU).
+  int32_t* h_argmax_pin = nullptr;
+
   Impl(const gguf::ModelFiles& mf, int dev, int ms, int mctx, DFlashTargetHooks hk)
       : spec(parse_spec(mf)), device(dev), max_slots(std::max(1, ms)),
         max_context(std::max(64, mctx)), hooks(std::move(hk)) {
@@ -464,6 +467,8 @@ struct Gemma4DFlash::Impl {
     G4DF_CK(cudaMalloc(&d_argmax, mw * sizeof(int32_t)));
     split_scratch_floats = mw * static_cast<size_t>(spec.n_head) * 16ull * static_cast<size_t>(spec.head_dim + 2);
     G4DF_CK(cudaMalloc(&d_split_scratch, split_scratch_floats * sizeof(float)));
+
+    G4DF_CK(cudaHostAlloc(&h_argmax_pin, mw * sizeof(int32_t), cudaHostAllocDefault));
 
     // Precompute mask token embedding on GPU using shared target embedding table.
     const int32_t mask_tok = spec.mask_token_id;
@@ -570,6 +575,8 @@ struct Gemma4DFlash::Impl {
     cf(d_tap_f32); cf(d_fc_out); cf(d_ctx_feat); cf(d_x); cf(d_x_norm);
     cf(d_q); cf(d_k_raw); cf(d_v_raw); cf(d_attn_out); cf(d_proj_tmp);
     cf(d_gate_buf); cf(d_up_buf); cf(d_logits); cf(d_argmax); cf(d_split_scratch);
+    auto cfh = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
+    cfh(h_argmax_pin);
   }
 
   ~Impl() { cleanup(); }
@@ -589,7 +596,7 @@ const DFlashSpec& Gemma4DFlash::spec() const { return impl_->spec; }
 int Gemma4DFlash::block_size() const { return impl_->spec.block_size; }
 
 int Gemma4DFlash::committed_len(int slot) const {
-  if (slot < 0 || slot >= impl_->max_slots) return 0;
+  if (slot < 0 || slot >= impl_->max_slots) return -1;
   return impl_->committed[static_cast<size_t>(slot)];
 }
 
@@ -597,28 +604,93 @@ void Gemma4DFlash::reset_slot(int slot) {
   if (slot >= 0 && slot < impl_->max_slots) impl_->committed[static_cast<size_t>(slot)] = 0;
 }
 
+void Gemma4DFlash::invalidate_slot(int slot) {
+  if (slot >= 0 && slot < impl_->max_slots) impl_->committed[static_cast<size_t>(slot)] = -1;
+}
+
 void Gemma4DFlash::truncate_slot(int slot, int new_len) {
   if (slot >= 0 && slot < impl_->max_slots) {
+    if (impl_->committed[static_cast<size_t>(slot)] < 0) return;
     impl_->committed[static_cast<size_t>(slot)] = std::clamp(new_len, 0, impl_->committed[static_cast<size_t>(slot)]);
   }
 }
 
+DFlashSlotSnapshot Gemma4DFlash::snapshot_slot(int slot, cudaStream_t s) const {
+  DFlashSlotSnapshot snap;
+  if (slot < 0 || slot >= impl_->max_slots) return snap;
+  const int cl = impl_->committed[static_cast<size_t>(slot)];
+  if (cl < 0) return snap;
+  G4DF_CK(cudaSetDevice(impl_->device));
+  snap.committed = cl;
+  const size_t n_lay = impl_->layers.size();
+  snap.k.resize(n_lay);
+  snap.v.resize(n_lay);
+  const size_t kv_dim = static_cast<size_t>(impl_->spec.kv_dim());
+  for (size_t l = 0; l < n_lay; ++l) {
+    const auto& lg = impl_->layers[l];
+    const int save_toks = lg.is_sliding ? lg.kv_cap : std::min(cl, lg.kv_cap);
+    const size_t bytes = static_cast<size_t>(save_toks) * kv_dim * sizeof(__half);
+    const size_t slot_stride = static_cast<size_t>(lg.kv_cap) * kv_dim;
+    if (bytes > 0) {
+      snap.k[l].resize(bytes);
+      snap.v[l].resize(bytes);
+      G4DF_CK(cudaMemcpyAsync(snap.k[l].data(), lg.d_k_cache + static_cast<size_t>(slot) * slot_stride,
+                              bytes, cudaMemcpyDeviceToHost, s));
+      G4DF_CK(cudaMemcpyAsync(snap.v[l].data(), lg.d_v_cache + static_cast<size_t>(slot) * slot_stride,
+                              bytes, cudaMemcpyDeviceToHost, s));
+    }
+  }
+  G4DF_CK(cudaStreamSynchronize(s));
+  return snap;
+}
+
+bool Gemma4DFlash::restore_slot(const DFlashSlotSnapshot& snap, int dst_slot, cudaStream_t s) {
+  if (dst_slot < 0 || dst_slot >= impl_->max_slots) return false;
+  if (snap.committed < 0 || snap.k.size() != impl_->layers.size() || snap.v.size() != impl_->layers.size()) {
+    impl_->committed[static_cast<size_t>(dst_slot)] = -1;
+    return false;
+  }
+  G4DF_CK(cudaSetDevice(impl_->device));
+  const size_t kv_dim = static_cast<size_t>(impl_->spec.kv_dim());
+  for (size_t l = 0; l < impl_->layers.size(); ++l) {
+    const auto& lg = impl_->layers[l];
+    const size_t slot_stride = static_cast<size_t>(lg.kv_cap) * kv_dim;
+    const size_t max_bytes = slot_stride * sizeof(__half);
+    if (snap.k[l].size() > max_bytes || snap.v[l].size() > max_bytes) {
+      impl_->committed[static_cast<size_t>(dst_slot)] = -1;
+      return false;
+    }
+    if (!snap.k[l].empty()) {
+      G4DF_CK(cudaMemcpyAsync(lg.d_k_cache + static_cast<size_t>(dst_slot) * slot_stride,
+                              snap.k[l].data(), snap.k[l].size(), cudaMemcpyHostToDevice, s));
+    }
+    if (!snap.v[l].empty()) {
+      G4DF_CK(cudaMemcpyAsync(lg.d_v_cache + static_cast<size_t>(dst_slot) * slot_stride,
+                              snap.v[l].data(), snap.v[l].size(), cudaMemcpyHostToDevice, s));
+    }
+  }
+  G4DF_CK(cudaStreamSynchronize(s));
+  impl_->committed[static_cast<size_t>(dst_slot)] = snap.committed;
+  return true;
+}
+
 void Gemma4DFlash::ingest_taps(int slot, const uint16_t* d_taps_bf16, int start_pos, int n_tokens, cudaStream_t s) {
   if (!d_taps_bf16 || n_tokens <= 0 || slot < 0 || slot >= impl_->max_slots) return;
+  // Critical invariant: NEVER allow a gap in DFlash KV! If start_pos != committed[slot] (or already invalidated),
+  // invalidate DFlash for this slot cleanly so propose_block can NEVER attend over stale/cross-request KV!
+  const int cur_c = impl_->committed[static_cast<size_t>(slot)];
+  if (cur_c < 0 || cur_c != start_pos) {
+    impl_->committed[static_cast<size_t>(slot)] = -1;
+    return;
+  }
   G4DF_CK(cudaSetDevice(impl_->device));
   const auto& sp = impl_->spec;
   const int concat_d = sp.concat_tap_dim();
 
-  std::vector<int32_t> h_slots(static_cast<size_t>(kDfIngestChunk), slot);
-  std::vector<int32_t> h_pos(static_cast<size_t>(kDfIngestChunk));
-
   for (int off = 0; off < n_tokens; off += kDfIngestChunk) {
     const int ch = std::min(kDfIngestChunk, n_tokens - off);
-    for (int i = 0; i < ch; ++i) h_pos[static_cast<size_t>(i)] = start_pos + off + i;
-    G4DF_CK(cudaMemcpyAsync(impl_->d_slots, h_slots.data(), static_cast<size_t>(ch) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, s));
-    G4DF_CK(cudaMemcpyAsync(impl_->d_pos, h_pos.data(), static_cast<size_t>(ch) * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, s));
+    // Stream-ordered GPU fill eliminates host-pinned buffer reuse races across multi-chunk/multi-slot async ingests.
+    kern::launch_g4_fill_slot_pos(impl_->d_slots, impl_->d_pos, slot, start_pos + off, ch, s);
 
     kern::launch_g4_unpack_bf16(
         d_taps_bf16 + static_cast<size_t>(off) * concat_d,
@@ -664,17 +736,10 @@ void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
   const int eff_draft = std::min(n_draft, sp.block_size - 1);
   const int q_len = eff_draft + 1;
   const int start = impl_->committed[static_cast<size_t>(slot)];
+  if (start < 0) return;
 
-  std::vector<int32_t> h_slots(static_cast<size_t>(q_len), slot);
-  std::vector<int32_t> h_pos(static_cast<size_t>(q_len));
-  for (int m = 0; m < q_len; ++m) h_pos[static_cast<size_t>(m)] = start + m;
-  G4DF_CK(cudaMemcpyAsync(impl_->d_slots, h_slots.data(), static_cast<size_t>(q_len) * sizeof(int32_t),
-                          cudaMemcpyHostToDevice, s));
-  G4DF_CK(cudaMemcpyAsync(impl_->d_pos, h_pos.data(), static_cast<size_t>(q_len) * sizeof(int32_t),
-                          cudaMemcpyHostToDevice, s));
-
-  // Row 0 = root_token embedding, Rows 1..q_len-1 = mask_token embedding.
-  G4DF_CK(cudaMemcpyAsync(impl_->d_tok_buf, &root_token, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+  // Row 0 = root_token embedding, Rows 1..q_len-1 = mask_token embedding (stream-ordered on GPU).
+  kern::launch_g4_fill_slot_pos(impl_->d_slots, impl_->d_pos, slot, start, q_len, s, impl_->d_tok_buf, root_token);
   impl_->hooks.embed_fn(impl_->d_tok_buf, 1, impl_->eff_embd_scale, impl_->d_x, s);
   kern::launch_g4_fill_rows(impl_->d_mask_embd, eff_draft, sp.n_embd, impl_->d_x + sp.n_embd, s);
 
@@ -748,7 +813,7 @@ void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
   kern::launch_g4_argmax_simple(impl_->d_logits, eff_draft, impl_->hooks.n_vocab, impl_->d_argmax, s);
 
   draft_out.resize(static_cast<size_t>(eff_draft));
-  G4DF_CK(cudaMemcpyAsync(draft_out.data(), impl_->d_argmax,
+  G4DF_CK(cudaMemcpyAsync(impl_->h_argmax_pin, impl_->d_argmax,
                           static_cast<size_t>(eff_draft) * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
   if (want_logits && logits_out) {
     logits_out->resize(static_cast<size_t>(eff_draft) * impl_->hooks.n_vocab);
@@ -756,6 +821,7 @@ void Gemma4DFlash::propose_block(int slot, int32_t root_token, int n_draft,
                             logits_out->size() * sizeof(float), cudaMemcpyDeviceToHost, s));
   }
   G4DF_CK(cudaStreamSynchronize(s));
+  std::memcpy(draft_out.data(), impl_->h_argmax_pin, static_cast<size_t>(eff_draft) * sizeof(int32_t));
 }
 
 }  // namespace vx::gemma4

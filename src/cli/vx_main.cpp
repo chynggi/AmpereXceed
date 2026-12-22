@@ -101,6 +101,8 @@ struct Args {
 const std::set<std::string> kMainBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "main-head", "ple-map", "ple-direct", "allow-hdd", "no-relax", "pf-lastdead"};
 
+const std::set<std::string> kMainTriAuto01Flags = {"kv-ram"};
+
 const std::set<std::string> kMainValueOpts = {
     "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
     "max-rows", "rows", "mtp-rows", "mtp-gb", "cards", "what-if", "ram", "bw-cpu", "storage", "plan-margin-gb",
@@ -130,7 +132,21 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
         eq_val = key.substr(eq + 1);
         key = key.substr(0, eq);
       }
-      if (kMainBooleanOr01Flags.count(key)) {
+      if (kMainTriAuto01Flags.count(key)) {
+        if (eq_val.has_value()) {
+          if (auto nt = vx::cli::norm_tri_auto01(*eq_val)) a.opt[key] = *nt;
+          else fail("--{}: invalid value '{}' (expected auto|1|0|true|false|on|off)", key, *eq_val);
+        } else if (k + 1 < argc) {
+          if (auto nt = vx::cli::norm_tri_auto01(argv[k + 1])) {
+            a.opt[key] = *nt;
+            ++k;
+          } else {
+            a.opt[key] = "1";
+          }
+        } else {
+          a.opt[key] = "1";
+        }
+      } else if (kMainBooleanOr01Flags.count(key)) {
         auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
           std::string lv(sv);
           for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -2144,12 +2160,12 @@ void usage() {
       "  vx stage-plan <model.gguf> --cards D0,D1,.. | --what-if 16x8,32x8,.. [--max-context N] [--max-requests N] [--keep K]\n"
       "  vx stage-trial <model.gguf> --cards D0,D1,.. --prompts FILE[,..] [--bench N] [--keep K] [--choice-out FILE]\n"
       "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8|q4]\n"
-      "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|i8|q4]\n"
-      "  vx gpu-kcheck <model.gguf> [--device D] [--rows N]\n"
-      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--max-active N]\n"
-      "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--system <text>] [--max-tokens <N>]\n"
+      "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|i8|q4] [--kv-ram]\n"
+      "  vx gpu-kcheck <model.gguf>|--synthetic [--device D] [--rows N]\n"
+      "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--kv-ram] [--max-active N]\n"
+      "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--kv-ram] [--system <text>] [--max-tokens <N>]\n"
       "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
-      "  vx ctl <status|sleep|wake|cancel ID> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
+      "  vx ctl <status|sleep|wake|cancel ID|swap MODEL|lora [load PATH|unload NAME|NAME SCALE]> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
       "  vx fetch-mtp <out-dir> [--yes] [--check] [--no-hf-token] [--conns N] [--python PATH] [--tool PATH]\n"
       "  vx export-tokenizer <model.gguf> <out-dir>\n"
       "  vx ref <model.gguf> --tokens ID,... | --tokens-file FILE [--gen N] [--logits-out FILE]\n"
@@ -2274,7 +2290,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "raw", "think", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();

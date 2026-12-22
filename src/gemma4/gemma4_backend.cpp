@@ -43,6 +43,8 @@
 #include "spec/sampler.h"
 #include "spec/suffix_drafter.h"
 #include "spec/tree.h"
+#include "vision/vision_cuda.h"
+#include "vision/vision_model.h"
 
 namespace vx::gemma4 {
 namespace {
@@ -347,25 +349,6 @@ spec::AcceptResult verify_relaxed_from_topk(const spec::DraftTree& t, const std:
   }
 }
 
-std::vector<int32_t> read_token_file(const std::string& path) {
-  std::ifstream f(platform::utf8_path(path));
-  if (!f) fail("gemma4: cannot read prompt file '{}'", path);
-  std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  std::vector<int32_t> ids;
-  std::string cur;
-  auto flush = [&]() {
-    if (cur.empty()) return;
-    ids.push_back(static_cast<int32_t>(std::stoll(cur)));
-    cur.clear();
-  };
-  for (char ch : s) {
-    if ((ch >= '0' && ch <= '9') || ch == '-') cur.push_back(ch);
-    else flush();
-  }
-  flush();
-  return ids;
-}
-
 struct KlMetric {
   double kl = 0.0;
   size_t am = 0, ar = 0;
@@ -400,7 +383,8 @@ inline double now_sec() { return static_cast<double>(platform::now_ns()) * 1e-9;
 
 class Gemma4GpuBackend final : public serve::Backend {
  public:
-  Gemma4GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
+  Gemma4GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes)
+      : mf_(mf), mb_(mb) {
     std::string mode_label = "default";
     const bool pin_slots = has_opt(o, "slots") || has_opt(o, "max-requests") || has_opt(o, "requests");
     const bool pin_ctx = has_opt(o, "ctx") || has_opt(o, "max-context");
@@ -485,6 +469,45 @@ class Gemma4GpuBackend final : public serve::Backend {
     } catch (const std::exception&) {
     }
 
+    // Load optional Gemma 4 27L SigLIP Vision Encoder BEFORE creating Gemma4Engine so max_batch and SWA ring
+    // headroom are sized to fit full images intact (preserving bidirectional image attention even when > prefill_chunk!).
+    std::string vision_notes;
+    try {
+      const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
+      std::string mm_lo = explicit_mm;
+      for (char& ch : mm_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+      const bool mm_disabled = (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false");
+      if (!mm_disabled) {
+#ifdef VX_HAVE_CUDA
+        vision::init_cuda_vision_backend();
+#endif
+        const std::string model_p = mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path);
+        const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
+        if (!mm_path.empty()) {
+          vision_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
+        } else if (vision::has_vision_tensors(mf)) {
+          vision_ = vision::VisionEncoder::load(mf, model_p, mb.hp.n_embd);
+        }
+        if (vision_) {
+          int eff_vmt = vision_->config().default_output_length;
+          if (has_opt(o, "vision-max-tokens")) {
+            const int vmt = cli::parse_strict_int(get_opt(o, "vision-max-tokens"), "--vision-max-tokens");
+            if (vmt > 0) {
+              const int64_t f = static_cast<int64_t>(vision_->config().patch_size) *
+                                static_cast<int64_t>(vision_->config().spatial_merge_size);
+              vision_->set_default_max_pixels(static_cast<int64_t>(vmt) * f * f);
+              eff_vmt = std::max(eff_vmt, vmt);
+            }
+          }
+          cfg_.vision_max_tokens = std::min(std::max(cfg_.vision_max_tokens, eff_vmt), cfg_.max_context);
+          vision_notes = vision_->summary() + "\n";
+        }
+      }
+    } catch (const std::exception& e) {
+      if (has_opt(o, "mmproj")) throw;
+      vision_notes = std::format("gemma4: vision encoder auto-discovery skipped ({})\n", e.what());
+    }
+
     eng_ = std::make_unique<Gemma4Engine>(mf, mb, cfg_);
     const EngineInfo& ei = eng_->info();
 
@@ -509,6 +532,7 @@ class Gemma4GpuBackend final : public serve::Backend {
     }
     info_.auto_draft_conf = 0.0f;
     info_.snapshots = true;
+    info_.snapshots_survive_sleep = false;  // sleep() destroys eng_ and resets snapshot IDs
     info_.snapshot_bytes = ei.snapshot_bytes;
     info_.kv_bytes_per_token = ei.kv_bytes_per_token;
     info_.kv_mode = ei.kv_mode;
@@ -560,12 +584,26 @@ class Gemma4GpuBackend final : public serve::Backend {
 
     slot_hist_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), {});
     notes += ei.load_report;
+    if (vision_) {
+      info_.has_vision = true;
+      info_.vision_device = cfg_.devices.empty() ? 0 : cfg_.devices[0];
+    }
+    if (!vision_notes.empty()) notes += vision_notes;
   }
 
   const serve::BackendInfo& info() const override { return info_; }
+  std::shared_ptr<vision::VisionEncoder> vision_encoder() const override { return vision_; }
+
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_ || !eng_) return false;
+    eng_->embed(tokens, out);
+    return true;
+  }
 
   int open() override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_ || !eng_) return -1;
     const int sl = eng_->open_slot();
     if (sl >= 0 && static_cast<size_t>(sl) < slot_hist_.size()) {
       slot_hist_[static_cast<size_t>(sl)].clear();
@@ -578,24 +616,25 @@ class Gemma4GpuBackend final : public serve::Backend {
     if (slot >= 0 && static_cast<size_t>(slot) < slot_hist_.size()) {
       slot_hist_[static_cast<size_t>(slot)].clear();
     }
-    eng_->close_slot(slot);
+    if (eng_) eng_->close_slot(slot);
   }
 
   int position(int slot) const override {
     std::lock_guard<std::mutex> lk(mu_);
-    return eng_->position(slot);
+    return eng_ ? eng_->position(slot) : 0;
   }
 
   void prefill(std::vector<serve::PrefillItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_ || !eng_) fail("gemma4: backend is sleeping");
     const double t0 = now_sec();
     for (auto& it : items) {
-      if (!it.vision_spans.empty()) {
-        fail_request(it.slot, "gemma4: multimodal vision/image inputs are not supported by the text-only gemma4 MoE backend");
-      }
+      if (it.cancel_fn && it.cancel_fn()) continue;
       if (it.tokens.empty()) continue;
       eng_->prefill(it.slot, it.tokens, it.want_logits, it.want_logits ? &it.logits : nullptr,
-                    nullptr, false, nullptr);
+                    nullptr, false, nullptr, 0,
+                    it.vision_spans.empty() ? nullptr : &it.vision_spans,
+                    it.cancel_fn);
       append_slot_hist(it.slot, it.tokens.data(), it.tokens.size());
       st_.prefill_tokens += it.tokens.size();
     }
@@ -605,6 +644,7 @@ class Gemma4GpuBackend final : public serve::Backend {
   void decode(std::vector<serve::DecodeItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (items.empty()) return;
+    if (sleeping_ || !eng_) fail("gemma4: backend is sleeping");
     const double t0 = now_sec();
 
     static const bool grammar_jump_on = [] {
@@ -838,9 +878,9 @@ class Gemma4GpuBackend final : public serve::Backend {
     }
 
     // B. Speculative items (DFlash B=16, Suffix Decoding 2.0, Grammar Jump)
-    // Processed 1 chain at a time when DFlash is active so target BF16 taps stay 100% synced per slot!
+    // Multi-slot batched verification & commit works cleanly WITH DFlash via per-slot pinned tap caching!
     if (!spec_plans.empty()) {
-      const int max_wave = eng_->has_dflash() ? 1 : std::max(1, eng_->max_verify_chains());
+      const int max_wave = std::max(1, eng_->max_verify_chains());
       for (size_t w0 = 0; w0 < spec_plans.size();) {
         size_t wb = 0;
         int wave_rows = 0;
@@ -1153,6 +1193,7 @@ class Gemma4GpuBackend final : public serve::Backend {
 
   serve::SnapshotId snapshot(int slot) override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_ || !eng_) return -1;
     const double t0 = now_sec();
     const int64_t id = eng_->snapshot_slot(slot);
     if (id >= 0) {
@@ -1167,6 +1208,7 @@ class Gemma4GpuBackend final : public serve::Backend {
 
   bool restore(serve::SnapshotId id, int slot) override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_ || !eng_) return false;
     const double t0 = now_sec();
     const bool ok = eng_->restore_slot(id, slot);
     if (ok) {
@@ -1184,12 +1226,36 @@ class Gemma4GpuBackend final : public serve::Backend {
   void drop(serve::SnapshotId id) override {
     std::lock_guard<std::mutex> lk(mu_);
     snap_hist_.erase(id);
-    eng_->free_snapshot(id);
+    if (eng_) eng_->free_snapshot(id);
   }
 
   int snapshot_position(serve::SnapshotId id) const override {
     std::lock_guard<std::mutex> lk(mu_);
-    return eng_->snapshot_position(id);
+    return eng_ ? eng_->snapshot_position(id) : -1;
+  }
+
+  bool sleep() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_) return true;
+    eng_.reset();
+    snap_hist_.clear();
+    for (auto& h : slot_hist_) h.clear();
+    sleeping_ = true;
+    return true;
+  }
+
+  bool wake() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!sleeping_) return true;
+    eng_ = std::make_unique<Gemma4Engine>(mf_, mb_, cfg_);
+    slot_hist_.assign(static_cast<size_t>(std::max(0, info_.max_slots)), {});
+    sleeping_ = false;
+    return true;
+  }
+
+  bool sleeping() const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return sleeping_;
   }
 
   serve::BackendStats stats() const override {
@@ -1199,17 +1265,21 @@ class Gemma4GpuBackend final : public serve::Backend {
 
   std::string status_json() const override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (sleeping_ || !eng_) {
+      return "{\"arch\":\"gemma4\",\"sleeping\":true}";
+    }
     const EngineStats es = eng_->stats();
     const double etau = es.dflash_windows > 0
                             ? 1.0 + static_cast<double>(es.dflash_accepted) / static_cast<double>(es.dflash_windows)
                             : 1.0;
     return std::format(
         "{{\"arch\":\"gemma4\",\"world\":{},\"p2p\":{},\"offloading\":{},\"expert_residency\":{:.4f},"
-        "\"dflash\":{},\"dflash_block\":{},\"dflash_etau\":{:.3f},\"prefill_tokens\":{},\"decode_tokens\":{}}}",
+        "\"kv_ram_layers\":{},\"dflash\":{},\"dflash_block\":{},\"dflash_etau\":{:.3f},\"prefill_tokens\":{},\"decode_tokens\":{}}}",
         info_.tp_ep ? eng_->info().world_size : 1,
         eng_->info().p2p_nvlink ? "true" : "false",
         info_.offloading ? "true" : "false",
         info_.expert_residency,
+        eng_->info().kv_ram_layers,
         info_.drafter ? "true" : "false",
         eng_->info().dflash_block_size,
         etau,
@@ -1243,8 +1313,12 @@ class Gemma4GpuBackend final : public serve::Backend {
     return false;
   }
 
+  const gguf::ModelFiles& mf_;
+  const model::ModelBinding& mb_;
   Gemma4Config cfg_;
   std::unique_ptr<Gemma4Engine> eng_;
+  std::shared_ptr<vision::VisionEncoder> vision_;
+  bool sleeping_ = false;
   serve::BackendInfo info_;
   int base_draft_depth_ = 0;
   bool gpu_topk_enabled_ = true;
@@ -1468,6 +1542,12 @@ Gemma4Config parse_gemma4_config(const std::map<std::string, std::string>& o,
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
   plan::validate_arch_kv_mode(model::ArchKind::Gemma4, rkv.mode, "gemma4");
   c.kv_mode = rkv.mode;
+  c.kv_ram_policy = plan::resolve_cli_kv_ram(norm);
+  c.kv_ram = (c.kv_ram_policy == KvRamPolicy::ForceOn);
+  if (has_opt(norm, "vision-max-tokens")) {
+    const int vmt = cli::parse_strict_int(get_opt(norm, "vision-max-tokens"), "--vision-max-tokens");
+    if (vmt > 0) c.vision_max_tokens = std::min(vmt, c.max_context);
+  }
 
   c.timing = flag_on(norm, "timing");
   c.trace_layers = flag_on(norm, "trace");
@@ -1515,12 +1595,15 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   std::vector<Seq> seqs;
   size_t longest = 0;
   for (const auto& f : files) {
-    Seq s;
-    s.name = f;
-    s.prompt = read_token_file(f);
-    if (s.prompt.empty()) fail("gemma4: prompt '{}' has no tokens", f);
-    longest = std::max(longest, s.prompt.size());
-    seqs.push_back(std::move(s));
+    for (auto& cp : serve::load_cli_prompt_file(f, &mf, has_opt(opt, "raw"), has_opt(opt, "think"),
+                                                mb.hp.effective_vocab(), /*is_mistral5=*/false, /*is_gemma4=*/true)) {
+      Seq s;
+      s.name = std::move(cp.name);
+      s.prompt = std::move(cp.tokens);
+      if (s.prompt.empty()) fail("gemma4: prompt '{}' has no tokens", f);
+      longest = std::max(longest, s.prompt.size());
+      seqs.push_back(std::move(s));
+    }
   }
 
   std::vector<int32_t> stop_ids;
@@ -1846,12 +1929,16 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   if (files.empty()) fail("gemma4 prefill: --prompts must specify at least one token file");
 
   std::vector<std::vector<int32_t>> prompts;
+  std::vector<std::string> prompt_names;
   size_t longest = 0;
   for (const auto& f : files) {
-    auto ids = read_token_file(f);
-    if (ids.empty()) fail("gemma4: prompt '{}' has no tokens", f);
-    longest = std::max(longest, ids.size());
-    prompts.push_back(std::move(ids));
+    for (auto& cp : serve::load_cli_prompt_file(f, &mf, has_opt(opt, "raw"), has_opt(opt, "think"),
+                                                mb.hp.effective_vocab(), /*is_mistral5=*/false, /*is_gemma4=*/true)) {
+      if (cp.tokens.empty()) fail("gemma4: prompt '{}' has no tokens", cp.name);
+      longest = std::max(longest, cp.tokens.size());
+      prompt_names.push_back(std::move(cp.name));
+      prompts.push_back(std::move(cp.tokens));
+    }
   }
 
   const bool check_chunks = has_opt(opt, "check-chunks");
@@ -1900,7 +1987,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       eng.close_slot(sl);
       base_next[i] = next_tok;
       std::printf("prefill %s: %zu tok in %.3f s = %.1f tok/s, next=%d\n",
-                  files[i].c_str(), prompts[i].size(), dt, dt > 0.0 ? prompts[i].size() / dt : 0.0, next_tok);
+                  prompt_names[i].c_str(), prompts[i].size(), dt, dt > 0.0 ? prompts[i].size() / dt : 0.0, next_tok);
     }
     if (has_opt(opt, "logits-out")) {
       for (size_t i = 0; i < prompts.size(); ++i) {
@@ -1964,7 +2051,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
           const bool ok = same_logits(all_lg[i], base_next[i], lg_ch, next_ch, diff, first);
           fails += !ok;
           std::printf("%s chunk invariance %s: chunk %d vs chunk %d, %zu positions, %zu with any bit difference%s\n",
-                      ok ? "ok  " : "FAIL", files[i].c_str(), ch, base_chunk, lg_ch.size(), diff,
+                      ok ? "ok  " : "FAIL", prompt_names[i].c_str(), ch, base_chunk, lg_ch.size(), diff,
                       first == SIZE_MAX ? "" : std::format(" (first {})", first).c_str());
         }
       }
@@ -2012,7 +2099,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
         const bool ok = same_logits(all_lg[i], base_next[i], tog_lg[i], tog_next[i], diff, first);
         fails += !ok;
         std::printf("%s together invariance %s: alone vs %zu prompts interleaved concurrently (reverse order), %zu positions, %zu with any bit difference%s\n",
-                    ok ? "ok  " : "FAIL", files[i].c_str(), prompts.size(), tog_lg[i].size(), diff,
+                    ok ? "ok  " : "FAIL", prompt_names[i].c_str(), prompts.size(), tog_lg[i].size(), diff,
                     first == SIZE_MAX ? "" : std::format(" (first {})", first).c_str());
       }
     }
@@ -2039,11 +2126,11 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       best_tps = std::max(best_tps, tps);
       eng.close_slot(sl);
       std::printf("bench %s #%d: %zu tok in %.3f s = %.1f tok/s (next=%d)\n",
-                  files[i].c_str(), r, prompts[i].size(), dt, tps, next_tok);
+                  prompt_names[i].c_str(), r, prompts[i].size(), dt, tps, next_tok);
       std::fflush(stdout);
     }
     if (reps > 1) {
-      std::printf("bench %s best-of-%d: %.1f tok/s\n", files[i].c_str(), reps, best_tps);
+      std::printf("bench %s best-of-%d: %.1f tok/s\n", prompt_names[i].c_str(), reps, best_tps);
     }
   }
 
@@ -2053,7 +2140,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     for (size_t i = 0; i < prompts.size(); ++i) {
       const auto& p = prompts[i];
       if (static_cast<size_t>(tail_n) >= p.size()) {
-        fail("gemma4 prefill: --decode-check {} must be < prompt '{}' length ({})", tail_n, files[i], p.size());
+        fail("gemma4 prefill: --decode-check {} must be < prompt '{}' length ({})", tail_n, prompt_names[i], p.size());
       }
       const int s1 = eng.open_slot();
       const int s2 = eng.open_slot();
@@ -2072,7 +2159,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       const bool ok = (am1 == am2 && kl.kl < 1e-3);
       fails += !ok;
       std::printf("%s decode-check %s (tail=%d): argmax_pf=%d argmax_dec=%d KL=%.3e\n",
-                  ok ? "ok  " : "FAIL", files[i].c_str(), tail_n, am1, am2, kl.kl);
+                  ok ? "ok  " : "FAIL", prompt_names[i].c_str(), tail_n, am1, am2, kl.kl);
       eng.close_slot(s1);
       eng.close_slot(s2);
     }

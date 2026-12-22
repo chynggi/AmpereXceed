@@ -373,6 +373,8 @@ class GpuBackend final : public Backend {
       const bool dis_fp16 = c.sel.has_disable("kv_fp16");
       if (!has_kv_opt && dis_fp16) c.kv_mode = KvMode::F32;
     }
+    c.kv_ram_policy = plan::resolve_cli_kv_ram(eff_opts);
+    if (c.kv_ram_policy == KvRamPolicy::ForceOn) c.kv_ram_overflow = true;
     const std::string track_off = get(eff_opts, "track-off", "none");
     if (track_off != "none" && !track_off.empty()) c.tracks_off = split(track_off, ',');
     if (eff_opts.count("lora")) {
@@ -1701,8 +1703,7 @@ class GpuBackend final : public Backend {
           c.prefill_allowed = false;
         }
         if (fit.clamped || (pin_ctx && fit.vram_ctx_shortfall)) {
-          const char* env_kvr = std::getenv("VX_KV_RAM");
-          const bool kv_ram_ok = (!env_kvr || !*env_kvr || std::atoi(env_kvr) != 0);
+          const bool kv_ram_ok = (c.kv_ram_policy != KvRamPolicy::ForceOff);
           if (pin_ctx && kv_ram_ok && fit.vram_ctx_shortfall && fit.vram_ctx >= 1024) {
             const int vram_pool_pg = std::max<int>(16, (fit.slots * fit.vram_ctx + 63) / 64);
             c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
@@ -2077,8 +2078,7 @@ class GpuBackend final : public Backend {
         }
         if (fit.disable_s4_prefill && !pin_prefill) c.prefill_allowed = false;
         if (fit.clamped || (pin_ctx && fit.vram_ctx_shortfall)) {
-          const char* env_kvr = std::getenv("VX_KV_RAM");
-          const bool kv_ram_ok = (!env_kvr || !*env_kvr || std::atoi(env_kvr) != 0);
+          const bool kv_ram_ok = (c.kv_ram_policy != KvRamPolicy::ForceOff);
           if (pin_ctx && kv_ram_ok && fit.vram_ctx_shortfall && fit.vram_ctx >= 1024) {
             const int vram_pool_pg = std::max<int>(16, (fit.slots * fit.vram_ctx + 63) / 64);
             c.kv_pool_pages = (c.kv_pool_pages > 0) ? std::min(c.kv_pool_pages, vram_pool_pg) : vram_pool_pg;
@@ -2258,6 +2258,7 @@ class GpuBackend final : public Backend {
     info_.page_tokens = 64;
     info_.radix_cache = paged_ckpt_ok && snaps_allowed;
     info_.snapshots = (pp ? paged_ckpt_ok : eng::can_snapshot(*se_)) && snaps_allowed;
+    info_.snapshots_survive_sleep = (!pp && info_.snapshots);
     const auto env_gdn_fp16_off = []() -> bool {
       if (const char* s = std::getenv("VX_GDN_STATE_FP16"); s && *s) {
         const std::string_view v(s);
@@ -2391,6 +2392,7 @@ class GpuBackend final : public Backend {
     bool ran_s4 = false;
     for (auto& it : items) {
       if (it.tokens.empty()) continue;
+      if (it.cancel_fn && it.cancel_fn()) break;
       try {
         spec::PrefillRoute route;
         switch (it.path) {
@@ -3429,6 +3431,252 @@ class GpuBackend final : public Backend {
       throw DeviceFaultError(-1, "serve: failed to refresh LoRA adapter state after GPU update");
     }
     return true;
+  }
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+    require_awake();
+    if (tokens.empty()) return false;
+    if (static_cast<int>(tokens.size()) > info_.max_context) {
+      fail_request(-1, "serve: embed input of {} tokens exceeds context ({})", tokens.size(), info_.max_context);
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      if (tokens[i] < 0 || tokens[i] >= info_.n_vocab) {
+        fail_request(-1, "serve: embed token {} at index {} outside active vocabulary ({})",
+                     tokens[i], i, info_.n_vocab);
+      }
+    }
+    const int sl = open();
+    if (sl < 0) fail_resource(-1, "serve: no free slot for embedding extraction");
+    struct SlotGuard {
+      GpuBackend* self;
+      int slot;
+      ~SlotGuard() {
+        try {
+          self->close(slot);
+        } catch (...) {
+        }
+      }
+    } sg{this, sl};
+    if (tokens.size() > 1) {
+      std::vector<PrefillItem> items(1);
+      items[0].slot = sl;
+      items[0].tokens.assign(tokens.begin(), tokens.end() - 1);
+      items[0].want_logits = false;
+      items[0].prompt_tokens = tokens.size();
+      prefill(items);
+    }
+    std::vector<float> hid;
+    (void)se_->step_certain(sl, tokens.back(), &hid);
+    if (hid.empty()) return false;
+    double n2 = 0.0;
+    for (float v : hid) n2 += static_cast<double>(v) * static_cast<double>(v);
+    const float inv = (n2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(n2)) : 1.0f;
+    out.resize(hid.size());
+    for (size_t i = 0; i < hid.size(); ++i) out[i] = hid[i] * inv;
+    return true;
+  }
+  bool load_lora_adapter(const std::string& path, float scale, std::string& err) override {
+    if (path.empty() || !std::isfinite(scale) || scale < -16.0f || scale > 16.0f) {
+      err = "invalid LoRA adapter path or scale";
+      return false;
+    }
+    lora::LoraSet probe;
+    try {
+      probe.load(lora::LoraSpec{path, scale});
+    } catch (const std::exception& e) {
+      err = e.what();
+      return false;
+    }
+    if (probe.adapters().empty()) {
+      err = "LoRA file contained no adapters";
+      return false;
+    }
+    // Validate EVERY adapter tensor against the loaded model before mutating config (especially critical when sleeping!).
+    if (!mf_) {
+      err = "model files unavailable for LoRA compatibility validation";
+      return false;
+    }
+    auto ends_with = [](std::string_view s, std::string_view sfx) {
+      return s.size() >= sfx.size() && s.substr(s.size() - sfx.size()) == sfx;
+    };
+    size_t matched_pairs = 0;
+    for (const auto& pr : probe.pairs()) {
+      const std::string& ad_name = probe.adapters()[static_cast<size_t>(pr.adapter_idx)].name;
+      const std::string_view base(pr.base_tensor);
+      if (ends_with(base, "ffn_gate_exps") || ends_with(base, "ffn_up_exps") ||
+          ends_with(base, "ffn_down_exps") || ends_with(base, "ffn_gate_up_exps")) {
+        err = std::format("gpu: LoRA adapter '{}' targets routed MoE expert tensor '{}' which is unsupported",
+                          ad_name, pr.base_tensor);
+        return false;
+      }
+      if (base == "token_embd" || base == "per_layer_token_embd" || ends_with(base, "_norm") ||
+          ends_with(base, ".ssm_a") || ends_with(base, ".ssm_dt.bias") || ends_with(base, ".ssm_conv1d")) {
+        err = std::format("gpu: LoRA adapter '{}' targets non-linear tensor '{}' which is unsupported",
+                          ad_name, pr.base_tensor);
+        return false;
+      }
+      const gguf::TensorInfo* t = mf_->tensor(pr.base_tensor + ".weight");
+      if (!t) t = mf_->tensor(base);
+      if (!t) {
+        err = std::format("gpu: LoRA adapter '{}' targets unknown tensor '{}' not present in model",
+                          ad_name, pr.base_tensor);
+        return false;
+      }
+      if (t->shape.empty() || t->shape[0] == 0) {
+        err = std::format("gpu: LoRA adapter '{}' target tensor '{}' has invalid shape", ad_name, t->name);
+        return false;
+      }
+      const int full_nc = static_cast<int>(t->shape.at(0));
+      const int full_nr = static_cast<int>(t->n_elems / t->shape.at(0));
+      if (pr.in_dim != full_nc || pr.out_dim != full_nr) {
+        err = std::format("gpu: LoRA adapter '{}' tensor '{}' shape mismatch: adapter is [out={}, in={}], model tensor is [out={}, in={}]",
+                          ad_name, t->name, pr.out_dim, pr.in_dim, full_nr, full_nc);
+        return false;
+      }
+      ++matched_pairs;
+    }
+    if (matched_pairs == 0) {
+      err = "LoRA file contained no compatible dense linear tensor pairs";
+      return false;
+    }
+    const lora::AdapterInfo new_ad = probe.adapters().front();
+    std::vector<lora::AdapterInfo> old_snap;
+    {
+      std::lock_guard lk(lora_state_mu_);
+      for (const auto& ad : lora_snapshot_) {
+        if (ad.name == new_ad.name || (!ad.path.empty() && ad.path == path)) {
+          err = std::format("LoRA adapter '{}' is already loaded", ad.name);
+          return false;
+        }
+      }
+      old_snap = lora_snapshot_;
+    }
+    const auto old_specs = cfg_.lora_specs;
+    const auto old_opts = opts_;
+    const bool was_sleeping = sleeping_.load(std::memory_order_acquire) || !se_;
+
+    auto rebuild_specs = [&](const std::vector<lora::AdapterInfo>& snap) {
+      cfg_.lora_specs.clear();
+      std::string csv;
+      for (const auto& ad : snap) {
+        const std::string sp = std::format("{}:{:.6g}", ad.path, ad.scale);
+        cfg_.lora_specs.push_back(sp);
+        if (!csv.empty()) csv += ",";
+        csv += sp;
+      }
+      if (csv.empty()) opts_.erase("lora");
+      else opts_["lora"] = csv;
+    };
+
+    std::vector<lora::AdapterInfo> next_snap = old_snap;
+    next_snap.push_back(new_ad);
+    rebuild_specs(next_snap);
+    {
+      std::lock_guard lk(lora_state_mu_);
+      lora_snapshot_ = next_snap;
+    }
+    try {
+      if (!was_sleeping) sleep();
+      wake();
+      if (was_sleeping) sleep();  // Verify real GPU engine load before committing, then return to sleep cleanly.
+      return true;
+    } catch (const std::exception& e) {
+      err = e.what();
+      cfg_.lora_specs = old_specs;
+      opts_ = old_opts;
+      {
+        std::lock_guard lk(lora_state_mu_);
+        lora_snapshot_ = old_snap;
+      }
+      if (was_sleeping) {
+        if (se_) {
+          try {
+            sleep();
+          } catch (...) {
+          }
+        }
+        return false;
+      }
+      try {
+        wake();
+      } catch (const std::exception& re) {
+        throw DeviceFaultError(-1, std::format("serve: LoRA hot-load rollback failed: {}", re.what()));
+      }
+      return false;
+    }
+  }
+  bool unload_lora_adapter(const std::string& name_or_idx, std::string& err) override {
+    std::vector<lora::AdapterInfo> old_snap;
+    size_t target = std::numeric_limits<size_t>::max();
+    {
+      std::lock_guard lk(lora_state_mu_);
+      old_snap = lora_snapshot_;
+      char* end = nullptr;
+      const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+      if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+          static_cast<size_t>(idx) < old_snap.size()) {
+        target = static_cast<size_t>(idx);
+      } else {
+        for (size_t i = 0; i < old_snap.size(); ++i) {
+          if (old_snap[i].name == name_or_idx || old_snap[i].path == name_or_idx) {
+            target = i;
+            break;
+          }
+        }
+      }
+    }
+    if (target >= old_snap.size()) {
+      err = "not_found";
+      return false;
+    }
+    const auto old_specs = cfg_.lora_specs;
+    const auto old_opts = opts_;
+    const bool was_sleeping = sleeping_.load(std::memory_order_acquire) || !se_;
+
+    std::vector<lora::AdapterInfo> next_snap = old_snap;
+    next_snap.erase(next_snap.begin() + static_cast<std::ptrdiff_t>(target));
+    cfg_.lora_specs.clear();
+    std::string csv;
+    for (const auto& ad : next_snap) {
+      const std::string sp = std::format("{}:{:.6g}", ad.path, ad.scale);
+      cfg_.lora_specs.push_back(sp);
+      if (!csv.empty()) csv += ",";
+      csv += sp;
+    }
+    if (csv.empty()) opts_.erase("lora");
+    else opts_["lora"] = csv;
+    {
+      std::lock_guard lk(lora_state_mu_);
+      lora_snapshot_ = next_snap;
+    }
+    try {
+      if (!was_sleeping) sleep();
+      wake();
+      if (was_sleeping) sleep();  // Verify real GPU engine unload before committing, then return to sleep cleanly.
+      return true;
+    } catch (const std::exception& e) {
+      err = e.what();
+      cfg_.lora_specs = old_specs;
+      opts_ = old_opts;
+      {
+        std::lock_guard lk(lora_state_mu_);
+        lora_snapshot_ = old_snap;
+      }
+      if (was_sleeping) {
+        if (se_) {
+          try {
+            sleep();
+          } catch (...) {
+          }
+        }
+        return false;
+      }
+      try {
+        wake();
+      } catch (const std::exception& re) {
+        throw DeviceFaultError(-1, std::format("serve: LoRA hot-unload rollback failed: {}", re.what()));
+      }
+      return false;
+    }
   }
   BackendStats stats() const override {
     std::lock_guard lk(stat_mu_);

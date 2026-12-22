@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "prefill/prefill.h"
@@ -152,9 +153,17 @@ struct SchedStats {
   uint64_t async_deliver_batches = 0;
   int radix_nodes = 0;
   int radix_l2_nodes = 0, radix_l3_nodes = 0;
+  static constexpr size_t kTtftBuckets = 10;  // 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, +Inf s
+  uint64_t ttft_bucket[kTtftBuckets] = {};
+  double ttft_sum_s = 0.0;
+  uint64_t ttft_count = 0;
+  static constexpr size_t kItlBuckets = 10;   // 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, +Inf s
+  uint64_t itl_bucket[kItlBuckets] = {};
+  double itl_sum_s = 0.0;
+  uint64_t itl_count = 0;
 };
 
-enum class LoraScaleStatus : uint8_t { Ok = 0, NotFound, Busy, Faulted };
+enum class LoraScaleStatus : uint8_t { Ok = 0, NotFound, Busy, Faulted, Invalid };
 
 class Scheduler {
  public:
@@ -173,6 +182,8 @@ class Scheduler {
   SchedStats stats() const;
   BackendStats aggregate_backend_stats() const;
   std::string status_json() const;
+  std::string slots_json(const std::string& model_id = {}) const;
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out, std::string& err, int* http_status_out = nullptr);
   bool backend_faulted() const;
   std::string backend_fault_message() const;
   bool all_sleeping() const;
@@ -182,6 +193,8 @@ class Scheduler {
                                         std::string* bad_key_out = nullptr);
   LoraScaleStatus set_lora_scale_status(const std::string& name_or_idx, float scale);
   bool set_lora_scale(const std::string& name_or_idx, float scale);
+  LoraScaleStatus load_lora_adapter(const std::string& path, float scale, std::string& err);
+  LoraScaleStatus unload_lora_adapter(const std::string& name_or_idx, std::string& err);
   bool reproducible() const { return c_.reproducible; }
   uint64_t prefix_compat_hash() const;
   const Backend& backend() const { return b_; }
@@ -191,9 +204,25 @@ class Scheduler {
   struct Cached;
   struct RadixNode;
   struct LoraScaleReq;
+  struct EmbedReq;
   uint64_t submit_local(GenRequest r);
+  bool embed_local(const std::vector<int32_t>& tokens, std::vector<float>& out, std::string& err, int* http_status_out);
   LoraScaleStatus submit_lora_op_local(const std::shared_ptr<LoraScaleReq>& req);
   LoraScaleStatus execute_lora_op_on_thread(LoraScaleReq& req);
+  struct LoraAdmitPauseGuard {
+    std::vector<Scheduler*>& reps;
+    explicit LoraAdmitPauseGuard(std::vector<Scheduler*>& r);
+    ~LoraAdmitPauseGuard();
+    LoraAdmitPauseGuard(const LoraAdmitPauseGuard&) = delete;
+    LoraAdmitPauseGuard& operator=(const LoraAdmitPauseGuard&) = delete;
+  };
+  std::vector<Scheduler*> collect_replicas();
+  LoraScaleStatus quiesce_replicas_locked(const std::vector<Scheduler*>& reps);
+  LoraScaleStatus publish_replicas_lora_locked(const std::vector<Scheduler*>& reps);
+  bool rollback_replica_lora_list(Scheduler* rep, const std::vector<LoraAdapterState>& target, bool publish_on_success);
+  bool rollback_replicas_lora_list(const std::vector<Scheduler*>& reps,
+                                   const std::vector<std::vector<LoraAdapterState>>& prev_all,
+                                   size_t count, const char* fault_reason);
   void latch_fault(const std::string& msg);
   bool has_active_requests() const;
   bool any_replica_faulted() const;
@@ -259,11 +288,17 @@ class Scheduler {
   std::condition_variable cv_;
   std::deque<std::unique_ptr<Req>> inbox_;
   std::vector<uint64_t> cancel_ids_;
-  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch, PublishState };
+  std::unordered_set<uint64_t> pending_cancel_ids_;
+  enum class LoraOp : uint8_t { QuiesceCheck = 0, ApplyBatch, PublishState, InspectState, LoadAdapter, UnloadAdapter };
   struct LoraScaleReq {
     LoraOp op = LoraOp::ApplyBatch;
     std::vector<std::pair<int, float>> resolved_updates;
+    std::vector<LoraAdapterState> inspected_adapters;
+    std::string path_or_key;
+    float scale = 1.0f;
+    std::string err;
     bool defer_publish = false;
+    bool mutated = false;
     bool done = false;
     LoraScaleStatus status = LoraScaleStatus::NotFound;
   };
@@ -271,6 +306,16 @@ class Scheduler {
   std::atomic<bool> lora_pause_admit_{false};
   std::deque<std::shared_ptr<LoraScaleReq>> lora_reqs_;
   std::condition_variable lora_cv_;
+  struct EmbedReq {
+    std::vector<int32_t> tokens;
+    std::vector<float> out;
+    std::string err;
+    int http_status = 200;
+    bool ok = false;
+    bool done = false;
+  };
+  std::deque<std::shared_ptr<EmbedReq>> embed_reqs_;
+  std::condition_variable embed_cv_;
   bool stop_ = false, want_sleep_ = false, want_wake_ = false;
   bool sleep_pending_ = false;
   bool backend_faulted_ = false;
@@ -314,6 +359,19 @@ class Scheduler {
   mutable std::mutex stat_mu_;
   SchedStats st_;
   std::string status_;  // last snapshot of the per-request table (status_json)
+  struct SlotSnap {
+    int id = 0;
+    std::string state = "idle";
+    bool is_processing = false;
+    int64_t id_task = -1;
+    int n_ctx = 0;
+    int n_prompt = 0;
+    int n_fed = 0;
+    int n_decoded = 0;
+    int kv_used = 0;
+    bool parked = false;
+  };
+  std::vector<SlotSnap> slots_snap_;
   std::string lora_json_;  // thread-safe cached snapshot of backend lora_json()
   std::vector<LoraAdapterState> lora_adapters_;  // thread-safe typed adapter state snapshot
   std::atomic<int> inflight_{0};

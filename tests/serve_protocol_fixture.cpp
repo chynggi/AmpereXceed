@@ -4018,16 +4018,49 @@ void test_mistral5_tekken_and_serve_protocol() {
       check(j_call["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":42}",
             "mistral5 strict omitted tool_choice: returns exact schema-valid arguments");
 
-      // Combining non-text response_format or stop sequences with strict tools returns HTTP 400
-      auto res_rf = api.chat(json{
-          {"model", "mistral5-nano-95b"},
-          {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
-          {"tools", strict_tools},
-          {"tool_choice", "auto"},
-          {"response_format", {{"type", "json_object"}}},
-          {"temperature", 0},
-      }.dump());
-      check(res_rf.reply.status == 400, "mistral5 strict auto + response_format=json_object rejected with 400");
+      // Combining response_format with strict tools under tool_choice="auto" now builds a composite union GBNF (v0.8.0),
+      // while tool_choice="required" + response_format remains HTTP 400.
+      {
+        auto seq_j = tok.encode("{\"ok\":true}", true);
+        seq_j.push_back(tok.data().eos);
+        backend.inner.set_script(seq_j);
+        auto res_rf = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "auto"},
+            {"response_format", {{"type", "json_object"}}},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(res_rf.reply.status == 200, "mistral5 strict auto + response_format=json_object accepted with composite union GBNF");
+        check(backend.inner.last_grammar != nullptr, "mistral5 composite union grammar attached");
+        auto gr_accepts = [&](const std::string& s) {
+          auto st = backend.inner.last_grammar->start();
+          std::vector<uint8_t> allow(static_cast<size_t>(tok.n_vocab()), 0);
+          for (int32_t tid : tok.encode(s, true)) {
+            backend.inner.last_grammar->allowed(st, allow);
+            if (tid < 0 || static_cast<size_t>(tid) >= allow.size() || !allow[static_cast<size_t>(tid)]) return false;
+            st = backend.inner.last_grammar->advance(st, tid);
+          }
+          backend.inner.last_grammar->allowed(st, allow);
+          return allow[static_cast<size_t>(tok.data().eos)] != 0;
+        };
+        check(gr_accepts("{\"ok\":true}"), "mistral5 composite union GBNF accepts valid JSON object");
+        check(gr_accepts("[TOOL_CALLS]fn[ARGS]{\"x\":42}"), "mistral5 composite union GBNF accepts valid strict tool call");
+        check(!gr_accepts("plain text not json"), "mistral5 composite union GBNF rejects plain text");
+        check(!gr_accepts("[TOOL_CALLS]fn[ARGS]{\"x\":\"bad\"}"), "mistral5 composite union GBNF rejects schema-invalid tool call");
+
+        auto res_rf_req = api.chat(json{
+            {"model", "mistral5-nano-95b"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "required"},
+            {"response_format", {{"type", "json_object"}}},
+            {"temperature", 0},
+        }.dump());
+        check(res_rf_req.reply.status == 400, "mistral5 strict required + response_format=json_object still rejected with 400");
+      }
 
       for (const char* tc : {"auto", "required"}) {
         auto res_stop = api.chat(json{
@@ -4142,7 +4175,8 @@ void test_mistral5_tekken_and_serve_protocol() {
               "mistral5 strict auto: valid streaming call emits complete arguments and finish_reason=tool_calls");
       }
 
-      // Non-Mistral Qwen4 dialect rejects strict:true under tool_choice="auto" with HTTP 400
+      // v0.8.0: Qwen4 dialect supports lazy strict:true under tool_choice="auto" when <tool_call> trigger token exists,
+      // and rejects with HTTP 400 when the trigger token is absent from vocabulary.
       static constexpr const char* kQwenTmpl =
           "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
           "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
@@ -4158,14 +4192,44 @@ void test_mistral5_tekken_and_serve_protocol() {
       qac.model_id = "qwen4-test";
       qac.reuse = false;
       vx::serve::Api qapi(qsched, qtok, &qtmpl, qtrie, qac);
-      auto res_q = qapi.chat(json{
-          {"model", "qwen4-test"},
-          {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
-          {"tools", strict_tools},
-          {"tool_choice", "auto"},
-          {"temperature", 0},
-      }.dump());
-      check(res_q.reply.status == 400, "non-Mistral dialect rejects strict:true under tool_choice=auto with 400");
+      {
+        auto q_auto_seq = qtok.encode("<tool_call>\n<function=fn>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call>", true);
+        q_auto_seq.push_back(qtok.data().eos);
+        qbackend.set_script(q_auto_seq);
+        auto res_q = qapi.chat(json{
+            {"model", "qwen4-test"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "auto"},
+            {"temperature", 0},
+            {"enable_thinking", false},
+        }.dump());
+        check(res_q.reply.status == 200, "qwen4 dialect supports lazy strict:true under tool_choice=auto (200)");
+        const json jq = json::parse(res_q.reply.body);
+        check(jq["choices"][0]["finish_reason"] == "tool_calls" &&
+                  jq["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == "{\"x\":42}",
+              "qwen4 lazy strict auto parses schema-valid tool call");
+      }
+      {
+        auto vd_notrig = make_test_vocab(kQwenTmpl);
+        for (auto& t : vd_notrig.tokens) {
+          if (t == "<tool_call>") t = "<unused_tc>";
+        }
+        vx::serve::Tokenizer nt_tok(std::move(vd_notrig));
+        auto nt_trie = make_trie(nt_tok);
+        ScriptedBackend nt_be(nt_tok.n_vocab(), nt_tok.data().eos);
+        vx::serve::Scheduler nt_sc(nt_be, qsc);
+        vx::serve::Api nt_api(nt_sc, nt_tok, &qtmpl, nt_trie, qac);
+        auto res_nt = nt_api.chat(json{
+            {"model", "qwen4-test"},
+            {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})},
+            {"tools", strict_tools},
+            {"tool_choice", "auto"},
+            {"temperature", 0},
+        }.dump());
+        check(res_nt.reply.status == 400, "strict:true under tool_choice=auto returns 400 when trigger token is missing");
+        nt_sc.stop();
+      }
 
       // Qwen4 strict required streaming must hold back deltas until complete call (no partial tool_calls on truncation)
       {
@@ -5508,6 +5572,948 @@ void test_v070_gemma4_spm_and_serve_protocol() {
   }
 }
 
+void test_v080_production_completeness() {
+  static constexpr const char* kTmpl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+
+  // 1. Tokenizer fallback pre-tokenizers (qwen2, default, empty) + make_fallback_chat_template + load_cli_prompt_file
+  {
+    for (const char* pre_name : {"qwen2", "default", ""}) {
+      auto vd = make_test_vocab(kTmpl);
+      vd.pre = pre_name;
+      vx::serve::Tokenizer ft(std::move(vd));
+      const auto ids = ft.encode("Hello 123!", false);
+      check(ft.decode(ids) == "Hello 123!", "fallback pre-tokenizer roundtrip");
+    }
+    auto vd_notmpl = make_test_vocab("");
+    vx::serve::Tokenizer tok_nt(std::move(vd_notmpl));
+    auto fb_tmpl = vx::serve::make_fallback_chat_template(tok_nt, false, false);
+    const std::string rendered = fb_tmpl->render(
+        json::array({json{{"role", "user"}, {"content", "hi"}}}), json(nullptr), true, json{{"enable_thinking", false}});
+    check(rendered.find("<|im_start|>user\nhi<|im_end|>") != std::string::npos, "fallback ChatML renders user message");
+
+    const auto tmp_json = std::filesystem::temp_directory_path() /
+                          ("vx-cli-prompts-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+    {
+      std::ofstream out(tmp_json);
+      out << R"({"name":"test","items":[{"id":"a","tokens":[65,66,67]},{"id":"b","tokens":[68,69]}]})";
+    }
+    struct TmpDel {
+      std::filesystem::path p;
+      ~TmpDel() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } del{tmp_json};
+    const auto seqs = vx::serve::load_cli_prompt_file(tmp_json.string());
+    check(seqs.size() == 2 && seqs[0].tokens == std::vector<int32_t>{65, 66, 67} &&
+              seqs[1].tokens == std::vector<int32_t>{68, 69},
+          "load_cli_prompt_file parses multi-item JSON token sequences");
+  }
+
+  // 2. Multi-choice n=1..16, multi-prompt completions, /slots, /props, /v1/embeddings, /tokenize, /metrics, runtime LoRA
+  {
+    vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+    vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.max_slots = 8;
+    mc.max_context = 4096;
+    mc.max_rows = 8;
+    mc.eos_after = 3;
+    auto be = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "qwen4-v080-test";
+    ac.model_path = "/models/qwen4.gguf";
+    ac.reuse = false;
+    ac.temperature = 0.0f;
+    ac.validate_lora_path = [](const std::string& p, std::string& err) -> bool {
+      if (p.find("blocked") != std::string::npos) {
+        err = "blocked by path policy";
+        return false;
+      }
+      return true;
+    };
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    // 2a. n=3 non-stream chat completions
+    {
+      auto r = api.chat(json{
+          {"model", "qwen4-v080-test"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"n", 3},
+          {"max_tokens", 4},
+          {"temperature", 0.7},
+          {"seed", 42},
+          {"stream", false},
+      }.dump());
+      check(r.reply.status == 200, "chat n=3 non-stream returns 200");
+      const json j = json::parse(r.reply.body);
+      check(j["choices"].size() == 3 && j["choices"][0]["index"] == 0 &&
+                j["choices"][1]["index"] == 1 && j["choices"][2]["index"] == 2,
+            "chat n=3 returns 3 indexed choices");
+      check(j["usage"]["completion_tokens"].get<int>() >= 3, "chat n=3 aggregates completion_tokens");
+    }
+
+    // 2b. n=2 streaming chat completions (single [DONE] + choice indices 0 & 1)
+    {
+      auto r = api.chat(json{
+          {"model", "qwen4-v080-test"},
+          {"messages", json::array({json{{"role", "user"}, {"content", "hi"}}})},
+          {"n", 2},
+          {"max_tokens", 3},
+          {"temperature", 0.7},
+          {"stream", true},
+          {"stream_options", {{"include_usage", true}}},
+      }.dump());
+      check(r.stream != nullptr, "chat n=2 stream opens");
+      std::set<int> seen_idx;
+      int done_count = 0;
+      bool saw_usage = false;
+      for (;;) {
+        std::string ev;
+        bool to = false;
+        if (!r.stream->pop(ev, 5000, to)) break;
+        if (ev == "[DONE]") { ++done_count; continue; }
+        const json cj = json::parse(ev);
+        if (cj.contains("choices")) {
+          for (const auto& ch : cj["choices"]) seen_idx.insert(ch["index"].get<int>());
+        }
+        if (cj.contains("usage") && !cj["usage"].is_null()) saw_usage = true;
+      }
+      check(seen_idx.count(0) && seen_idx.count(1) && done_count == 1 && saw_usage,
+            "chat n=2 stream emits both choice indices, aggregated usage, and single [DONE]");
+    }
+
+    // 2c. n=0 and n=17 rejected with 400
+    check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":0})").reply.status == 400, "chat n=0 -> 400");
+    check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"n":17})").reply.status == 400, "chat n=17 -> 400");
+
+    // 2d. Multi-item prompt array + n=2 on /v1/completions (non-stream & stream)
+    {
+      auto r = api.completions(json{
+          {"model", "qwen4-v080-test"},
+          {"prompt", json::array({"alpha", "beta"})},
+          {"n", 2},
+          {"max_tokens", 3},
+          {"stream", false},
+      }.dump());
+      check(r.reply.status == 200, "completions multi-prompt x n=2 non-stream returns 200");
+      const json j = json::parse(r.reply.body);
+      check(j["choices"].size() == 4 && j["choices"][3]["index"] == 3,
+            "completions 2 prompts x n=2 returns 4 indexed choices");
+
+      auto rs = api.completions(json{
+          {"model", "qwen4-v080-test"},
+          {"prompt", json::array({json::array({65, 66}), json::array({67, 68})})},
+          {"n", 1},
+          {"max_tokens", 2},
+          {"stream", true},
+      }.dump());
+      check(rs.stream != nullptr, "completions multi-token-array stream opens");
+      std::set<int> cidx;
+      int dones = 0;
+      for (;;) {
+        std::string ev;
+        bool to = false;
+        if (!rs.stream->pop(ev, 5000, to)) break;
+        if (ev == "[DONE]") { ++dones; continue; }
+        const json cj = json::parse(ev);
+        if (cj.contains("choices")) {
+          for (const auto& ch : cj["choices"]) cidx.insert(ch["index"].get<int>());
+        }
+      }
+      check(cidx.count(0) && cidx.count(1) && dones == 1,
+            "completions multi-token-array stream emits both indices and single [DONE]");
+    }
+
+    // 2e. /slots, /props, /tokenize (add_special + with_pieces), /metrics (histograms + vx_model_info)
+    {
+      const auto sl = api.slots();
+      check(sl.status == 200, "GET /slots returns 200");
+      const json jsl = json::parse(sl.body);
+      check(jsl.is_array() && jsl.size() == 8 && jsl[0].contains("is_processing") && jsl[0].contains("n_ctx"),
+            "GET /slots returns 8 slot objects with required fields");
+
+      const auto pr = api.props();
+      check(pr.status == 200, "GET /props returns 200");
+      const json jpr = json::parse(pr.body);
+      check(jpr["total_slots"] == 8 && jpr["model_path"] == "/models/qwen4.gguf" &&
+                jpr["default_generation_settings"]["n_ctx"] == 4096 && jpr["modalities"].contains("vision"),
+            "GET /props returns total_slots, model_path, default_generation_settings, modalities");
+
+      const auto tk = api.tokenize(R"({"content":"hi","add_special":true,"with_pieces":true})");
+      check(tk.status == 200, "POST /tokenize with_pieces returns 200");
+      const json jtk = json::parse(tk.body);
+      check(jtk["tokens"].is_array() && jtk["tokens"].size() == 2 &&
+                jtk["tokens"][0].is_object() && jtk["tokens"][0]["piece"] == "h",
+            "POST /tokenize with_pieces returns {id, piece} objects");
+
+      const auto mt = api.metrics();
+      check(mt.status == 200, "GET /metrics returns 200");
+      check(mt.body.find("vx_model_info{") != std::string::npos, "GET /metrics exposes vx_model_info");
+      check(mt.body.find("vx_time_to_first_token_seconds_bucket{") != std::string::npos,
+            "GET /metrics exposes TTFT Prometheus histogram");
+      check(mt.body.find("vx_time_per_output_token_seconds_bucket{") != std::string::npos,
+            "GET /metrics exposes ITL Prometheus histogram");
+      check(mt.body.find("vx_time_to_first_token_seconds_count{") != std::string::npos,
+            "GET /metrics exposes TTFT observation count");
+    }
+
+    // 2f. POST /v1/embeddings (float, array, tokens, base64, Matryoshka dimensions)
+    {
+      const auto e1 = api.embeddings(R"({"model":"qwen4-v080-test","input":"hello world"})");
+      check(e1.status == 200, "POST /v1/embeddings single string returns 200");
+      const json je1 = json::parse(e1.body);
+      check(je1["object"] == "list" && je1["data"].size() == 1 && je1["data"][0]["embedding"].size() == 64,
+            "embeddings returns 64-dim vector");
+      double norm2 = 0.0;
+      for (const auto& v : je1["data"][0]["embedding"]) norm2 += v.get<double>() * v.get<double>();
+      check(std::abs(std::sqrt(norm2) - 1.0) < 1e-4, "embeddings output is L2-normalized");
+
+      const auto e2 = api.embeddings(R"({"model":"qwen4-v080-test","input":["alpha","beta"]})");
+      check(e2.status == 200, "POST /v1/embeddings batch array returns 200");
+      const json je2 = json::parse(e2.body);
+      check(je2["data"].size() == 2 && je2["data"][0]["index"] == 0 && je2["data"][1]["index"] == 1 &&
+                je2["data"][0]["embedding"] != je2["data"][1]["embedding"],
+            "embeddings batch produces distinct indexed vectors");
+
+      const auto e_tok = api.embeddings(R"({"model":"qwen4-v080-test","input":[65,66,67]})");
+      check(e_tok.status == 200, "POST /v1/embeddings token-id array returns 200");
+
+      const auto e_b64 = api.embeddings(R"({"model":"qwen4-v080-test","input":"hello","encoding_format":"base64"})");
+      check(e_b64.status == 200, "POST /v1/embeddings base64 returns 200");
+      const json jeb = json::parse(e_b64.body);
+      check(jeb["data"][0]["embedding"].is_string() && jeb["data"][0]["embedding"].get<std::string>().size() == 344,
+            "embeddings base64 encodes 64 float32 values (256 bytes -> 344 base64 chars)");
+
+      const auto e_dim = api.embeddings(R"({"model":"qwen4-v080-test","input":"hello","dimensions":16})");
+      check(e_dim.status == 200, "POST /v1/embeddings Matryoshka dimensions=16 returns 200");
+      const json jed = json::parse(e_dim.body);
+      check(jed["data"][0]["embedding"].size() == 16, "embeddings Matryoshka truncated to 16 dims");
+      double dnorm2 = 0.0;
+      for (const auto& v : jed["data"][0]["embedding"]) dnorm2 += v.get<double>() * v.get<double>();
+      check(std::abs(std::sqrt(dnorm2) - 1.0) < 1e-4, "embeddings Matryoshka re-normalized to unit L2 norm");
+
+      check(api.embeddings(R"({"model":"qwen4-v080-test","input":"hello","dimensions":128})").status == 400,
+            "embeddings dimensions > model dim returns 400");
+    }
+
+    // 2g. Runtime LoRA hot-load & hot-unload via POST /v1/lora
+    {
+      const auto blk = api.lora_update(R"({"action":"load","path":"/tmp/blocked.gguf","scale":1.0})");
+      check(blk.status == 400, "POST /v1/lora load rejected by validate_lora_path (400)");
+
+      const auto ld = api.lora_update(R"({"action":"load","path":"/models/style_a.gguf","scale":0.75})");
+      check(ld.status == 200, "POST /v1/lora action=load returns 200");
+      const json jld = json::parse(ld.body);
+      check(jld["loaded"] == true && jld["adapters"].size() == 1 && jld["adapters"][0]["name"] == "style_a",
+            "POST /v1/lora action=load registers adapter");
+
+      const auto dup = api.lora_update(R"({"action":"load","path":"/models/style_a.gguf","scale":1.0})");
+      check(dup.status == 400, "POST /v1/lora duplicate load rejected with 400");
+
+      const auto ul = api.lora_update(R"({"action":"unload","name":"style_a"})");
+      check(ul.status == 200, "POST /v1/lora action=unload returns 200");
+      const json jul = json::parse(ul.body);
+      check(jul["unloaded"] == true && jul["adapters"].empty(), "POST /v1/lora action=unload removes adapter");
+
+      const auto nf = api.lora_update(R"({"action":"unload","name":"nonexistent"})");
+      check(nf.status == 404, "POST /v1/lora unload missing adapter returns 404");
+    }
+
+    // 2h. Qwen nested object/array tool schema + composite tools + response_format union grammar
+    {
+      const json nested_tools = json::array({json{
+          {"type", "function"},
+          {"function", {
+              {"name", "deploy"},
+              {"strict", true},
+              {"parameters", {
+                  {"type", "object"},
+                  {"properties", {
+                      {"ports", {{"type", "array"}, {"items", {{"type", "integer"}}}}},
+                      {"meta", {
+                          {"type", "object"},
+                          {"properties", {{"prod", {{"type", "boolean"}}}}},
+                          {"required", json::array({"prod"})},
+                          {"additionalProperties", false},
+                      }},
+                  }},
+                  {"required", json::array({"ports", "meta"})},
+                  {"additionalProperties", false},
+              }},
+          }},
+      }});
+      const std::string qg = api.render_tool_gbnf(nested_tools.dump(), "deploy", false);
+      check(grammar_accepts_text(
+                tok, trie, qg,
+                "<tool_call>\n<function=deploy>\n<parameter=ports>\n[80, 443]\n</parameter>\n<parameter=meta>\n{\"prod\":true}\n</parameter>\n</function>\n</tool_call>"),
+            "Qwen nested object/array tool GBNF accepts schema-valid nested call");
+      check(!grammar_accepts_text(
+                tok, trie, qg,
+                "<tool_call>\n<function=deploy>\n<parameter=ports>\n[\"bad\"]\n</parameter>\n<parameter=meta>\n{\"prod\":true}\n</parameter>\n</function>\n</tool_call>"),
+            "Qwen nested object/array tool GBNF rejects string inside integer array");
+      check(!grammar_accepts_text(
+                tok, trie, qg,
+                "<tool_call>\n<function=deploy>\n<parameter=ports>\n[80]\n</parameter>\n<parameter=meta>\n{\"prod\":123}\n</parameter>\n</function>\n</tool_call>"),
+            "Qwen nested object/array tool GBNF rejects wrong type inside nested object");
+    }
+
+    sched.stop();
+  }
+
+  // 3. Gemma 4 `vxg4str` allows '<' characters while rejecting embedded `<|"|>`
+  {
+    auto vd = make_test_vocab(kTmpl);
+    // Remove Qwen special tokens so Api::Impl activates gemma4_dialect (matching real Gemma 4 GGUF vocab).
+    for (auto& t : vd.tokens) {
+      if (t == "<think>") t = "<unused_th0>";
+      else if (t == "</think>") t = "<unused_th1>";
+      else if (t == "<tool_call>") t = "<unused_tc0>";
+      else if (t == "</tool_call>") t = "<unused_tc1>";
+    }
+    auto add_sp = [&](const char* txt) {
+      vd.tokens.emplace_back(txt);
+      vd.types.push_back(vx::serve::kTokControl);
+    };
+    add_sp("<|turn>");
+    add_sp("<turn|>");
+    add_sp("<|channel>");
+    add_sp("<channel|>");
+    add_sp("<|tool_call>");
+    add_sp("<tool_call|>");
+    add_sp("<|\"|>");
+    vx::serve::Tokenizer gtok(std::move(vd));
+    auto gtrie = make_trie(gtok);
+    ScriptedBackend gbe(gtok.n_vocab(), gtok.data().eos);
+    vx::serve::SchedConfig gsc;
+    gsc.park_slots = 0;
+    gsc.max_snapshots = 0;
+    vx::serve::Scheduler gsched(gbe, gsc);
+    vx::serve::ApiConfig gac;
+    gac.model_id = "gemma4-26b-a4b";
+    vx::serve::Api gapi(gsched, gtok, nullptr, gtrie, gac);
+
+    // Unsupported backend returns HTTP 501 for /v1/embeddings
+    check(gapi.embeddings(R"({"input":"hello"})").status == 501,
+          "POST /v1/embeddings returns 501 when backend does not support embeddings");
+
+    const json g_tools = json::array({json{
+        {"type", "function"},
+        {"function", {
+            {"name", "eval_code"},
+            {"strict", true},
+            {"parameters", {
+                {"type", "object"},
+                {"properties", {{"code", {{"type", "string"}}}}},
+                {"required", json::array({"code"})},
+                {"additionalProperties", false},
+            }},
+        }},
+    }});
+    const std::string g4_gbnf = gapi.render_tool_gbnf(g_tools.dump(), "eval_code", false);
+    check(grammar_accepts_text(gtok, gtrie, g4_gbnf, "<|tool_call>call:eval_code{code:<|\"|>if (a < b && c < 10) { return <div>ok</div>; }<|\"|>}<tool_call|>"),
+          "Gemma 4 vxg4str accepts '<' and HTML tags inside string parameter");
+    check(grammar_accepts_text(gtok, gtrie, g4_gbnf, "<|tool_call>call:eval_code{code:<|\"|>edge<|\"|<|<|<|<|\"|>}<tool_call|>"),
+          "Gemma 4 vxg4str accepts partial delimiter prefixes '<|\"|' followed by '<'");
+    check(grammar_accepts_text(gtok, gtrie, g4_gbnf, "<|tool_call>call:eval_code{code:<|\"|>tail<|\"|<|\"|>}<tool_call|>"),
+          "Gemma 4 vxg4str accepts trailing '<|\"|' immediately before closing delimiter");
+    check(!grammar_accepts_text(gtok, gtrie, g4_gbnf, "<|tool_call>call:eval_code{code:<|\"|>bad<|\"|>extra<|\"|>}<tool_call|>"),
+          "Gemma 4 vxg4str still rejects unescaped embedded '<|\"|>' delimiter");
+    gsched.stop();
+  }
+
+  // 4. Logprobs stop-sequence tail trimming + /v1/completions echo prompt logprobs alignment
+  {
+    struct LogprobScriptedBackend final : vx::serve::Backend {
+      vx::serve::BackendInfo bi;
+      std::vector<int32_t> script;
+      size_t idx = 0;
+      int pos = 0;
+      bool used = false;
+      vx::serve::BackendStats st;
+      LogprobScriptedBackend(int32_t nv, int32_t eos) {
+        bi.name = "lp-scripted";
+        bi.n_vocab = nv;
+        bi.eos = {eos};
+        bi.max_slots = 2;
+        bi.max_context = 1024;
+        bi.max_rows = 2;
+      }
+      const vx::serve::BackendInfo& info() const override { return bi; }
+      int open() override { if (used) return -1; used = true; pos = 0; idx = 0; return 0; }
+      void close(int) override { used = false; pos = 0; idx = 0; }
+      int position(int) const override { return pos; }
+      void prefill(std::vector<vx::serve::PrefillItem>& items) override {
+        for (auto& it : items) {
+          pos += static_cast<int>(it.tokens.size());
+          if (it.want_logits) {
+            it.logits.assign(static_cast<size_t>(bi.n_vocab), -10.f);
+            const int32_t t0 = idx < script.size() ? script[idx++] : bi.eos[0];
+            it.logits[static_cast<size_t>(t0)] = 10.f;
+          }
+        }
+      }
+      void decode(std::vector<vx::serve::DecodeItem>& items) override {
+        for (auto& it : items) {
+          ++pos;
+          const int32_t tok = idx < script.size() ? script[idx++] : bi.eos[0];
+          it.out = {tok};
+          if (it.want_top_logprobs >= 0) {
+            std::vector<float> z(static_cast<size_t>(bi.n_vocab), -10.f);
+            z[static_cast<size_t>(tok)] = 10.f;
+            it.logprobs.push_back(vx::serve::compute_token_logprob(z.data(), z.size(), tok, it.want_top_logprobs));
+          }
+        }
+      }
+      vx::serve::BackendStats stats() const override { return st; }
+    };
+
+    vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+    vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+    LogprobScriptedBackend be(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "lp-test";
+    ac.reuse = false;
+    ac.temperature = 0.0f;
+    vx::serve::Api api(sched, tok, &tmpl, nullptr, ac);
+
+    // 4a. Stop sequence "STOP" trimmed from both content AND logprobs.content
+    be.script = tok.encode("helloSTOP", false);
+    be.script.push_back(tok.data().eos);
+    auto rc = api.chat(json{
+        {"model", "lp-test"},
+        {"messages", json::array({json{{"role", "user"}, {"content", "go"}}})},
+        {"stop", json::array({"STOP"})},
+        {"logprobs", true},
+        {"top_logprobs", 1},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump());
+    check(rc.reply.status == 200, "stop+logprobs chat returns 200");
+    const json jrc = json::parse(rc.reply.body);
+    check(jrc["choices"][0]["message"]["content"] == "hello", "stop trimmed from content");
+    check(jrc["choices"][0]["logprobs"]["content"].size() == 5,
+          "stop sequence tokens trimmed from logprobs.content");
+
+    // 4b. /v1/completions echo:true prepends prompt tokens with null logprobs & monotonic offsets
+    be.script = tok.encode("cd", false);
+    be.script.push_back(tok.data().eos);
+    auto rcm = api.completions(json{
+        {"model", "lp-test"},
+        {"prompt", "ab"},
+        {"echo", true},
+        {"logprobs", 1},
+        {"max_tokens", 4},
+        {"temperature", 0},
+        {"stream", false},
+    }.dump());
+    check(rcm.reply.status == 200, "completions echo+logprobs returns 200");
+    const json jcm = json::parse(rcm.reply.body);
+    const json& clp = jcm["choices"][0]["logprobs"];
+    check(clp["tokens"].size() == 4 && clp["tokens"][0] == "a" && clp["tokens"][1] == "b" &&
+              clp["tokens"][2] == "c" && clp["tokens"][3] == "d",
+          "echo logprobs includes prompt + completion tokens in order");
+    check(clp["token_logprobs"][0].is_null() && clp["token_logprobs"][1].is_null() &&
+              clp["token_logprobs"][2].is_number() && clp["token_logprobs"][3].is_number(),
+          "echo logprobs sets null for prompt tokens and numeric logprobs for generated tokens");
+    check(clp["text_offset"][0] == 0 && clp["text_offset"][1] == 1 &&
+              clp["text_offset"][2] == 2 && clp["text_offset"][3] == 3,
+          "echo logprobs text_offset aligns continuously across prompt and completion");
+
+    sched.stop();
+  }
+
+  // 5. Live HTTP Keep-Alive, /slots, /props, /v1/embeddings, and 503 server_busy overload guard while /health stays 200
+  {
+    vx::serve::Tokenizer tok(make_test_vocab(kTmpl));
+    vx::serve::ChatTemplate tmpl(kTmpl, "", "<|im_end|>");
+    vx::serve::MockConfig mc;
+    mc.n_vocab = tok.n_vocab();
+    mc.eos = {tok.data().eos};
+    mc.max_slots = 8;
+    mc.max_context = 2048;
+    mc.max_rows = 8;
+    mc.window_ms = 60;
+    mc.eos_after = 20;
+    auto be = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "http-v080-test";
+    ac.model_path = "/models/test.gguf";
+    ac.reuse = false;
+    vx::serve::Api api(sched, tok, &tmpl, nullptr, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.threads = 4;  // max_concurrent_req = 4 (+2 reserved threads for /health, /slots, /props, /metrics)
+    hc.keep_alive_timeout_s = 30;
+    hc.keep_alive_max_count = 100;
+    vx::serve::HttpServer srv(api, hc);
+    srv.start();
+    const int port = srv.port();
+
+    // 5a. Keep-Alive reuse across /health, /slots, /props, /v1/embeddings
+    {
+      httplib::Client cli("127.0.0.1", port);
+      cli.set_keep_alive(true);
+      auto r_h = cli.Get("/health");
+      auto r_s = cli.Get("/slots");
+      auto r_p = cli.Get("/props");
+      auto r_e = cli.Post("/v1/embeddings", R"({"input":"keepalive"})", "application/json");
+      check(r_h && r_h->status == 200 && r_s && r_s->status == 200 &&
+                r_p && r_p->status == 200 && r_e && r_e->status == 200,
+            "HTTP Keep-Alive serves /health, /slots, /props, /v1/embeddings over one connection");
+    }
+
+    // 5b. Saturate all 4 worker streams -> 5th generation returns 503 server_busy while /health & /slots stay 200
+    {
+      std::atomic<int> streams_started{0};
+      std::atomic<bool> release_streams{false};
+      std::vector<std::thread> workers;
+      const std::string body = R"({"model":"http-v080-test","messages":[{"role":"user","content":"slow"}],"stream":true,"max_tokens":20})";
+      for (int i = 0; i < 4; ++i) {
+        workers.emplace_back([&, port]() {
+          httplib::Client c("127.0.0.1", port);
+          c.set_read_timeout(10);
+          bool counted = false;
+          (void)c.Post("/v1/chat/completions", httplib::Headers{}, body, "application/json", [&](const char*, size_t) {
+            if (!counted) {
+              counted = true;
+              streams_started.fetch_add(1, std::memory_order_release);
+            }
+            return !release_streams.load(std::memory_order_acquire);
+          });
+        });
+      }
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (streams_started.load(std::memory_order_acquire) < 4 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      check(streams_started.load(std::memory_order_acquire) == 4, "4 concurrent SSE streams established");
+
+      httplib::Client probe("127.0.0.1", port);
+      probe.set_read_timeout(5);
+      auto r_busy = probe.Post("/v1/chat/completions",
+                               R"({"model":"http-v080-test","messages":[{"role":"user","content":"overflow"}],"stream":false,"max_tokens":2})",
+                               "application/json");
+      check(r_busy && r_busy->status == 503 && r_busy->body.find("server_busy") != std::string::npos &&
+                r_busy->get_header_value("Retry-After") == "1",
+            "5th request under full stream saturation returns HTTP 503 server_busy with Retry-After");
+
+      auto r_health = probe.Get("/health");
+      auto r_slots = probe.Get("/slots");
+      check(r_health && r_health->status == 200 && r_slots && r_slots->status == 200,
+            "/health and /slots stay 200 responsive on reserved threads during 100% stream saturation");
+
+      release_streams.store(true, std::memory_order_release);
+      for (auto& th : workers) th.join();
+
+      // Wait briefly for server stream completion deleters to release active_streams
+      bool recovered = false;
+      for (int attempt = 0; attempt < 30; ++attempt) {
+        auto r_ok = probe.Post("/v1/embeddings", R"({"input":"recovered"})", "application/json");
+        if (r_ok && r_ok->status == 200) {
+          recovered = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      check(recovered, "HTTP server recovers immediately after saturated streams close");
+    }
+
+    srv.begin_shutdown([&]() { sched.stop(); });
+  }
+}
+
+void test_v080_codex_r1_regressions() {
+  struct WaitSink final : public vx::serve::Sink {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<int32_t> toks;
+    vx::serve::Finish fin = vx::serve::Finish::None;
+    vx::serve::Usage usage{};
+    std::string err;
+    bool done = false;
+    bool on_tokens(const int32_t* t, size_t n) override {
+      std::lock_guard lk(mu);
+      toks.insert(toks.end(), t, t + n);
+      return true;
+    }
+    bool cancelled() const override { return false; }
+    void on_done(vx::serve::Finish f, const vx::serve::Usage& u, const std::string& e) override {
+      std::lock_guard lk(mu);
+      fin = f;
+      usage = u;
+      err = e;
+      done = true;
+      cv.notify_all();
+    }
+    bool wait_ms(int ms = 5000) {
+      std::unique_lock lk(mu);
+      return cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return done; });
+    }
+  };
+
+  // 1) [P0 #1] Sleep/wake snapshot ID collision guard when snapshots_survive_sleep == false (Gemma4/Mistral5 contract)
+  {
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 128;
+    mc.eos = {1};
+    mc.max_slots = 4;
+    mc.max_context = 512;
+    mc.max_rows = 8;
+    mc.kv_bytes_per_token = 4096;  // positive like Gemma4 & Mistral5!
+    mc.clear_snapshots_on_sleep = true;
+    auto be = vx::serve::make_mock_backend(mc);
+    check(!be->info().snapshots_survive_sleep && be->info().kv_bytes_per_token == 4096,
+          "R1-1: backend declares snapshots_survive_sleep=false with positive kv_bytes_per_token");
+
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 4;
+    sc.min_reuse_tokens = 16;
+    vx::serve::Scheduler sched(*be, sc);
+
+    auto run_prompt = [&](const std::vector<int32_t>& prompt, bool reuse) {
+      auto sk = std::make_shared<WaitSink>();
+      vx::serve::GenRequest g;
+      g.prompt = prompt;
+      g.max_tokens = 6;
+      g.seed = 42;
+      g.reuse = reuse;
+      g.sink = sk;
+      (void)sched.submit(std::move(g));
+      check(sk->wait_ms(5000) && sk->fin == vx::serve::Finish::Length, "R1-1: request completed");
+      return std::make_pair(sk->toks, sk->usage.reused);
+    };
+
+    std::vector<int32_t> prompt_a, prompt_b;
+    for (int i = 0; i < 24; ++i) {
+      prompt_a.push_back(10 + i);
+      prompt_b.push_back(50 + i);
+    }
+    std::vector<int32_t> prompt_a_ext = prompt_a;
+    prompt_a_ext.push_back(99);
+
+    // Baseline without reuse
+    const auto [ref_toks, ref_reused] = run_prompt(prompt_a_ext, false);
+    check(ref_reused == 0 && ref_toks.size() == 6, "R1-1: baseline prompt A+suffix produced 6 tokens");
+
+    // Save snapshot for Prompt A (ID=1), sleep (destroys snapshots & resets ID counter to 1), wake via Prompt B (gets ID=1!)
+    (void)run_prompt(prompt_a, true);
+    sched.request_sleep();
+    const auto sleep_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!be->sleeping() && std::chrono::steady_clock::now() < sleep_dl) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    check(be->sleeping(), "R1-1: backend entered sleep");
+    (void)run_prompt(prompt_b, true);
+    check(!be->sleeping(), "R1-1: backend woke for prompt B");
+
+    // Now run Prompt A + suffix with reuse=true: MUST NOT restore Prompt B's KV via collided snapshot ID=1!
+    const auto [post_toks, post_reused] = run_prompt(prompt_a_ext, true);
+    check(post_reused == 0 && post_toks == ref_toks,
+          "R1-1 [P0]: post-sleep Prompt A+suffix does not collide with Prompt B snapshot ID=1");
+    sched.stop();
+  }
+
+  // 2) [P1 #3] Multi-replica LoRA hot-load & hot-unload atomic rollback + faulted-replica exclusion
+  {
+    std::atomic<bool> fail_rep1_unload{false};
+    std::atomic<bool> fail_rep1_load{false};
+    std::atomic<bool> fail_rep0_load{false};
+
+    vx::serve::MockConfig mc0;
+    mc0.n_vocab = 64;
+    mc0.eos = {1};
+    mc0.max_slots = 4;
+    mc0.lora_adapters = {
+        vx::serve::LoraAdapterState{"ad_a", "/tmp/ad_a.gguf", 0.5f, 16.0f, 4},
+        vx::serve::LoraAdapterState{"ad_b", "/tmp/ad_b.gguf", 1.25f, 16.0f, 4},
+    };
+    mc0.lora_load_hook = [&](const std::string&, float, std::string& e) -> bool {
+      if (fail_rep0_load.load(std::memory_order_acquire)) {
+        e = "injected rep0 rollback load failure";
+        return false;
+      }
+      return true;
+    };
+    vx::serve::MockConfig mc1 = mc0;
+    mc1.lora_load_hook = [&](const std::string&, float, std::string& e) -> bool {
+      if (fail_rep1_load.load(std::memory_order_acquire)) {
+        e = "injected rep1 load failure";
+        return false;
+      }
+      return true;
+    };
+    mc1.lora_unload_hook = [&](const std::string&, std::string& e) -> bool {
+      if (fail_rep1_unload.load(std::memory_order_acquire)) {
+        e = "injected rep1 unload failure";
+        return false;
+      }
+      return true;
+    };
+
+    auto be0 = vx::serve::make_mock_backend(mc0);
+    auto be1 = vx::serve::make_mock_backend(mc1);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be0, sc);
+    sched.add_replica(*be1);
+
+    // 2a. Middle-adapter unload failure on replica 1 -> replica 0 rolls back to exact [ad_a (0.5), ad_b (1.25)] order & scales
+    fail_rep1_unload.store(true, std::memory_order_release);
+    std::string err;
+    const auto ust = sched.unload_lora_adapter("ad_a", err);
+    check(ust != vx::serve::LoraScaleStatus::Ok, "R1-2a: multi-replica unload fails when replica 1 fails");
+    const auto ads0_after_u = be0->lora_adapters_state();
+    const auto ads1_after_u = be1->lora_adapters_state();
+    check(ads0_after_u.size() == 2 && ads1_after_u.size() == 2 &&
+              ads0_after_u[0].name == "ad_a" && std::fabs(ads0_after_u[0].scale - 0.5f) < 1e-5f &&
+              ads0_after_u[1].name == "ad_b" && std::fabs(ads0_after_u[1].scale - 1.25f) < 1e-5f &&
+              !sched.backend_faulted(),
+          "R1-2a: replica 0 rolled back middle-adapter unload preserving exact order & scales");
+    fail_rep1_unload.store(false, std::memory_order_release);
+
+    // 2b. Hot-load failure on replica 1 -> replica 0 rolls back to exact [ad_a, ad_b]
+    fail_rep1_load.store(true, std::memory_order_release);
+    err.clear();
+    const auto lst = sched.load_lora_adapter("/tmp/ad_c.gguf", 0.75f, err);
+    check(lst != vx::serve::LoraScaleStatus::Ok, "R1-2b: multi-replica load fails when replica 1 fails");
+    const auto ads0_after_l = be0->lora_adapters_state();
+    check(ads0_after_l.size() == 2 && ads0_after_l[0].name == "ad_a" && ads0_after_l[1].name == "ad_b" &&
+              !sched.backend_faulted(),
+          "R1-2b: replica 0 rolled back failed multi-replica load cleanly");
+    fail_rep1_load.store(false, std::memory_order_release);
+
+    // 2c. Rollback itself fails on replica 0 -> replica 0 latched faulted & requests route strictly to healthy replica 1
+    fail_rep1_unload.store(true, std::memory_order_release);
+    fail_rep0_load.store(true, std::memory_order_release);
+    err.clear();
+    const auto fst = sched.unload_lora_adapter("ad_b", err);
+    check(fst == vx::serve::LoraScaleStatus::Faulted && !sched.backend_faulted() &&
+              sched.backend_fault_message().find("rollback failed") != std::string::npos,
+          "R1-2c: failed rollback latches fault on diverged replica 0 while healthy replica 1 stays alive");
+    // [Codex R2 P1-3] Verify public LoRA state & API /v1/lora NEVER expose uncommitted state [ad_a] after failed rollback!
+    {
+      const std::string lj = sched.lora_json();
+      const auto lads = sched.lora_adapters_state();
+      check(lads.size() == 2 && lads[0].name == "ad_a" && lads[1].name == "ad_b" &&
+                lj.find("\"ad_a\"") != std::string::npos && lj.find("\"ad_b\"") != std::string::npos,
+            "R1-2c: sched.lora_json() and lora_adapters_state() preserve committed [ad_a, ad_b] after failed rollback");
+      vx::serve::VocabData vd_l = make_test_vocab("");
+      vx::serve::Tokenizer tok_l(vd_l);
+      vx::serve::ApiConfig ac_l;
+      ac_l.model_id = "lora-rb-test";
+      vx::serve::Api api_l(sched, tok_l, nullptr, nullptr, ac_l);
+      const auto rep_lora = api_l.lora_list();
+      check(rep_lora.status == 200 &&
+                rep_lora.body.find("\"ad_a\"") != std::string::npos &&
+                rep_lora.body.find("\"ad_b\"") != std::string::npos,
+            "R1-2c: GET /v1/lora API still reports committed [ad_a, ad_b] from healthy replica 1");
+    }
+    const uint64_t w0_before = be0->stats().windows;
+    const uint64_t w1_before = be1->stats().windows;
+    // Send 4 requests through scheduler -> ALL must route exclusively to healthy replica 1 (0 windows on faulted replica 0)!
+    for (int i = 0; i < 4; ++i) {
+      auto sk = std::make_shared<WaitSink>();
+      vx::serve::GenRequest g;
+      g.prompt = {5, 6, 7};
+      g.max_tokens = 2;
+      g.seed = static_cast<uint64_t>(100 + i);
+      g.sink = sk;
+      (void)sched.submit(std::move(g));
+      check(sk->wait_ms(5000) && sk->fin == vx::serve::Finish::Length,
+            "R1-2c: request routes cleanly to healthy replica 1 while faulted replica 0 is excluded");
+    }
+    check(be0->stats().windows == w0_before && be1->stats().windows > w1_before,
+          "R1-2c: faulted replica 0 received 0 windows while healthy replica 1 served all requests");
+    sched.stop();
+  }
+
+  // 3) [P1 #4] Backend exception inside decode_wait() during concurrent /v1/embeddings must NOT std::terminate
+  {
+    std::atomic<bool> arm_fault{false};
+    std::atomic<bool> fired{false};
+    vx::serve::MockConfig mc;
+    mc.n_vocab = 64;
+    mc.eos = {1};
+    mc.max_slots = 4;
+    mc.max_rows = 8;
+    mc.lanes = 2;
+    mc.window_ms = 25.0;
+    mc.decode_wait_hook = [&](int) {
+      if (arm_fault.load(std::memory_order_acquire) && !fired.exchange(true, std::memory_order_acq_rel)) {
+        throw vx::DeviceFaultError(-1, "injected async lane fault during embed drain_lanes");
+      }
+    };
+    auto be = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.stagger = 1;  // force 2-lane async decode
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be, sc);
+
+    auto sk0 = std::make_shared<WaitSink>();
+    auto sk1 = std::make_shared<WaitSink>();
+    for (auto* skp : {&sk0, &sk1}) {
+      vx::serve::GenRequest g;
+      g.prompt = {5, 6, 7};
+      g.max_tokens = 20;
+      g.seed = 7;
+      g.sink = *skp;
+      (void)sched.submit(std::move(g));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    arm_fault.store(true, std::memory_order_release);
+
+    std::vector<float> emb;
+    std::string eerr;
+    int estatus = 0;
+    const bool eok = sched.embed({5, 6, 7}, emb, eerr, &estatus);
+    check(!eok && estatus == 503 && sched.backend_faulted(),
+          "R1-3: DeviceFaultError in decode_wait() during embed returns 503 and latches fault without terminating");
+    check(sk0->wait_ms(5000) && sk0->fin == vx::serve::Finish::Error &&
+              sk1->wait_ms(5000) && sk1->fin == vx::serve::Finish::Error,
+          "R1-3: concurrent active decode requests fail cleanly after lane fault");
+    sched.stop();
+  }
+
+  // 4) [P1 #9] Default Keep-Alive = 5s/100 & idle Keep-Alive clients must NOT starve /health or new requests
+  {
+    vx::serve::HttpConfig def_hc;
+    check(def_hc.keep_alive_timeout_s == 5 && def_hc.keep_alive_max_count == 100,
+          "R1-4: HttpConfig defaults restore safe Keep-Alive timeout (5s) and max count (100)");
+
+    vx::serve::VocabData vd = make_test_vocab("");
+    vx::serve::Tokenizer tok(vd);
+
+    vx::serve::MockConfig mc;
+    mc.n_vocab = static_cast<int32_t>(vd.tokens.size());
+    mc.eos = {vd.eos};
+    mc.max_slots = 4;
+    auto be = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "keepalive-test";
+    vx::serve::Api api(sched, tok, nullptr, nullptr, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.threads = 4;
+    vx::serve::HttpServer srv(api, hc);
+    srv.start();
+    const int port = srv.port();
+
+    // Open 8 independent persistent Keep-Alive clients (2x --threads) and leave all 8 idle sockets open!
+    std::vector<std::unique_ptr<httplib::Client>> idle_clients;
+    for (int i = 0; i < 8; ++i) {
+      auto c = std::make_unique<httplib::Client>("127.0.0.1", port);
+      c->set_keep_alive(true);
+      c->set_read_timeout(3);
+      auto r = c->Get("/health");
+      check(r && r->status == 200, "R1-4: idle Keep-Alive client established");
+      idle_clients.push_back(std::move(c));
+    }
+
+    // 9th client must get /health and /v1/embeddings immediately (< 1500 ms, NOT blocked for 5s/60s!)
+    const auto t0 = std::chrono::steady_clock::now();
+    httplib::Client probe("127.0.0.1", port);
+    probe.set_read_timeout(3);
+    auto rh = probe.Get("/health");
+    auto re = probe.Post("/v1/embeddings", R"({"input":"ab"})", "application/json");
+    const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+    check(rh && rh->status == 200 && re && re->status == 200 && dt_ms < 1500,
+          "R1-4: 8 idle Keep-Alive connections on --threads 4 do not starve /health or /v1/embeddings");
+
+    idle_clients.clear();
+    srv.begin_shutdown([&]() { sched.stop(); });
+  }
+
+  // 5) [P1 #11] /v1/completions echo:true + logprobs with add_bos=true excludes auto-BOS and aligns text_offset
+  {
+    vx::serve::VocabData vd = make_test_vocab("");
+    vd.bos = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back("<bos>");
+    vd.types.push_back(vx::serve::kTokControl);
+    vd.add_bos = true;
+    vx::serve::Tokenizer tok(vd);
+
+    vx::serve::MockConfig mc;
+    mc.n_vocab = static_cast<int32_t>(vd.tokens.size());
+    mc.eos = {vd.eos};
+    mc.max_slots = 4;
+    auto be = vx::serve::make_mock_backend(mc);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(*be, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "bos-echo-test";
+    vx::serve::Api api(sched, tok, nullptr, nullptr, ac);
+
+    const auto r = api.completions(
+        R"({"model":"bos-echo-test","prompt":"ab","echo":true,"logprobs":1,"max_tokens":2,"temperature":0})");
+    check(r.reply.status == 200, "R1-5: echo+logprobs completion with add_bos=true returned 200");
+    const auto j = json::parse(r.reply.body);
+    const std::string text = j["choices"][0]["text"].get<std::string>();
+    const auto& lp = j["choices"][0]["logprobs"];
+    check(text.rfind("ab", 0) == 0 && text.find("<bos>") == std::string::npos,
+          "R1-5: echoed completion text starts with 'ab' without '<bos>'");
+    bool has_bos_lp = false;
+    for (const auto& t : lp["tokens"]) {
+      if (t.get<std::string>() == "<bos>") has_bos_lp = true;
+    }
+    check(!has_bos_lp && lp["tokens"].size() >= 3 &&
+              lp["text_offset"][0].get<int>() == 0 &&
+              lp["text_offset"][2].get<int>() == 2,
+          "R1-5: echo logprobs excludes auto-prepended BOS and aligns first generated token text_offset to 2");
+
+    // Verify streaming echo+logprobs first generated token offset == 2 as well
+    const auto rs = api.completions(
+        R"({"model":"bos-echo-test","prompt":"ab","echo":true,"logprobs":1,"max_tokens":1,"temperature":0,"stream":true})");
+    check(rs.stream != nullptr, "R1-5: streaming echo+logprobs opened");
+    int first_gen_off = -1;
+    for (;;) {
+      std::string ev;
+      bool timed_out = false;
+      if (!rs.stream->pop(ev, 5000, timed_out)) break;
+      if (timed_out) break;
+      if (!ev.empty() && ev[0] == '{') {
+        const auto sj = json::parse(ev);
+        if (sj.contains("choices") && !sj["choices"].empty() &&
+            sj["choices"][0].contains("logprobs") && sj["choices"][0]["logprobs"].is_object()) {
+          first_gen_off = sj["choices"][0]["logprobs"]["text_offset"][0].get<int>();
+          break;
+        }
+      }
+    }
+    check(first_gen_off == 2, "R1-5: streaming echo+logprobs aligns first generated token text_offset to 2");
+    sched.stop();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5540,6 +6546,8 @@ int main() {
     test_pr48_r5_exact_prompt_reuse_only_for_pf_far();
     test_mistral5_tekken_and_serve_protocol();
     test_v070_gemma4_spm_and_serve_protocol();
+    test_v080_production_completeness();
+    test_v080_codex_r1_regressions();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

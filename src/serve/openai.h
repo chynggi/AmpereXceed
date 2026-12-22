@@ -21,6 +21,7 @@
 #include <string_view>
 
 #include "serve/sched.h"
+#include "vision/image.h"
 
 namespace vx::serve {
 
@@ -61,6 +62,13 @@ struct ApiConfig {
   int top_k = 0;
   bool reuse = true;                // conversation state reuse by default
   bool share_system_prompt = true;  // snapshot the system prompt once for every request that starts with it
+  vision::RemoteImagePolicy remote_images{};  // SSRF-safe public http(s):// remote image URL fetching
+  std::string model_path;           // displayed by /props
+  float presence_penalty = 0.f;     // server-default presence penalty
+  float frequency_penalty = 0.f;    // server-default frequency penalty
+  int penalty_last_n = 64;          // server-default penalty lookback window (-1 = full history)
+  // Optional path validator for runtime `POST /v1/lora` {"action":"load","path":...} (enforces --swap-dir / host policy).
+  std::function<bool(const std::string& path, std::string& err_out)> validate_lora_path;
 };
 
 struct HttpReply {
@@ -101,16 +109,20 @@ class Api {
   struct Result {
     HttpReply reply;                       // the whole reply (non-streaming, or an error)
     std::shared_ptr<EventQueue> stream;    // set for streaming: pull SSE payloads ("[DONE]" last)
-    uint64_t request = 0;                  // scheduler request id
+    uint64_t request = 0;                  // scheduler request id (first choice when n > 1)
     int64_t prompt_tokens = 0;             // tokenized prompt length
     std::shared_ptr<const std::atomic<int64_t>> reused_tokens;  // populated by Sink::on_admit() before first token
+    std::vector<uint64_t> requests = {};   // all scheduler request ids when n > 1 or multi-prompt
   };
   Result chat(const std::string& body, std::function<bool()> is_closed = {});
   Result completions(const std::string& body, std::function<bool()> is_closed = {});
+  HttpReply embeddings(const std::string& body);
   HttpReply health() const;
   HttpReply models() const;
   HttpReply model_by_id(const std::string& id) const;
   HttpReply status() const;
+  HttpReply slots() const;
+  HttpReply props() const;
   HttpReply metrics() const;
   HttpReply tokenize(const std::string& body) const;
   HttpReply detokenize(const std::string& body) const;

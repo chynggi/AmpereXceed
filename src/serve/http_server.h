@@ -17,10 +17,14 @@ struct HttpConfig {
   std::string api_key;          // required unless host is a loopback address
   std::string cors_allow_origin;  // "" = block cross-origin browser requests on unauthenticated localhost
   int threads = 32;             // connection threads (each streaming request holds one)
+  int read_timeout_s = 30;      // socket read timeout in seconds
+  int keep_alive_timeout_s = 5;        // HTTP/1.1 Keep-Alive idle timeout in seconds
+  int keep_alive_max_count = 100;      // max pipelined/reused requests per Keep-Alive TCP connection
   int header_read_timeout_ms = 10000;  // monotonic total deadline from request line to end of headers (Slowloris guard)
   int write_timeout_s = 600;           // socket write timeout in seconds (increase for 256K-1M long-context requests)
   int payload_max_mib = 64;            // maximum HTTP request body size in MiB (increase for large multimodal payloads)
   std::string access_log;       // file for one line per request ("" = none)
+  bool verbose = false;         // log request status and latency to stderr
 };
 
 bool is_loopback(const std::string& host);

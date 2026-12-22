@@ -649,12 +649,69 @@ void test_vit_encoder_and_serving() {
   }
 }
 
+void test_ssrf_and_gemma4_preprocess() {
+  // 1. SSRF IP literal classifier (IPv4 + IPv6 + IPv4-mapped IPv6)
+  for (const char* blocked : {
+           "127.0.0.1", "127.255.255.254", "0.0.0.0", "10.0.0.1", "10.255.255.255",
+           "172.16.0.1", "172.31.255.255", "192.168.0.1", "192.168.1.100",
+           "100.64.0.1", "100.127.255.254", "169.254.169.254", "224.0.0.1", "255.255.255.255",
+           "::1", "::", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1",
+           "::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:10.0.0.5", "::ffff:192.168.1.1"}) {
+    check(vx::vision::is_ssrf_blocked_ip(blocked), blocked);
+  }
+  for (const char* allowed : {
+           "8.8.8.8", "1.1.1.1", "93.184.216.34", "172.15.255.255", "172.32.0.1",
+           "100.63.255.255", "100.128.0.1", "2606:4700:4700::1111", "2001:4860:4860::8888",
+           "::ffff:8.8.8.8"}) {
+    check(!vx::vision::is_ssrf_blocked_ip(allowed), allowed);
+  }
+
+  // 2. decode_image_source() policy enforcement
+  {
+    vx::vision::RemoteImagePolicy pol;
+    pol.enabled = false;
+    bool threw = false;
+    try { (void)vx::vision::decode_image_source("https://example.com/a.png", pol); } catch (const std::exception&) { threw = true; }
+    check(threw, "decode_image_source rejects https URL when remote images disabled");
+  }
+  {
+    vx::vision::RemoteImagePolicy pol;
+    pol.enabled = true;
+    pol.allow_private = false;
+    for (const char* bad_url : {
+             "http://127.0.0.1:8080/secret.png",
+             "http://169.254.169.254/latest/meta-data",
+             "http://[::1]:8080/secret.png",
+             "file:///etc/passwd"}) {
+      bool threw = false;
+      try { (void)vx::vision::decode_image_source(bad_url, pol); } catch (const std::exception&) { threw = true; }
+      check(threw, bad_url);
+    }
+  }
+
+  // 3. Gemma 4 image preprocessing (16x16 patches, 3x3 spatial pooling, [0,1] -> [-1,1])
+  const auto bmp = make_bmp_rgb(96, 64, 255, 128, 0, false);
+  const auto img = vx::vision::decode_image_bytes(bmp.data(), bmp.size());
+  const auto pb = vx::vision::preprocess_gemma4_image(img, 16, 3, 280);
+  check(pb.grid_h > 0 && pb.grid_w > 0 && (pb.grid_h % 3) == 0 && (pb.grid_w % 3) == 0,
+        "Gemma 4 preprocess grid divisible by pooling kernel 3");
+  check((pb.grid_h / 3) * (pb.grid_w / 3) <= 280, "Gemma 4 preprocess respects soft token budget");
+  check(pb.patches.size() == static_cast<size_t>(pb.grid_h * pb.grid_w * 3 * 16 * 16),
+        "Gemma 4 preprocess patch tensor byte layout");
+  bool finite = true;
+  for (float v : pb.patches) {
+    if (!std::isfinite(v) || v < -1.05f || v > 1.05f) finite = false;
+  }
+  check(finite, "Gemma 4 preprocess normalized values bounded in [-1, 1]");
+}
+
 }  // namespace
 
 int main() {
   try {
     test_image_and_mrope();
     test_vit_encoder_and_serving();
+    test_ssrf_and_gemma4_preprocess();
     std::printf("vision_fixture: PASS (%d checks)\n", g_checks);
     return 0;
   } catch (const std::exception& e) {
