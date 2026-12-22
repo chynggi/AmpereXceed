@@ -262,7 +262,8 @@ class SpecEngine {
   void pp_abort_lanes();
 
   // T = 1 decode of `token` through the tree path (one certain row) - for tests against the S1 path.
-  std::vector<float> step_certain(int req, int32_t token);
+  // When `out_hidden` is non-null, copies the post-final-norm [n_embd] hidden state from `mixed` before any MTP pass.
+  std::vector<float> step_certain(int req, int32_t token, std::vector<float>* out_hidden = nullptr);
 
   // Request-slot snapshots (S6 conversation reuse): what a later turn needs to go on from the request's committed
   // position - S1's pools of the slot (GDN state, conv, PLE ring, raw-key ring, the KV / pooled pages of the positions,

@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -38,6 +39,8 @@ struct Mistral5Config {
   int prefill_chunk = 512;          // chunk size for chunked prefill
   bool prefill_chunk_explicit = false;  // true if --chunk was explicitly provided
   KvMode kv_mode = KvMode::F16;     // F16 (default), Int8, Q4, K16V8, K8V4, K32V16, or F32 (exact mode)
+  bool kv_ram = false;              // place MQA/Indexer KV cache in zero-copy mapped pinned host RAM (--kv-ram / VX_KV_RAM)
+  KvRamPolicy kv_ram_policy = KvRamPolicy::Unset;  // --kv-ram / VX_KV_RAM policy (ForceOff/Auto/ForceOn override VX_KV_RAM)
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU
   bool vram_margin_explicit = false; // true when --vram-margin-gb was passed explicitly
@@ -330,9 +333,14 @@ class Mistral5Engine {
   int position(int slot) const;
 
   // Chunked prefill for one slot (appending after slot's committed position).
+  // Optional `cancel_fn` is polled between prefill chunks to abort cleanly on client disconnect.
   void prefill(int slot, const std::vector<int32_t>& tokens, bool want_last_logits,
                std::vector<float>* logits_out, int32_t* argmax_out = nullptr,
-               bool want_all_logits = false, std::vector<std::vector<float>>* all_logits_out = nullptr);
+               bool want_all_logits = false, std::vector<std::vector<float>>* all_logits_out = nullptr,
+               const std::function<bool()>& cancel_fn = {});
+
+  // Last-token L2-normalized post-final-RMSNorm embedding [n_embd].
+  void embed(const std::vector<int32_t>& tokens, std::vector<float>& out);
 
   // Standard 1-token-per-slot batched decode (commits immediately).
   void decode_batch(const std::vector<StepRowIn>& rows, StepOut& out);

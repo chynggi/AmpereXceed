@@ -82,8 +82,183 @@ __global__ void vis_add_bias_pos_kernel(float* __restrict__ x,
   const int c = blockIdx.y * blockDim.x + threadIdx.x;
   if (r < N && c < H) {
     const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(H) + static_cast<size_t>(c);
-    x[idx] = x[idx] + bias[c] + pos[idx];
+    x[idx] = x[idx] + (bias ? bias[c] : 0.0f) + pos[idx];
   }
+}
+
+// Gemma 4 direct RMSNorm (optional weight w_opt, NO +1 offset) -> FP16 and/or FP32
+__global__ void __launch_bounds__(256)
+vis_rmsnorm_kernel(const float* __restrict__ x,
+                   const float* __restrict__ w_opt,
+                   int N, int H, float eps,
+                   __half* __restrict__ out_f16,
+                   float* __restrict__ out_f32) {
+  __shared__ float smem[32];
+  const int r = blockIdx.x;
+  if (r >= N) return;
+  const float* xr = x + static_cast<size_t>(r) * static_cast<size_t>(H);
+  float sq = 0.f;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    const float v = xr[i];
+    sq += v * v;
+  }
+  for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+  if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = sq;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    float v = (threadIdx.x < (blockDim.x >> 5)) ? smem[threadIdx.x] : 0.f;
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    if (threadIdx.x == 0) smem[0] = rsqrtf(v / static_cast<float>(H) + eps);
+  }
+  __syncthreads();
+  const float inv = smem[0];
+  const size_t base = static_cast<size_t>(r) * static_cast<size_t>(H);
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    const float val = xr[i] * inv * (w_opt ? w_opt[i] : 1.0f);
+    if (out_f16) out_f16[base + static_cast<size_t>(i)] = __float2half_rn(val);
+    if (out_f32) out_f32[base + static_cast<size_t>(i)] = val;
+  }
+}
+
+// Fused dst[r, c] += RMSNorm(sub[r, c], w, eps)
+__global__ void __launch_bounds__(256)
+vis_rmsnorm_residual_add_kernel(float* __restrict__ dst,
+                                const float* __restrict__ sub,
+                                const float* __restrict__ w_opt,
+                                int N, int H, float eps) {
+  __shared__ float smem[32];
+  const int r = blockIdx.x;
+  if (r >= N) return;
+  const float* sr = sub + static_cast<size_t>(r) * static_cast<size_t>(H);
+  float* dr = dst + static_cast<size_t>(r) * static_cast<size_t>(H);
+  float sq = 0.f;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    const float v = sr[i];
+    sq += v * v;
+  }
+  for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+  if ((threadIdx.x & 31) == 0) smem[threadIdx.x >> 5] = sq;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    float v = (threadIdx.x < (blockDim.x >> 5)) ? smem[threadIdx.x] : 0.f;
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    if (threadIdx.x == 0) smem[0] = rsqrtf(v / static_cast<float>(H) + eps);
+  }
+  __syncthreads();
+  const float inv = smem[0];
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    dr[i] += sr[i] * inv * (w_opt ? w_opt[i] : 1.0f);
+  }
+}
+
+// Gemma 4 Vision per-head Q/K RMSNorm + weightless V RMSNorm + 2D Axial RoPE in-place on [N, 3*H].
+// `rope_cos` / `rope_sin` layout: [N, DH] = [x(0..DH/4), x(0..DH/4), y(0..DH/4), y(0..DH/4)].
+__global__ void __launch_bounds__(128)
+vis_g4_qkv_norm_rope_kernel(float* __restrict__ qkv,
+                            const float* __restrict__ q_norm_w,
+                            const float* __restrict__ k_norm_w,
+                            const float* __restrict__ rope_cos,
+                            const float* __restrict__ rope_sin,
+                            int N, int H, int NH, int DH, float eps) {
+  __shared__ float s_q[128];
+  __shared__ float s_k[128];
+  __shared__ float s_v[128];
+  __shared__ float s_w[4];
+  const int p = blockIdx.x;
+  const int h = blockIdx.y;
+  if (p >= N || h >= NH) return;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  float* row = qkv + static_cast<size_t>(p) * static_cast<size_t>(3 * H);
+  const int ho = h * DH;
+  if (tid < DH) {
+    s_q[tid] = row[ho + tid];
+    s_k[tid] = row[H + ho + tid];
+    s_v[tid] = row[2 * H + ho + tid];
+  }
+  __syncthreads();
+
+  auto rms_head = [&](float* buf, const float* w_opt) {
+    float sq = (tid < DH) ? (buf[tid] * buf[tid]) : 0.f;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (warp == 0) {
+      float tot = (lane < 4) ? s_w[lane] : 0.f;
+      for (int off = 2; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+      if (lane == 0) s_w[0] = rsqrtf(tot / static_cast<float>(DH) + eps);
+    }
+    __syncthreads();
+    const float inv = s_w[0];
+    if (tid < DH) buf[tid] = buf[tid] * inv * (w_opt ? w_opt[tid] : 1.0f);
+    __syncthreads();
+  };
+
+  rms_head(s_q, q_norm_w);
+  rms_head(s_k, k_norm_w);
+  rms_head(s_v, nullptr);
+
+  // 2D Axial RoPE: apply rotate_half separately to X-half [0..spatial) and Y-half [spatial..DH)
+  const int spatial = DH >> 1;
+  const int nf = spatial >> 1;
+  const float* cr = rope_cos + static_cast<size_t>(p) * static_cast<size_t>(DH);
+  const float* sr = rope_sin + static_cast<size_t>(p) * static_cast<size_t>(DH);
+  auto apply_axial = [&](float* dst_row, const float* buf) {
+    if (tid < nf) {
+      const float cx = cr[tid], sx = sr[tid];
+      const float x0 = buf[tid], x1 = buf[tid + nf];
+      dst_row[tid] = x0 * cx - x1 * sx;
+      dst_row[tid + nf] = x1 * cx + x0 * sx;
+
+      const float cy = cr[spatial + tid], sy = sr[spatial + tid];
+      const float y0 = buf[spatial + tid], y1 = buf[spatial + tid + nf];
+      dst_row[spatial + tid] = y0 * cy - y1 * sy;
+      dst_row[spatial + tid + nf] = y1 * cy + y0 * sy;
+    }
+  };
+  apply_axial(row + ho, s_q);
+  apply_axial(row + H + ho, s_k);
+  if (tid < DH) row[2 * H + ho + tid] = s_v[tid];
+}
+
+// Gemma 4 Vision fused GeGLU: in [N, 2*FF] ([gate[0..FF), up[FF..2*FF)]) -> out_f16 [N, FF]
+__global__ void vis_g4_geglu_to_f16_kernel(const float* __restrict__ in,
+                                           __half* __restrict__ out_f16,
+                                           int N, int FF) {
+  const int r = blockIdx.x;
+  const int c = blockIdx.y * blockDim.x + threadIdx.x;
+  if (r >= N || c >= FF) return;
+  const float g = in[static_cast<size_t>(r) * static_cast<size_t>(2 * FF) + static_cast<size_t>(c)];
+  const float u = in[static_cast<size_t>(r) * static_cast<size_t>(2 * FF) + static_cast<size_t>(FF + c)];
+  const float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+  const float y = 0.5f * g * (1.0f + tanhf(inner)) * u;
+  out_f16[static_cast<size_t>(r) * static_cast<size_t>(FF) + static_cast<size_t>(c)] = __float2half_rn(y);
+}
+
+// Gemma 4 Vision k x k spatial average pool * sqrt(D) + optional standardize `(h - bias) * scale` -> d_pooled [NM, D]
+__global__ void vis_g4_pool_std_kernel(const float* __restrict__ hidden,
+                                       const float* __restrict__ std_bias,
+                                       const float* __restrict__ std_scale,
+                                       float* __restrict__ pooled,
+                                       int grid_h, int grid_w, int pool_k, int D) {
+  const int tok = blockIdx.x;
+  const int d = blockIdx.y * blockDim.x + threadIdx.x;
+  const int out_h = grid_h / pool_k;
+  const int out_w = grid_w / pool_k;
+  if (tok >= out_h * out_w || d >= D) return;
+  const int oh = tok / out_w;
+  const int ow = tok % out_w;
+  float sum = 0.f;
+  for (int dy = 0; dy < pool_k; ++dy) {
+    for (int dx = 0; dx < pool_k; ++dx) {
+      const int p = (oh * pool_k + dy) * grid_w + (ow * pool_k + dx);
+      sum += hidden[static_cast<size_t>(p) * static_cast<size_t>(D) + static_cast<size_t>(d)];
+    }
+  }
+  float v = (sum / static_cast<float>(pool_k * pool_k)) * sqrtf(static_cast<float>(D));
+  if (std_bias && std_scale) v = (v - std_bias[d]) * std_scale[d];
+  pooled[static_cast<size_t>(tok) * static_cast<size_t>(D) + static_cast<size_t>(d)] = v;
 }
 
 __global__ void vis_add_bias_kernel(float* __restrict__ x, const float* __restrict__ bias, int N, int M) {
@@ -403,13 +578,22 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
   const size_t MD = static_cast<size_t>(req.merge_dim);
   const size_t OD = static_cast<size_t>(req.out_dim);
   const size_t PD = static_cast<size_t>(req.patch_dim);
-  const size_t half = static_cast<size_t>(req.d_head / 2);
+  const bool is_g4 = (req.vision_arch == VisionArch::Gemma4);
+  const size_t rope_w = is_g4 ? static_cast<size_t>(req.d_head) : static_cast<size_t>(req.d_head / 2);
 
-  // Compact aliased scratch workspace (reused across QKV / FFN / Merger to keep VRAM < ~85 MB).
-  const size_t max_wide_f32 = std::max({N * 3u * H, N * FF, NM * MD, NM * OD, N * PD});
-  const size_t max_in_f16 = std::max({N * H, N * FF, N * PD, NM * MD});
-  const size_t max_w_f16 = std::max({3u * H * H, FF * H, MD * MD, OD * MD, H * PD});
-  const size_t max_b_f32 = std::max({3u * H, FF, MD, OD});
+  // Compact aliased scratch workspace (reused across QKV / FFN / Merger to keep VRAM < ~95 MB).
+  const size_t max_wide_f32 = is_g4
+                                  ? std::max({N * 3u * H, N * 2u * FF, NM * OD, N * PD})
+                                  : std::max({N * 3u * H, N * FF, NM * MD, NM * OD, N * PD});
+  const size_t max_in_f16 = is_g4
+                                ? std::max({N * H, N * FF, N * PD, NM * H})
+                                : std::max({N * H, N * FF, N * PD, NM * MD});
+  const size_t max_w_f16 = is_g4
+                               ? std::max({3u * H * H, 2u * FF * H, OD * H, H * PD})
+                               : std::max({3u * H * H, FF * H, MD * MD, OD * MD, H * PD});
+  const size_t max_b_f32 = is_g4
+                               ? std::max<size_t>({H, static_cast<size_t>(req.d_head), OD})
+                               : std::max({3u * H, FF, MD, OD});
 
   DevBuf d_x, d_aux, d_wide_f32, d_in_f16, d_w_f16, d_b_f32, d_ln_w, d_ln_b, d_cos, d_sin;
   if (!d_x.alloc(N * H * sizeof(float)) ||
@@ -420,8 +604,8 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
       !d_b_f32.alloc(max_b_f32 * sizeof(float)) ||
       !d_ln_w.alloc(H * sizeof(float)) ||
       !d_ln_b.alloc(H * sizeof(float)) ||
-      !d_cos.alloc(N * half * sizeof(float)) ||
-      !d_sin.alloc(N * half * sizeof(float))) {
+      !d_cos.alloc(N * rope_w * sizeof(float)) ||
+      !d_sin.alloc(N * rope_w * sizeof(float))) {
     return fail_msg("insufficient free VRAM for vision scratch workspace");
   }
 
@@ -430,15 +614,15 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
   };
 
   // Upload RoPE tables once
-  if (!h2d(d_cos.ptr, req.rope_cos, N * half * sizeof(float)) ||
-      !h2d(d_sin.ptr, req.rope_sin, N * half * sizeof(float))) {
+  if (!h2d(d_cos.ptr, req.rope_cos, N * rope_w * sizeof(float)) ||
+      !h2d(d_sin.ptr, req.rope_sin, N * rope_w * sizeof(float))) {
     return fail_msg("cudaMemcpyAsync RoPE failed");
   }
 
-  // 1) Patch embedding: patches[N, PD] (FP32->FP16) @ patch_w[H, PD]^T + patch_b + pos_emb -> d_x[N, H]
+  // 1) Patch embedding: patches[N, PD] (FP32->FP16) @ patch_w[H, PD]^T + opt patch_b + pos_emb -> d_x[N, H]
   if (!h2d(d_wide_f32.ptr, req.patches, N * PD * sizeof(float)) ||
       !h2d(d_w_f16.ptr, req.patch_w, H * PD * sizeof(uint16_t)) ||
-      !h2d(d_b_f32.ptr, req.patch_b, H * sizeof(float)) ||
+      (req.patch_b && !h2d(d_b_f32.ptr, req.patch_b, H * sizeof(float))) ||
       !h2d(d_aux.ptr, req.pos_emb, N * H * sizeof(float))) {
     return fail_msg("cudaMemcpyAsync patch_embed failed");
   }
@@ -450,13 +634,107 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
                 req.n_patches, req.hidden, req.patch_dim);
     dim3 grd(static_cast<unsigned>(req.n_patches), static_cast<unsigned>((req.hidden + 255) / 256));
     vis_add_bias_pos_kernel<<<grd, 256, 0, st>>>(
-        d_x.as<float>(), d_b_f32.as<float>(), d_aux.as<float>(), req.n_patches, req.hidden);
+        d_x.as<float>(), req.patch_b ? d_b_f32.as<float>() : nullptr, d_aux.as<float>(), req.n_patches, req.hidden);
   }
 
-  // 2) 27 ViT layers (stream each layer's F16 weights on demand)
-  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(req.d_head));
   constexpr int kTileK = 16;
   const size_t attn_smem = static_cast<size_t>(2 * kTileK * req.d_head) * sizeof(float);
+
+  if (is_g4) {
+    // 2) Gemma 4 27L SigLIP Vision layers: RMSNorm + Q/K/V RMSNorm + 2D Axial RoPE + Attn(scale=1.0) + GeGLU + post-norms
+    const size_t DH = static_cast<size_t>(req.d_head);
+    for (int l = 0; l < req.n_layer; ++l) {
+      const auto& lw = req.layers[l];
+      if (!h2d(d_ln_w.ptr, lw.ln1_w.data(), H * sizeof(float))) return fail_msg("cudaMemcpyAsync g4 input_norm failed");
+      vis_rmsnorm_kernel<<<req.n_patches, 256, 0, st>>>(
+          d_x.as<float>(), d_ln_w.as<float>(), req.n_patches, req.hidden, req.ln_eps, d_in_f16.as<__half>(), nullptr);
+
+      if (!h2d(d_w_f16.ptr, lw.qkv_w.data(), 3u * H * H * sizeof(uint16_t)) ||
+          !h2d(d_ln_w.ptr, lw.q_norm_w.data(), DH * sizeof(float)) ||
+          !h2d(d_ln_b.ptr, lw.k_norm_w.data(), DH * sizeof(float))) {
+        return fail_msg("cudaMemcpyAsync g4 qkv failed");
+      }
+      launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_wide_f32.as<float>(),
+                  req.n_patches, 3 * req.hidden, req.hidden);
+      vis_g4_qkv_norm_rope_kernel<<<dim3(static_cast<unsigned>(req.n_patches), static_cast<unsigned>(req.n_head)), 128, 0, st>>>(
+          d_wide_f32.as<float>(), d_ln_w.as<float>(), d_ln_b.as<float>(), d_cos.as<float>(), d_sin.as<float>(),
+          req.n_patches, req.hidden, req.n_head, req.d_head, req.ln_eps);
+
+      // Gemma 4 Vision attention uses scale = 1.0f (Q/K per-head RMSNorm'd)
+      vis_flash_attn_kernel<kTileK><<<dim3(static_cast<unsigned>((req.n_patches + 3) / 4), static_cast<unsigned>(req.n_head)), 128, attn_smem, st>>>(
+          d_wide_f32.as<float>(), d_aux.as<float>(),
+          req.n_patches, req.hidden, req.n_head, req.d_head, 1.0f);
+      vis_f32_to_f16_kernel<<<static_cast<unsigned>((N * H + 255) / 256), 256, 0, st>>>(
+          d_aux.as<float>(), d_in_f16.as<__half>(), N * H);
+
+      if (!h2d(d_w_f16.ptr, lw.out_w.data(), H * H * sizeof(uint16_t)) ||
+          !h2d(d_ln_w.ptr, lw.post_attn_norm_w.data(), H * sizeof(float))) {
+        return fail_msg("cudaMemcpyAsync g4 attn_out failed");
+      }
+      launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_aux.as<float>(),
+                  req.n_patches, req.hidden, req.hidden);
+      vis_rmsnorm_residual_add_kernel<<<req.n_patches, 256, 0, st>>>(
+          d_x.as<float>(), d_aux.as<float>(), d_ln_w.as<float>(), req.n_patches, req.hidden, req.ln_eps);
+
+      // Pre-FFN RMSNorm -> fused gate_up [2*FF, H] -> GeGLU -> down [H, FF] -> post-FFN RMSNorm + residual
+      if (!h2d(d_ln_w.ptr, lw.ln2_w.data(), H * sizeof(float))) return fail_msg("cudaMemcpyAsync g4 pre_ffn_norm failed");
+      vis_rmsnorm_kernel<<<req.n_patches, 256, 0, st>>>(
+          d_x.as<float>(), d_ln_w.as<float>(), req.n_patches, req.hidden, req.ln_eps, d_in_f16.as<__half>(), nullptr);
+
+      if (!h2d(d_w_f16.ptr, lw.up_w.data(), 2u * FF * H * sizeof(uint16_t))) {
+        return fail_msg("cudaMemcpyAsync g4 gate_up failed");
+      }
+      launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_wide_f32.as<float>(),
+                  req.n_patches, 2 * req.inter, req.hidden);
+      vis_g4_geglu_to_f16_kernel<<<dim3(static_cast<unsigned>(req.n_patches), static_cast<unsigned>((req.inter + 255) / 256)), 256, 0, st>>>(
+          d_wide_f32.as<float>(), d_in_f16.as<__half>(), req.n_patches, req.inter);
+
+      if (!h2d(d_w_f16.ptr, lw.dn_w.data(), H * FF * sizeof(uint16_t)) ||
+          !h2d(d_ln_w.ptr, lw.post_ffn_norm_w.data(), H * sizeof(float))) {
+        return fail_msg("cudaMemcpyAsync g4 ffn_down failed");
+      }
+      launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_aux.as<float>(),
+                  req.n_patches, req.hidden, req.inter);
+      vis_rmsnorm_residual_add_kernel<<<req.n_patches, 256, 0, st>>>(
+          d_x.as<float>(), d_aux.as<float>(), d_ln_w.as<float>(), req.n_patches, req.hidden, req.ln_eps);
+    }
+
+    // 3) k x k Spatial Avg-Pool * sqrt(H) + optional standardize + weightless RMSNorm -> FP16 -> mm.projection [OD, H]
+    const bool has_std = (req.std_bias != nullptr && req.std_scale != nullptr);
+    if (has_std && (!h2d(d_ln_w.ptr, req.std_bias, H * sizeof(float)) ||
+                    !h2d(d_ln_b.ptr, req.std_scale, H * sizeof(float)))) {
+      return fail_msg("cudaMemcpyAsync g4 std_bias/scale failed");
+    }
+    vis_g4_pool_std_kernel<<<dim3(static_cast<unsigned>(req.n_merged), static_cast<unsigned>((req.hidden + 255) / 256)), 256, 0, st>>>(
+        d_x.as<float>(), has_std ? d_ln_w.as<float>() : nullptr, has_std ? d_ln_b.as<float>() : nullptr,
+        d_wide_f32.as<float>(), req.grid_h, req.grid_w, req.pool_k, req.hidden);
+    vis_rmsnorm_kernel<<<req.n_merged, 256, 0, st>>>(
+        d_wide_f32.as<float>(), nullptr, req.n_merged, req.hidden, req.ln_eps, d_in_f16.as<__half>(), nullptr);
+
+    if (!h2d(d_w_f16.ptr, req.mm2_w, OD * H * sizeof(uint16_t))) {
+      return fail_msg("cudaMemcpyAsync g4 projection failed");
+    }
+    launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_aux.as<float>(),
+                req.n_merged, req.out_dim, req.hidden);
+    if (req.mm2_b) {
+      if (!h2d(d_b_f32.ptr, req.mm2_b, OD * sizeof(float))) return fail_msg("cudaMemcpyAsync g4 proj bias failed");
+      vis_add_bias_kernel<<<dim3(static_cast<unsigned>(req.n_merged), static_cast<unsigned>((req.out_dim + 255) / 256)), 256, 0, st>>>(
+          d_aux.as<float>(), d_b_f32.as<float>(), req.n_merged, req.out_dim);
+    }
+
+    const cudaError_t launch_err = cudaGetLastError();
+    if (launch_err != cudaSuccess) {
+      return fail_msg(std::string("gemma4 vision CUDA kernel launch failed: ") + cudaGetErrorString(launch_err));
+    }
+    if (cudaMemcpyAsync(req.out_embeds, d_aux.ptr, NM * OD * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return fail_msg("gemma4 vision CUDA sync/D2H failed");
+    }
+    return true;
+  }
+
+  // 2) Qwen4VL 27 ViT layers (stream each layer's F16 weights on demand)
+  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(req.d_head));
 
   for (int l = 0; l < req.n_layer; ++l) {
     const auto& lw = req.layers[l];

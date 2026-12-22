@@ -443,6 +443,9 @@ void call_dequant_f16(const uint8_t* W, size_t rb, int m0, int M_tile, int K,
 template <int T>
 void call_embed(const uint8_t* W, size_t rb, const int32_t* tids, int R, int n_embd,
                 int n_vocab, float scale, float* out, cudaStream_t s) {
+  if ((n_embd % vx::kern::Fmt<T>::BE) != 0) {
+    vx::fail("gemma4: n_embd={} not divisible by GGML block size {} for type {}", n_embd, vx::kern::Fmt<T>::BE, T);
+  }
   const int total = R * (n_embd >> 5);
   k_g4_embed_lookup<T><<<(total + 127) / 128, 128, 0, s>>>(W, rb, tids, R, n_embd, n_vocab, scale, out);
 }
@@ -452,6 +455,9 @@ void call_moe_gate_up_same(int ng, int H, int exp_ff, size_t gate_rb, size_t up_
                            const uint64_t* pg, const uint64_t* pu,
                            const int32_t* starts, const int32_t* cell_row,
                            const float* e_in, float* h_act, cudaStream_t s) {
+  if ((H % vx::kern::Fmt<T>::BE) != 0) {
+    vx::fail("gemma4: H={} not divisible by GGML block size {} for type {}", H, vx::kern::Fmt<T>::BE, T);
+  }
   const dim3 grid(static_cast<unsigned>((exp_ff + 3) / 4), static_cast<unsigned>(ng));
   k_g4_moe_gate_up_geglu_same<T><<<grid, 128, 0, s>>>(
       ng, H, exp_ff, gate_rb, up_rb, pg, pu, starts, cell_row, e_in, h_act);
@@ -461,6 +467,9 @@ template <int T>
 void call_moe_proj(int ng, int K, int M, size_t rb, const uint64_t* ptrs,
                    const int32_t* starts, const int32_t* cell_row,
                    const float* x_in, float* y_out, cudaStream_t s) {
+  if ((K % vx::kern::Fmt<T>::BE) != 0) {
+    vx::fail("gemma4: K={} not divisible by GGML block size {} for type {}", K, vx::kern::Fmt<T>::BE, T);
+  }
   const dim3 grid(static_cast<unsigned>((M + 3) / 4), static_cast<unsigned>(ng));
   k_g4_moe_group_proj<T><<<grid, 128, 0, s>>>(ng, K, M, rb, ptrs, starts, cell_row, x_in, y_out);
 }
@@ -470,6 +479,9 @@ void call_moe_down(int ng, int exp_ff, int H, size_t down_rb, bool atomic_out,
                    const uint64_t* pd, const int32_t* starts, const int32_t* cell_row,
                    const float* cell_w, const float* h_act, float* cell_out, float* z_out,
                    cudaStream_t s) {
+  if ((exp_ff % vx::kern::Fmt<T>::BE) != 0) {
+    vx::fail("gemma4: exp_ff={} not divisible by GGML block size {} for type {}", exp_ff, vx::kern::Fmt<T>::BE, T);
+  }
   const dim3 grid(static_cast<unsigned>((H + 3) / 4), static_cast<unsigned>(ng));
   k_g4_moe_down<T><<<grid, 128, 0, s>>>(
       ng, exp_ff, H, down_rb, atomic_out, pd, starts, cell_row, cell_w, h_act, cell_out, z_out);
@@ -647,6 +659,43 @@ __global__ void __launch_bounds__(256) k_g4_fill_rows(
   if (idx < total) dst[idx] = row_vec[idx % D];
 }
 
+// ---- Exact 256-pt Normalized Walsh-Hadamard Transform (self-inverse orthogonal: H^2 = I) ----
+// Operates in-place on `buf[0..head_dim)` in 256-element blocks (1 block for hd=256, 2 blocks for hd=512).
+// Called cooperatively by all 128 threads of a CTA (`tid` in 0..127).
+__device__ __forceinline__ void g4_fwht256_inplace(float* buf, int head_dim, int tid) {
+  if (head_dim < 256) return;
+  const int n_blk = head_dim >> 8;  // 1 (hd=256) or 2 (hd=512)
+  for (int b = 0; b < n_blk; ++b) {
+    float* p = buf + (b << 8);
+    // 8 butterfly stages: stride s = 1, 2, 4, 8, 16, 32, 64, 128.
+    // Each of the 128 threads processes exactly 1 unique butterfly pair per stage!
+#pragma unroll
+    for (int stage = 0; stage < 8; ++stage) {
+      const int half = 1 << stage;
+      const int mask = half - 1;
+      const int i0 = ((tid & ~mask) << 1) | (tid & mask);
+      const int i1 = i0 + half;
+      const float a = p[i0];
+      const float c = p[i1];
+      p[i0] = a + c;
+      p[i1] = a - c;
+      __syncthreads();
+    }
+    constexpr float kInvSqrt256 = 0.0625f;  // 1 / 16
+    p[tid] *= kInvSqrt256;
+    p[tid + 128] *= kInvSqrt256;
+  }
+  __syncthreads();
+}
+
+__device__ __forceinline__ bool g4_kv_k_uses_fwht(KvMode mode, int head_dim) {
+  return (mode == KvMode::Q4) && (head_dim >= 256);
+}
+
+__device__ __forceinline__ bool g4_kv_v_uses_fwht(KvMode mode, int head_dim) {
+  return (mode == KvMode::Q4 || mode == KvMode::K8V4) && (head_dim >= 256);
+}
+
 // ---- KV Store / Load Helpers for ALL 7 KvModes (hd in {128, 256, 512}) ----
 __device__ __forceinline__ void g4_kv_store_vec(
     void* pool, void* scale_pool, int64_t e0, int head_dim,
@@ -802,12 +851,13 @@ __global__ void __launch_bounds__(128) k_g4_qkv_prep_and_kv_write(
   };
 
   if (h < n_head_q) {
-    // Query head h: q_norm + NeoX/proportional RoPE -> write back to q_io
+    // Query head h: q_norm + NeoX/proportional RoPE (+ 256-pt FWHT in Q4 mode so Q·K stays exact!) -> write back to q_io
     float* qh = q_io + (static_cast<size_t>(r) * n_head_q + h) * head_dim;
     for (int d = tid; d < head_dim; d += 128) s_vec[d] = qh[d];
     __syncthreads();
     if (q_norm_w_opt != nullptr) apply_norm_inplace(s_vec, q_norm_w_opt);
     apply_rope_inplace(s_vec);
+    if (g4_kv_k_uses_fwht(kv_mode, head_dim)) g4_fwht256_inplace(s_vec, head_dim, tid);
     for (int d = tid; d < head_dim; d += 128) qh[d] = s_vec[d];
   } else {
     // KV head hkv: K (k_norm + RoPE) AND V (from v_in_opt or raw k_in when K==V, + weightless V-norm) -> KV cache
@@ -822,6 +872,8 @@ __global__ void __launch_bounds__(128) k_g4_qkv_prep_and_kv_write(
     if (k_norm_w_opt != nullptr) apply_norm_inplace(s_vec, k_norm_w_opt);
     apply_rope_inplace(s_vec);
     if (v_norm_noweight) apply_norm_inplace(s_vec2, nullptr);
+    if (g4_kv_k_uses_fwht(kv_mode, head_dim)) g4_fwht256_inplace(s_vec, head_dim, tid);
+    if (g4_kv_v_uses_fwht(kv_mode, head_dim)) g4_fwht256_inplace(s_vec2, head_dim, tid);
 
     const int slot = slot_ids[r];
     const int kv_pos = is_swa ? (pos % kv_cap) : pos;
@@ -846,11 +898,13 @@ __global__ void __launch_bounds__(128) k_g4_attn_splitkv(
     float attn_scale, bool is_swa, int sliding_window, int kv_cap,
     int n_splits, KvMode kv_mode,
     bool bidirectional_block, int block_start_pos, int block_len,
+    const int32_t* __restrict__ img_bidir_end_opt,
     float* __restrict__ split_scratch,
     float* __restrict__ attn_out) {
   constexpr int E = HD / 128;  // 1 (hd=128), 2 (hd=256), or 4 (hd=512)
   __shared__ float s_w[4];
   __shared__ float s_score;
+  __shared__ float s_out[HD];
 
   const int hq = static_cast<int>(blockIdx.x);
   const int r = static_cast<int>(blockIdx.y);
@@ -867,13 +921,22 @@ __global__ void __launch_bounds__(128) k_g4_attn_splitkv(
 
   int t_min = 0;
   int t_max = pos;  // inclusive
+  bool is_bidir = false;
   if (bidirectional_block && block_len > 0) {
     t_max = block_start_pos + block_len - 1;
+    is_bidir = true;
+  } else if (img_bidir_end_opt != nullptr) {
+    const int img_end = img_bidir_end_opt[r];
+    if (img_end >= pos) {
+      t_max = img_end;
+      is_bidir = true;
+    }
   }
   if (is_swa && sliding_window > 0) {
     const int win_start = pos - sliding_window + 1;
     if (win_start > t_min) t_min = win_start;
-    if (bidirectional_block) {
+    if (is_bidir) {
+      // Strictly preserve SWA window on bidirectional blocks/images (including >1K images).
       const int win_end = pos + sliding_window - 1;
       if (win_end < t_max) t_max = win_end;
     }
@@ -932,8 +995,17 @@ __global__ void __launch_bounds__(128) k_g4_attn_splitkv(
   if (n_splits == 1) {
     const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
     float* out_h = attn_out + (static_cast<size_t>(r) * n_head_q + hq) * HD;
+    if (g4_kv_v_uses_fwht(kv_mode, HD)) {
 #pragma unroll
-    for (int u = 0; u < E; ++u) out_h[u * 128 + tid] = o_acc[u] * inv_l;
+      for (int u = 0; u < E; ++u) s_out[u * 128 + tid] = o_acc[u] * inv_l;
+      __syncthreads();
+      g4_fwht256_inplace(s_out, HD, tid);
+#pragma unroll
+      for (int u = 0; u < E; ++u) out_h[u * 128 + tid] = s_out[u * 128 + tid];
+    } else {
+#pragma unroll
+      for (int u = 0; u < E; ++u) out_h[u * 128 + tid] = o_acc[u] * inv_l;
+    }
   } else {
     // Scratch layout per (r, hq, sp): [m, l, o_acc[0..HD-1]] = (HD + 2) floats
     const size_t stride = static_cast<size_t>(HD + 2);
@@ -950,9 +1022,10 @@ __global__ void __launch_bounds__(128) k_g4_attn_splitkv(
 template <int HD>
 __global__ void __launch_bounds__(128) k_g4_attn_reduce(
     const float* __restrict__ split_scratch,
-    int R, int n_head_q, int n_splits,
+    int R, int n_head_q, int n_splits, KvMode kv_mode,
     float* __restrict__ attn_out) {
   constexpr int E = HD / 128;
+  __shared__ float s_out[HD];
   const int hq = static_cast<int>(blockIdx.x);
   const int r = static_cast<int>(blockIdx.y);
   if (hq >= n_head_q || r >= R) return;
@@ -983,58 +1056,125 @@ __global__ void __launch_bounds__(128) k_g4_attn_reduce(
 
   const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
   float* out_h = attn_out + (static_cast<size_t>(r) * n_head_q + hq) * HD;
+  if (g4_kv_v_uses_fwht(kv_mode, HD)) {
 #pragma unroll
-  for (int u = 0; u < E; ++u) out_h[u * 128 + tid] = o_all[u] * inv_l;
+    for (int u = 0; u < E; ++u) s_out[u * 128 + tid] = o_all[u] * inv_l;
+    __syncthreads();
+    g4_fwht256_inplace(s_out, HD, tid);
+#pragma unroll
+    for (int u = 0; u < E; ++u) out_h[u * 128 + tid] = s_out[u * 128 + tid];
+  } else {
+#pragma unroll
+    for (int u = 0; u < E; ++u) out_h[u * 128 + tid] = o_all[u] * inv_l;
+  }
 }
 
 // ---- Gemma 4 Router: Softmax -> Top-K -> L1 Renorm -> * per_expert_scale ----
+// Dynamic shared memory supports arbitrary `n_exp` (no hardcoded 256 limit) and parallelizes softmax + argmax!
 __global__ void __launch_bounds__(256) k_g4_router_topk(
     const float* __restrict__ router_logits,
     const float* __restrict__ per_exp_scale_opt,
     int R, int n_exp, int K_top,
     int32_t* __restrict__ top_ids, float* __restrict__ top_w) {
-  __shared__ float s_probs[256];
-  __shared__ uint8_t s_used[256];
+  extern __shared__ unsigned char smem_raw[];
+  float* s_probs = reinterpret_cast<float*>(smem_raw);
+  uint8_t* s_used = smem_raw + static_cast<size_t>(n_exp) * sizeof(float);
+  __shared__ float s_w[8];
+  __shared__ float s_mx;
+  __shared__ float s_inv_s;
+  __shared__ float s_best_v[8];
+  __shared__ int32_t s_best_e[8];
 
   const int r = static_cast<int>(blockIdx.x);
   if (r >= R) return;
   const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
   const float* row = router_logits + static_cast<size_t>(r) * n_exp;
 
-  if (tid == 0) {
-    float mx = -1e38f;
-    for (int e = 0; e < n_exp; ++e) {
-      const float v = row[e];
-      if (v > mx) mx = v;
-    }
-    double esum = 0.0;
-    for (int e = 0; e < n_exp; ++e) {
-      const float p = expf(row[e] - mx);
-      s_probs[e] = p;
-      s_used[e] = 0;
-      esum += static_cast<double>(p);
-    }
-    const float inv_s = (esum > 0.0) ? static_cast<float>(1.0 / esum) : 0.0f;
-    for (int e = 0; e < n_exp; ++e) s_probs[e] *= inv_s;
+  // 1) Parallel max across all n_exp
+  float lmax = -1e38f;
+  for (int e = tid; e < n_exp; e += 256) {
+    const float v = row[e];
+    if (v > lmax) lmax = v;
+  }
+#pragma unroll
+  for (int m = 16; m > 0; m >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, m));
+  if (lane == 0) s_w[warp] = lmax;
+  __syncthreads();
+  if (warp == 0) {
+    float gmax = (lane < 8) ? s_w[lane] : -1e38f;
+#pragma unroll
+    for (int m = 4; m > 0; m >>= 1) gmax = fmaxf(gmax, __shfl_xor_sync(0xFFFFFFFFu, gmax, m));
+    if (lane == 0) s_mx = gmax;
+  }
+  __syncthreads();
+  const float mx = s_mx;
 
-    float w_sum = 0.0f;
-    int32_t* ids = top_ids + static_cast<size_t>(r) * K_top;
-    float* ws = top_w + static_cast<size_t>(r) * K_top;
-    for (int k = 0; k < K_top; ++k) {
-      int best_e = 0;
-      float best_p = -1.0f;
-      for (int e = 0; e < n_exp; ++e) {
-        if (s_used[e]) continue;
-        if (s_probs[e] > best_p) {
-          best_p = s_probs[e];
-          best_e = e;
-        }
+  // 2) Parallel exp + sum
+  float lsum = 0.0f;
+  for (int e = tid; e < n_exp; e += 256) {
+    const float p = expf(row[e] - mx);
+    s_probs[e] = p;
+    s_used[e] = 0;
+    lsum += p;
+  }
+  lsum = g4_warp_sum(lsum);
+  if (lane == 0) s_w[warp] = lsum;
+  __syncthreads();
+  if (warp == 0) {
+    float gsum = (lane < 8) ? s_w[lane] : 0.0f;
+    gsum = g4_warp_sum(gsum);
+    if (lane == 0) s_inv_s = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
+  }
+  __syncthreads();
+  const float inv_s = s_inv_s;
+  for (int e = tid; e < n_exp; e += 256) s_probs[e] *= inv_s;
+  __syncthreads();
+
+  // 3) Parallel Top-K selection (deterministic tie-break: smallest expert index wins)
+  int32_t* ids = top_ids + static_cast<size_t>(r) * K_top;
+  float* ws = top_w + static_cast<size_t>(r) * K_top;
+  for (int k = 0; k < K_top; ++k) {
+    float bv = -1.0f;
+    int32_t be = n_exp;
+    for (int e = tid; e < n_exp; e += 256) {
+      if (!s_used[e]) {
+        const float pv = s_probs[e];
+        if (pv > bv || (pv == bv && e < be)) { bv = pv; be = e; }
       }
-      s_used[best_e] = 1;
-      ids[k] = best_e;
-      ws[k] = best_p;
-      w_sum += best_p;
     }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+      const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m);
+      const int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, be, m);
+      if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
+    }
+    if (lane == 0) { s_best_v[warp] = bv; s_best_e[warp] = be; }
+    __syncthreads();
+    if (warp == 0) {
+      float gv = (lane < 8) ? s_best_v[lane] : -1.0f;
+      int32_t ge = (lane < 8) ? s_best_e[lane] : n_exp;
+#pragma unroll
+      for (int m = 4; m > 0; m >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, gv, m);
+        const int32_t oe = __shfl_xor_sync(0xFFFFFFFFu, ge, m);
+        if (ov > gv || (ov == gv && oe < ge)) { gv = ov; ge = oe; }
+      }
+      if (lane == 0) {
+        const int32_t chosen = (ge < n_exp) ? ge : 0;
+        s_used[chosen] = 1;
+        ids[k] = chosen;
+        ws[k] = (ge < n_exp) ? gv : 0.0f;
+      }
+    }
+    __syncthreads();
+  }
+
+  // 4) L1 renorm + per-expert scale
+  if (tid == 0) {
+    float w_sum = 0.0f;
+    for (int k = 0; k < K_top; ++k) w_sum += ws[k];
     const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
     for (int k = 0; k < K_top; ++k) {
       float w = ws[k] * inv_w;
@@ -1288,7 +1428,8 @@ void launch_g4_attention(
     float* split_scratch, size_t split_scratch_floats,
     float* attn_out, cudaStream_t s,
     bool bidirectional_block, int block_start_pos, int block_len,
-    bool det_mode) {
+    bool det_mode,
+    const int32_t* img_bidir_end_opt) {
   if (R <= 0) return;
   int n_splits = 1;
   if (!det_mode && split_scratch != nullptr && R <= 16 && max_kv_len >= 128) {
@@ -1306,20 +1447,20 @@ void launch_g4_attention(
     k_g4_attn_splitkv<128><<<grid, 128, 0, s>>>(
         q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool,
         slot_ids, pos_ids, R, n_head_q, n_head_kv, attn_scale, is_swa, sliding_window, kv_cap,
-        n_splits, kv_mode, bidirectional_block, block_start_pos, block_len, split_scratch, attn_out);
-    if (n_splits > 1) k_g4_attn_reduce<128><<<rgrid, 128, 0, s>>>(split_scratch, R, n_head_q, n_splits, attn_out);
+        n_splits, kv_mode, bidirectional_block, block_start_pos, block_len, img_bidir_end_opt, split_scratch, attn_out);
+    if (n_splits > 1) k_g4_attn_reduce<128><<<rgrid, 128, 0, s>>>(split_scratch, R, n_head_q, n_splits, kv_mode, attn_out);
   } else if (head_dim == 256) {
     k_g4_attn_splitkv<256><<<grid, 128, 0, s>>>(
         q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool,
         slot_ids, pos_ids, R, n_head_q, n_head_kv, attn_scale, is_swa, sliding_window, kv_cap,
-        n_splits, kv_mode, bidirectional_block, block_start_pos, block_len, split_scratch, attn_out);
-    if (n_splits > 1) k_g4_attn_reduce<256><<<rgrid, 128, 0, s>>>(split_scratch, R, n_head_q, n_splits, attn_out);
+        n_splits, kv_mode, bidirectional_block, block_start_pos, block_len, img_bidir_end_opt, split_scratch, attn_out);
+    if (n_splits > 1) k_g4_attn_reduce<256><<<rgrid, 128, 0, s>>>(split_scratch, R, n_head_q, n_splits, kv_mode, attn_out);
   } else if (head_dim == 512) {
     k_g4_attn_splitkv<512><<<grid, 128, 0, s>>>(
         q_in, kv_k_pool, kv_v_pool, kv_k_scale_pool, kv_v_scale_pool,
         slot_ids, pos_ids, R, n_head_q, n_head_kv, attn_scale, is_swa, sliding_window, kv_cap,
-        n_splits, kv_mode, bidirectional_block, block_start_pos, block_len, split_scratch, attn_out);
-    if (n_splits > 1) k_g4_attn_reduce<512><<<rgrid, 128, 0, s>>>(split_scratch, R, n_head_q, n_splits, attn_out);
+        n_splits, kv_mode, bidirectional_block, block_start_pos, block_len, img_bidir_end_opt, split_scratch, attn_out);
+    if (n_splits > 1) k_g4_attn_reduce<512><<<rgrid, 128, 0, s>>>(split_scratch, R, n_head_q, n_splits, kv_mode, attn_out);
   } else {
     vx::fail("gemma4: unsupported head_dim {}", head_dim);
   }
@@ -1329,8 +1470,9 @@ void launch_g4_router_topk(const float* router_logits, const float* per_exp_scal
                            int R, int n_exp, int K_top,
                            int32_t* top_ids, float* top_w, cudaStream_t s) {
   if (R <= 0) return;
-  if (n_exp > 256) vx::fail("gemma4: router n_exp={} exceeds kernel limit 256", n_exp);
-  k_g4_router_topk<<<R, 256, 0, s>>>(router_logits, per_exp_scale_opt, R, n_exp, K_top, top_ids, top_w);
+  if (n_exp <= 0 || n_exp > 8192) vx::fail("gemma4: router n_exp={} out of supported range [1..8192]", n_exp);
+  const size_t smem = static_cast<size_t>(n_exp) * (sizeof(float) + sizeof(uint8_t));
+  k_g4_router_topk<<<R, 256, smem, s>>>(router_logits, per_exp_scale_opt, R, n_exp, K_top, top_ids, top_w);
 }
 
 void launch_g4_moe_gate_up_geglu(
@@ -1339,7 +1481,8 @@ void launch_g4_moe_gate_up_geglu(
     int ng, int n_cells, int H, int exp_ff,
     const uint64_t* d_ptrs_gate, const uint64_t* d_ptrs_up,
     const int32_t* d_starts, const int32_t* d_cell_row,
-    const float* e_in, float* h_act_out, cudaStream_t s) {
+    const float* e_in, float* h_act_out, cudaStream_t s,
+    float* tmp_up_scratch) {
   if (ng <= 0 || n_cells <= 0) return;
   if (gate_type == up_type) {
     G4_DISPATCH_GGML(gate_type, call_moe_gate_up_same,
@@ -1347,16 +1490,22 @@ void launch_g4_moe_gate_up_geglu(
                      d_ptrs_gate, d_ptrs_up, d_starts, d_cell_row, e_in, h_act_out, s);
     return;
   }
-  // Mixed quant gate vs up fallback (allocates temporary up buffer on the fly; rare).
-  float* tmp_up = nullptr;
-  G4K_CK(cudaMalloc(&tmp_up, static_cast<size_t>(n_cells) * exp_ff * sizeof(float)));
+  // Mixed quant gate vs up: reuse caller's pre-allocated scratch buffer (zero hot-path cudaMalloc/sync!).
+  float* tmp_up = tmp_up_scratch;
+  bool owned_tmp = false;
+  if (!tmp_up) {
+    G4K_CK(cudaMalloc(&tmp_up, static_cast<size_t>(n_cells) * exp_ff * sizeof(float)));
+    owned_tmp = true;
+  }
   G4_DISPATCH_GGML(gate_type, call_moe_proj,
                    ng, H, exp_ff, gate_row_bytes, d_ptrs_gate, d_starts, d_cell_row, e_in, h_act_out, s);
   G4_DISPATCH_GGML(up_type, call_moe_proj,
                    ng, H, exp_ff, up_row_bytes, d_ptrs_up, d_starts, d_cell_row, e_in, tmp_up, s);
   launch_g4_geglu(h_act_out, tmp_up, h_act_out, static_cast<int64_t>(n_cells) * exp_ff, s);
-  G4K_CK(cudaStreamSynchronize(s));
-  (void)cudaFree(tmp_up);
+  if (owned_tmp) {
+    G4K_CK(cudaStreamSynchronize(s));
+    (void)cudaFree(tmp_up);
+  }
 }
 
 void launch_g4_moe_down(
@@ -1384,10 +1533,29 @@ void launch_g4_unpack_bf16(const uint16_t* src_bf16, int64_t n, float* dst_f32, 
   k_g4_unpack_bf16<<<static_cast<unsigned>((n + 255) / 256), 256, 0, s>>>(src_bf16, n, dst_f32);
 }
 
+__global__ void k_g4_fill_slot_pos(int32_t* __restrict__ d_slots, int32_t* __restrict__ d_pos,
+                                   int32_t slot, int32_t start_pos, int n,
+                                   int32_t* __restrict__ d_tok0_opt, int32_t tok0) {
+  const int i = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
+  if (i < n) {
+    d_slots[i] = slot;
+    d_pos[i] = start_pos + i;
+    if (i == 0 && d_tok0_opt != nullptr) d_tok0_opt[0] = tok0;
+  }
+}
+
 void launch_g4_fill_rows(const float* row_vec, int n_rows, int D, float* dst, cudaStream_t s) {
   if (n_rows <= 0 || D <= 0) return;
   const int64_t total = static_cast<int64_t>(n_rows) * D;
   k_g4_fill_rows<<<static_cast<unsigned>((total + 255) / 256), 256, 0, s>>>(row_vec, n_rows, D, dst);
+}
+
+void launch_g4_fill_slot_pos(int32_t* d_slots, int32_t* d_pos, int32_t slot, int32_t start_pos, int n,
+                             cudaStream_t s, int32_t* d_tok0_opt, int32_t tok0) {
+  if (n <= 0) return;
+  const unsigned blk = 128u;
+  const unsigned grd = static_cast<unsigned>((n + 127) / 128);
+  k_g4_fill_slot_pos<<<grd, blk, 0, s>>>(d_slots, d_pos, slot, start_pos, n, d_tok0_opt, tok0);
 }
 
 void launch_g4_argmax_simple(const float* logits, int R, int V, int32_t* argmax_out, cudaStream_t s) {

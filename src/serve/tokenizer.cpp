@@ -12,10 +12,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <climits>
 #include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <queue>
 
 #include <nlohmann/json.hpp>
@@ -24,6 +26,8 @@
 #include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
 #include "llama/unicode-data.h"
+#include "platform/platform.h"
+#include "serve/chat_template.h"
 
 namespace vx::serve {
 namespace {
@@ -901,14 +905,14 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
     m.is_spm = true;
     m.pre = PreKind::Gemma4Spm;
   } else if (d.model == "gpt2") {
-    if (d.pre == "qwen35" || d.pre == "qwen4") {
+    if (d.pre == "qwen35" || d.pre == "qwen4" || d.pre == "qwen2" || d.pre == "default" || d.pre.empty()) {
       m.pre = PreKind::Qwen35;
     } else if (d.pre == "tekken") {
       m.pre = PreKind::Tekken;
     } else if (d.pre == "tekken-num3") {
       m.pre = PreKind::TekkenNum3;
     } else {
-      fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/tekken/tekken-num3/gemma4 only)", d.pre);
+      fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/qwen2/default/tekken/tekken-num3/gemma4 only)", d.pre);
     }
   } else {
     fail("tokenizer: model '{}' is not supported (gpt2/llama/gemma4 only)", d.model);
@@ -1820,6 +1824,202 @@ VocabData load_vocab_gguf(const gguf::ModelFiles& mf) {
   if (const gguf::Value* x = mf.kv("tokenizer.ggml.ignore_merges")) v.ignore_merges = x->as_int() != 0;
   str("tokenizer.chat_template", v.chat_template);
   return v;
+}
+
+std::unique_ptr<ChatTemplate> make_fallback_chat_template(
+    const Tokenizer& tok, bool is_mistral5, bool is_gemma4) {
+  const auto& d = tok.data();
+  const std::string bos = d.bos >= 0 ? tok.token_bytes(d.bos) : "";
+  const std::string eos = d.eos >= 0 ? tok.token_bytes(d.eos) : "";
+  const bool use_mistral = is_mistral5 ||
+                           (tok.find("[INST]") >= 0 && tok.find("<|im_start|>") < 0);
+  const bool use_gemma4 = !use_mistral &&
+                          (is_gemma4 ||
+                           (tok.find("<|turn>") >= 0 && tok.find("<|im_start|>") < 0));
+  static constexpr const char* kFallbackChatMl =
+      "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
+      "{% if add_generation_prompt %}<|im_start|>assistant\n"
+      "{% if enable_thinking is defined and not enable_thinking %}<think>\n\n</think>\n\n{% endif %}"
+      "{% endif %}";
+  static constexpr const char* kFallbackMistral =
+      "{{- bos_token }}"
+      "{% for message in messages %}"
+      "{% if message['role'] == 'system' %}[SYSTEM_PROMPT]{{ message['content'] }}[/SYSTEM_PROMPT]"
+      "{% elif message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
+      "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
+      "{% endif %}"
+      "{% endfor %}";
+  static constexpr const char* kFallbackGemma4 =
+      "{{- bos_token }}"
+      "{%- if enable_thinking is defined and enable_thinking or (messages and messages[0]['role'] in ['system', 'developer']) %}"
+      "<|turn>system\n{%- if enable_thinking is defined and enable_thinking %}<|think|>\n{%- endif %}"
+      "{%- if messages and messages[0]['role'] in ['system', 'developer'] %}{{ messages[0]['content'] | trim }}{%- endif %}"
+      "<turn|>\n{%- endif %}"
+      "{%- for message in messages %}"
+      "{%- if message['role'] in ['system', 'developer'] and loop.first %}{% continue %}{% endif %}"
+      "{%- set role = 'model' if message['role'] == 'assistant' else message['role'] %}"
+      "<|turn>{{ role }}\n{{ message['content'] }}<turn|>\n"
+      "{%- endfor %}"
+      "{%- if add_generation_prompt %}<|turn>model\n"
+      "{%- if enable_thinking is defined and not enable_thinking %}<|channel>thought\n<channel|>{%- endif %}"
+      "{%- endif %}";
+  return std::make_unique<ChatTemplate>(
+      use_gemma4 ? kFallbackGemma4 : (use_mistral ? kFallbackMistral : kFallbackChatMl), bos, eos);
+}
+
+std::vector<CliPromptSeq> load_cli_prompt_file(
+    const std::string& path, const gguf::ModelFiles* mf, bool raw, bool think,
+    int32_t max_vocab, bool is_mistral5, bool is_gemma4) {
+  auto parse_plain_ids = [](const fs::path& fp, const std::string& label) -> std::vector<int32_t> {
+    std::ifstream f(fp);
+    if (!f) fail("cannot read prompt file '{}'", label);
+    std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    std::vector<int32_t> ids;
+    auto push_id = [&](const std::string& tok) {
+      size_t end_pos = 0;
+      long long v = 0;
+      try {
+        v = std::stoll(tok, &end_pos);
+      } catch (const std::exception&) {
+        fail("{}: invalid token id '{}'", label, tok);
+      }
+      if (end_pos != tok.size() || v < std::numeric_limits<int32_t>::min() ||
+          v > std::numeric_limits<int32_t>::max()) {
+        fail("{}: token id '{}' out of int32 range", label, tok);
+      }
+      ids.push_back(static_cast<int32_t>(v));
+    };
+    std::string cur;
+    for (char ch : s) {
+      if ((ch >= '0' && ch <= '9') || ch == '-') cur.push_back(ch);
+      else if (!cur.empty()) { push_id(cur); cur.clear(); }
+    }
+    if (!cur.empty()) push_id(cur);
+    return ids;
+  };
+
+  const fs::path fp = platform::utf8_path(path);
+  std::string ext_low = fp.extension().string();
+  for (char& ch : ext_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (ext_low != ".json") {
+    auto ids = parse_plain_ids(fp, path);
+    if (ids.empty()) fail("{}: no token ids", path);
+    return {CliPromptSeq{path, std::move(ids)}};
+  }
+
+  std::ifstream jf(fp);
+  if (!jf) fail("cannot read JSON prompt file '{}'", path);
+  nlohmann::json j;
+  try {
+    j = nlohmann::json::parse(jf);
+  } catch (const std::exception& e) {
+    fail("{}: invalid JSON prompt file: {}", path, e.what());
+  }
+
+  std::unique_ptr<Tokenizer> lazy_tok;
+  std::unique_ptr<ChatTemplate> lazy_tmpl;
+  auto ensure_tok = [&]() -> const Tokenizer& {
+    if (!lazy_tok) {
+      if (!mf) fail("{}: JSON string prompt requires a model GGUF tokenizer", path);
+      lazy_tok = std::make_unique<Tokenizer>(load_vocab_gguf(*mf));
+      const auto& d = lazy_tok->data();
+      if (!d.chat_template.empty()) {
+        const std::string bos = d.bos >= 0 ? lazy_tok->token_bytes(d.bos) : "";
+        const std::string eos = d.eos >= 0 ? lazy_tok->token_bytes(d.eos) : "";
+        lazy_tmpl = std::make_unique<ChatTemplate>(d.chat_template, bos, eos);
+      } else {
+        lazy_tmpl = make_fallback_chat_template(*lazy_tok, is_mistral5, is_gemma4);
+      }
+    }
+    return *lazy_tok;
+  };
+  auto encode_prompt_text = [&](const std::string& p) -> std::vector<int32_t> {
+    const Tokenizer& tok = ensure_tok();
+    std::vector<int32_t> ids;
+    if (lazy_tmpl && !raw) {
+      nlohmann::ordered_json kw = nlohmann::ordered_json::object();
+      if (!think) kw["enable_thinking"] = false;
+      const std::string text = lazy_tmpl->render(
+          nlohmann::ordered_json::array({nlohmann::ordered_json{{"role", "user"}, {"content", p}}}),
+          nlohmann::ordered_json(nullptr), true, kw);
+      ids = tok.encode(text, true);
+    } else {
+      ids = tok.encode(p, true);
+    }
+    const auto& vd = tok.data();
+    const int32_t mv = (max_vocab > 0) ? std::min<int32_t>(tok.n_vocab(), max_vocab) : tok.n_vocab();
+    if (vd.add_bos && vd.bos >= 0 && vd.bos < mv && !ids.empty() && ids.front() != vd.bos) {
+      ids.insert(ids.begin(), vd.bos);
+    }
+    return ids;
+  };
+  auto parse_int_array = [&](const nlohmann::json& arr, const std::string& label) -> std::vector<int32_t> {
+    std::vector<int32_t> ids;
+    ids.reserve(arr.size());
+    for (const auto& elem : arr) {
+      if (!elem.is_number_integer()) fail("{}: token array must contain integers", label);
+      const int64_t v = elem.get<int64_t>();
+      if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
+        fail("{}: token id {} out of int32 range", label, v);
+      }
+      ids.push_back(static_cast<int32_t>(v));
+    }
+    return ids;
+  };
+
+  if (j.is_array() && !j.empty() && j[0].is_number_integer()) {
+    auto ids = parse_int_array(j, path);
+    if (ids.empty()) fail("{}: no token ids", path);
+    return {CliPromptSeq{path, std::move(ids)}};
+  }
+
+  const nlohmann::json* items = nullptr;
+  if (j.is_array()) {
+    items = &j;
+  } else if (j.is_object() && j.contains("items") && j["items"].is_array()) {
+    items = &j["items"];
+  } else if (j.is_object() && j.contains("prompts") && j["prompts"].is_array()) {
+    items = &j["prompts"];
+  } else {
+    fail("{}: JSON prompt file must be a token array, string array, or object with 'items'/'prompts' array", path);
+  }
+
+  std::vector<CliPromptSeq> out;
+  out.reserve(items->size());
+  for (size_t idx = 0; idx < items->size(); ++idx) {
+    const auto& it = (*items)[idx];
+    CliPromptSeq seq;
+    if (it.is_string()) {
+      seq.name = path + "#" + std::to_string(idx);
+      seq.tokens = encode_prompt_text(it.get<std::string>());
+    } else if (it.is_array()) {
+      seq.name = path + "#" + std::to_string(idx);
+      seq.tokens = parse_int_array(it, seq.name);
+    } else if (it.is_object()) {
+      const std::string item_id = (it.contains("id") && it["id"].is_string() && !it["id"].get<std::string>().empty())
+                                      ? it["id"].get<std::string>()
+                                      : std::to_string(idx);
+      seq.name = path + ":" + item_id;
+      if (it.contains("file") && it["file"].is_string()) {
+        const fs::path tf = fp.parent_path() / platform::utf8_path(it["file"].get<std::string>());
+        seq.tokens = parse_plain_ids(tf, tf.string());
+      } else if (it.contains("tokens") && it["tokens"].is_array()) {
+        seq.tokens = parse_int_array(it["tokens"], seq.name);
+      } else if (it.contains("p") && it["p"].is_string()) {
+        seq.tokens = encode_prompt_text(it["p"].get<std::string>());
+      } else if (it.contains("prompt") && it["prompt"].is_string()) {
+        seq.tokens = encode_prompt_text(it["prompt"].get<std::string>());
+      } else {
+        fail("{}: item {} must contain 'file', 'tokens', 'p', or 'prompt'", path, item_id);
+      }
+    } else {
+      fail("{}: unsupported item type at index {}", path, idx);
+    }
+    if (seq.tokens.empty()) fail("{}: prompt item '{}' has no tokens", path, seq.name);
+    out.push_back(std::move(seq));
+  }
+  if (out.empty()) fail("{}: JSON prompt file contains no items", path);
+  return out;
 }
 
 }  // namespace vx::serve

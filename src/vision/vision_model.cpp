@@ -205,6 +205,48 @@ int64_t resolve_max_pixels(int64_t override_val, int64_t default_val, int64_t mi
   return std::clamp<int64_t>(mp, lo, 16777216);
 }
 
+void cpu_rmsnorm(const float* x, const float* w_opt, int N, int H, float eps, float* y) {
+  parallel_for_rows(N, [&](int r0, int r1) {
+    for (int r = r0; r < r1; ++r) {
+      const float* xr = x + static_cast<size_t>(r) * static_cast<size_t>(H);
+      float* yr = y + static_cast<size_t>(r) * static_cast<size_t>(H);
+      double sq = 0.0;
+      for (int i = 0; i < H; ++i) sq += static_cast<double>(xr[i]) * static_cast<double>(xr[i]);
+      const float inv = static_cast<float>(1.0 / std::sqrt(sq / static_cast<double>(H) + static_cast<double>(eps)));
+      for (int i = 0; i < H; ++i) yr[i] = xr[i] * inv * (w_opt ? w_opt[i] : 1.0f);
+    }
+  });
+}
+
+bool is_gemma4_vision_gguf(const gguf::ModelFiles& mf) {
+  if (const auto* a = mf.kv("general.architecture"); a && a->as_string() == "gemma4_vision") return true;
+  if (const auto* pt = mf.kv("clip.projector_type"); pt && pt->as_string().find("gemma4") != std::string::npos) return true;
+  if (mf.tensor("v.patch_embd.weight") &&
+      (mf.tensor("mm.projection.weight") || mf.tensor("mm.input_projection.weight")) &&
+      !mf.tensor("mm.0.weight")) {
+    return true;
+  }
+  return false;
+}
+
+std::vector<uint16_t> load_any_f16(const gguf::ModelFiles& mf,
+                                   std::initializer_list<std::string> names,
+                                   uint64_t expected_elems) {
+  for (const auto& n : names) {
+    if (mf.tensor(n)) return load_tensor_f16(mf, n, expected_elems);
+  }
+  fail("vision: missing required weight tensor '{}'", *names.begin());
+}
+
+std::vector<float> load_any_f32(const gguf::ModelFiles& mf,
+                                std::initializer_list<std::string> names,
+                                uint64_t expected_elems) {
+  for (const auto& n : names) {
+    if (mf.tensor(n)) return load_tensor_f32(mf, n, expected_elems);
+  }
+  fail("vision: missing required tensor '{}'", *names.begin());
+}
+
 }  // namespace
 
 void register_cuda_vision_forward(CudaVisionForwardFn fn) {
@@ -300,16 +342,71 @@ std::string build_vision_cache_key(const std::vector<VisionSpan>& spans) {
 }
 
 bool has_vision_tensors(const gguf::ModelFiles& mf) {
-  return mf.tensor("v.patch_embd.weight") != nullptr &&
-         mf.tensor("mm.0.weight") != nullptr &&
-         mf.tensor("mm.2.weight") != nullptr;
+  if (mf.tensor("v.patch_embd.weight") != nullptr &&
+      mf.tensor("mm.0.weight") != nullptr &&
+      mf.tensor("mm.2.weight") != nullptr) {
+    return true;
+  }
+  return is_gemma4_vision_gguf(mf) && mf.tensor("v.patch_embd.weight") != nullptr &&
+         (mf.tensor("mm.projection.weight") != nullptr || mf.tensor("mm.input_projection.weight") != nullptr);
 }
 
 VisionConfig parse_vision_config(const gguf::ModelFiles& mf) {
   if (!has_vision_tensors(mf)) {
-    fail("vision: GGUF does not contain vision encoder tensors (v.patch_embd.weight / mm.0.weight / mm.2.weight)");
+    fail("vision: GGUF does not contain vision encoder tensors (Qwen4VL v.patch_embd+mm.0/mm.2 or Gemma4 v.patch_embd+mm.projection)");
   }
   VisionConfig cfg;
+  if (is_gemma4_vision_gguf(mf)) {
+    cfg.vision_arch = VisionArch::Gemma4;
+    cfg.projector_type = "gemma4_vision";
+    const std::string p = (mf.kv("gemma4_vision.block_count") != nullptr) ? "gemma4_vision" : "clip.vision";
+    cfg.n_layer = kv_int(mf, p + ".block_count", 27);
+    cfg.hidden_size = kv_int(mf, p + ".embedding_length", 1152);
+    cfg.intermediate_size = kv_int(mf, p + ".feed_forward_length", 4304);
+    cfg.n_head = kv_int(mf, p + ".attention.head_count", 16);
+    cfg.d_head = kv_int(mf, p + ".attention.head_dim", cfg.hidden_size / std::max(1, cfg.n_head));
+    cfg.patch_size = kv_int(mf, p + ".patch_size", 16);
+    cfg.spatial_merge_size = kv_int(mf, p + ".pooling_kernel_size",
+                                    kv_int(mf, "clip.vision.spatial_merge_size", 3));
+    cfg.position_embedding_size = kv_int(mf, p + ".position_embedding_size", 10240);
+    cfg.standardize = kv_bool(mf, p + ".standardize", mf.tensor("v.std_bias") != nullptr);
+    cfg.ln_eps = kv_float(mf, p + ".rms_norm_eps",
+                          kv_float(mf, "clip.vision.attention.layer_norm_epsilon", 1e-6f));
+    cfg.rope_theta = kv_float(mf, p + ".rope.freq_base", 100.0f);
+    cfg.default_output_length = kv_int(mf, p + ".default_output_length", 280);
+    cfg.image_token_id = kv_int(mf, p + ".image_token_id", 258880);
+    cfg.image_start_token_id = kv_int(mf, p + ".image_start_token_id", 255999);
+    cfg.image_end_token_id = kv_int(mf, p + ".image_end_token_id", 258882);
+    cfg.has_temporal_patch = false;
+    cfg.has_post_ln = false;
+    const auto* proj_ti = mf.tensor("mm.projection.weight");
+    if (!proj_ti) proj_ti = mf.tensor("mm.input_projection.weight");
+    if (!proj_ti || proj_ti->shape.size() < 2) fail("vision: gemma4 missing mm.projection.weight");
+    const int proj_out = static_cast<int>(proj_ti->shape[1]);
+    cfg.projection_dim = kv_int(mf, p + ".text_hidden_size",
+                                kv_int(mf, "clip.vision.projection_dim", proj_out));
+    const auto* pos_ti = mf.tensor("v.position_embd.weight");
+    if (!pos_ti) fail("vision: gemma4 missing v.position_embd.weight");
+    cfg.num_position_embeddings = static_cast<int>(pos_ti->n_elems / static_cast<uint64_t>(std::max(1, cfg.hidden_size)));
+    if (cfg.num_position_embeddings >= 2 && (cfg.num_position_embeddings % 2) == 0) {
+      cfg.position_embedding_size = cfg.num_position_embeddings / 2;
+    }
+    if (cfg.n_layer <= 0 || cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.projection_dim <= 0 ||
+        cfg.n_head <= 0 || cfg.d_head <= 0 || (cfg.d_head % 4) != 0 || cfg.patch_size <= 0 || cfg.spatial_merge_size <= 0) {
+      fail("vision: invalid Gemma 4 ViT config (layers={}, hidden={}, ff={}, proj={}, heads={}, d_head={}, patch={}, pool={})",
+           cfg.n_layer, cfg.hidden_size, cfg.intermediate_size, cfg.projection_dim, cfg.n_head, cfg.d_head,
+           cfg.patch_size, cfg.spatial_merge_size);
+    }
+    const auto all = mf.tensors();
+    cfg.n_tensors = static_cast<int>(all.size());
+    uint64_t total_b = 0;
+    for (const auto* ti : all) {
+      if (ti->name.starts_with("v.") || ti->name.starts_with("mm.")) total_b += ti->nbytes;
+    }
+    cfg.total_weight_bytes = total_b;
+    return cfg;
+  }
+
   if (const auto* pt = mf.kv("clip.projector_type")) cfg.projector_type = pt->as_string();
   cfg.n_layer = kv_int(mf, "clip.vision.block_count", 27);
   cfg.hidden_size = kv_int(mf, "clip.vision.embedding_length", 1152);
@@ -450,8 +547,64 @@ std::shared_ptr<VisionEncoder> VisionEncoder::load(const gguf::ModelFiles& mf,
   const uint64_t FF = static_cast<uint64_t>(c.intermediate_size);
   const uint64_t P = static_cast<uint64_t>(c.patch_size);
   const uint64_t pdim = 3ull * P * P;
-  const uint64_t mdim = H * static_cast<uint64_t>(c.spatial_merge_size * c.spatial_merge_size);
   const uint64_t odim = static_cast<uint64_t>(c.projection_dim);
+
+  if (c.vision_arch == VisionArch::Gemma4) {
+    // Gemma 4 27L SigLIP Vision loader (supports both fused attn_qkv/ffn_gate_up and split q/k/v + gate/up GGUFs!)
+    enc->patch_w_ = load_tensor_f16(mf, "v.patch_embd.weight", H * pdim);
+    if (mf.tensor("v.patch_embd.bias")) {
+      enc->patch_b_ = load_tensor_f32(mf, "v.patch_embd.bias", H);
+    }
+    enc->pos_embd_ = load_tensor_f32(mf, "v.position_embd.weight",
+                                     static_cast<uint64_t>(c.num_position_embeddings) * H);
+    if (c.standardize && mf.tensor("v.std_bias") && mf.tensor("v.std_scale")) {
+      enc->std_bias_ = load_tensor_f32(mf, "v.std_bias", H);
+      enc->std_scale_ = load_tensor_f32(mf, "v.std_scale", H);
+    }
+    enc->layers_.resize(static_cast<size_t>(c.n_layer));
+    const uint64_t DH = static_cast<uint64_t>(c.d_head);
+    for (int l = 0; l < c.n_layer; ++l) {
+      auto& lw = enc->layers_[static_cast<size_t>(l)];
+      const std::string pfx = std::format("v.blk.{}.", l);
+      lw.ln1_w = load_any_f32(mf, {pfx + "input_norm.weight", pfx + "ln1.weight"}, H);
+      lw.post_attn_norm_w = load_any_f32(mf, {pfx + "post_attn_norm.weight", pfx + "ln1_post.weight", pfx + "post_attention_norm.weight"}, H);
+      lw.ln2_w = load_any_f32(mf, {pfx + "pre_ffn_norm.weight", pfx + "ln2.weight"}, H);
+      lw.post_ffn_norm_w = load_any_f32(mf, {pfx + "post_ffn_norm.weight", pfx + "ln2_post.weight", pfx + "post_ffw_norm.weight"}, H);
+      lw.q_norm_w = load_any_f32(mf, {pfx + "attn_q_norm.weight"}, DH);
+      lw.k_norm_w = load_any_f32(mf, {pfx + "attn_k_norm.weight"}, DH);
+
+      if (mf.tensor(pfx + "attn_qkv.weight")) {
+        lw.qkv_w = load_tensor_f16(mf, pfx + "attn_qkv.weight", 3ull * H * H);
+      } else {
+        auto wq = load_tensor_f16(mf, pfx + "attn_q.weight", H * H);
+        auto wk = load_tensor_f16(mf, pfx + "attn_k.weight", H * H);
+        auto wv = load_tensor_f16(mf, pfx + "attn_v.weight", H * H);
+        lw.qkv_w.reserve(3ull * H * H);
+        lw.qkv_w.insert(lw.qkv_w.end(), wq.begin(), wq.end());
+        lw.qkv_w.insert(lw.qkv_w.end(), wk.begin(), wk.end());
+        lw.qkv_w.insert(lw.qkv_w.end(), wv.begin(), wv.end());
+      }
+      lw.out_w = load_any_f16(mf, {pfx + "attn_out.weight", pfx + "attn_output.weight"}, H * H);
+
+      if (mf.tensor(pfx + "ffn_gate_up.weight")) {
+        lw.up_w = load_tensor_f16(mf, pfx + "ffn_gate_up.weight", 2ull * FF * H);
+      } else {
+        auto wg = load_tensor_f16(mf, pfx + "ffn_gate.weight", FF * H);
+        auto wu = load_tensor_f16(mf, pfx + "ffn_up.weight", FF * H);
+        lw.up_w.reserve(2ull * FF * H);
+        lw.up_w.insert(lw.up_w.end(), wg.begin(), wg.end());
+        lw.up_w.insert(lw.up_w.end(), wu.begin(), wu.end());
+      }
+      lw.dn_w = load_tensor_f16(mf, pfx + "ffn_down.weight", H * FF);
+    }
+    enc->mm2_w_ = load_any_f16(mf, {"mm.projection.weight", "mm.input_projection.weight"}, odim * H);
+    if (mf.tensor("mm.projection.bias")) {
+      enc->mm2_b_ = load_tensor_f32(mf, "mm.projection.bias", odim);
+    }
+    return enc;
+  }
+
+  const uint64_t mdim = H * static_cast<uint64_t>(c.spatial_merge_size * c.spatial_merge_size);
 
   // Patch Conv3D weights: for still images (temporal_patch_size=2 with identical frames),
   // W_still = W0 + W1 pre-summed in FP32 and stored in FP16 for fast GEMM.
@@ -707,6 +860,162 @@ void VisionEncoder::forward_cpu(const float* patches,
   cpu_linear_f16w(mm_h.data(), mm2_w_.data(), mm2_b_.data(), n_merged, mdim, odim, out_embeds);
 }
 
+void VisionEncoder::forward_cpu_gemma4(const float* patches,
+                                       const float* pos_emb,
+                                       const float* rope_cos,
+                                       const float* rope_sin,
+                                       int grid_h,
+                                       int grid_w,
+                                       int n_patches,
+                                       int n_merged,
+                                       float* out_embeds) const {
+  const int H = cfg_.hidden_size;
+  const int NH = cfg_.n_head;
+  const int DH = cfg_.d_head;
+  const int spatial = DH / 2;
+  const int nf = spatial / 2;
+  const int FF = cfg_.intermediate_size;
+  const int pdim = 3 * cfg_.patch_size * cfg_.patch_size;
+  const int odim = cfg_.projection_dim;
+  const int pool_k = cfg_.spatial_merge_size;
+
+  std::vector<float> x(static_cast<size_t>(n_patches) * static_cast<size_t>(H));
+  std::vector<float> norm(static_cast<size_t>(n_patches) * static_cast<size_t>(H));
+  std::vector<float> qkv(static_cast<size_t>(n_patches) * static_cast<size_t>(3 * H));
+  std::vector<float> attn_out(static_cast<size_t>(n_patches) * static_cast<size_t>(H));
+  std::vector<float> proj(static_cast<size_t>(n_patches) * static_cast<size_t>(H));
+  std::vector<float> proj_norm(static_cast<size_t>(n_patches) * static_cast<size_t>(H));
+  std::vector<float> ffn_gu(static_cast<size_t>(n_patches) * static_cast<size_t>(2 * FF));
+  std::vector<float> ffn_act(static_cast<size_t>(n_patches) * static_cast<size_t>(FF));
+
+  cpu_linear_f16w(patches, patch_w_.data(), patch_b_.empty() ? nullptr : patch_b_.data(), n_patches, pdim, H, x.data());
+  for (size_t i = 0; i < x.size(); ++i) x[i] += pos_emb[i];
+
+  auto rms_head_inplace = [&](float* v, const float* w_opt) {
+    double sq = 0.0;
+    for (int d = 0; d < DH; ++d) sq += static_cast<double>(v[d]) * static_cast<double>(v[d]);
+    const float inv = static_cast<float>(1.0 / std::sqrt(sq / static_cast<double>(DH) + static_cast<double>(cfg_.ln_eps)));
+    for (int d = 0; d < DH; ++d) v[d] = v[d] * inv * (w_opt ? w_opt[d] : 1.0f);
+  };
+
+  for (int l = 0; l < cfg_.n_layer; ++l) {
+    const auto& lw = layers_[static_cast<size_t>(l)];
+    cpu_rmsnorm(x.data(), lw.ln1_w.data(), n_patches, H, cfg_.ln_eps, norm.data());
+    cpu_linear_f16w(norm.data(), lw.qkv_w.data(), nullptr, n_patches, H, 3 * H, qkv.data());
+
+    // Per-head Q/K RMSNorm + weightless V RMSNorm + 2D Axial RoPE
+    parallel_for_rows(n_patches, [&](int r0, int r1) {
+      for (int p = r0; p < r1; ++p) {
+        float* row = qkv.data() + static_cast<size_t>(p) * static_cast<size_t>(3 * H);
+        const float* cp = rope_cos + static_cast<size_t>(p) * static_cast<size_t>(DH);
+        const float* sp = rope_sin + static_cast<size_t>(p) * static_cast<size_t>(DH);
+        for (int h = 0; h < NH; ++h) {
+          float* qh = row + h * DH;
+          float* kh = row + H + h * DH;
+          float* vh = row + 2 * H + h * DH;
+          rms_head_inplace(qh, lw.q_norm_w.data());
+          rms_head_inplace(kh, lw.k_norm_w.data());
+          rms_head_inplace(vh, nullptr);
+          for (int k = 0; k < nf; ++k) {
+            const float cx = cp[k], sx = sp[k];
+            const float qx0 = qh[k], qx1 = qh[k + nf];
+            qh[k] = qx0 * cx - qx1 * sx;
+            qh[k + nf] = qx1 * cx + qx0 * sx;
+            const float kx0 = kh[k], kx1 = kh[k + nf];
+            kh[k] = kx0 * cx - kx1 * sx;
+            kh[k + nf] = kx1 * cx + kx0 * sx;
+
+            const float cy = cp[spatial + k], sy = sp[spatial + k];
+            const float qy0 = qh[spatial + k], qy1 = qh[spatial + k + nf];
+            qh[spatial + k] = qy0 * cy - qy1 * sy;
+            qh[spatial + k + nf] = qy1 * cy + qy0 * sy;
+            const float ky0 = kh[spatial + k], ky1 = kh[spatial + k + nf];
+            kh[spatial + k] = ky0 * cy - ky1 * sy;
+            kh[spatial + k + nf] = ky1 * cy + ky0 * sy;
+          }
+        }
+      }
+    });
+
+    // Bidirectional self-attention with scale = 1.0f
+    parallel_for_rows(n_patches, [&](int r0, int r1) {
+      std::vector<float> scores(static_cast<size_t>(n_patches));
+      for (int qi = r0; qi < r1; ++qi) {
+        const float* qrow = qkv.data() + static_cast<size_t>(qi) * static_cast<size_t>(3 * H);
+        float* orow = attn_out.data() + static_cast<size_t>(qi) * static_cast<size_t>(H);
+        for (int h = 0; h < NH; ++h) {
+          const float* qh = qrow + h * DH;
+          float max_s = -std::numeric_limits<float>::infinity();
+          for (int kj = 0; kj < n_patches; ++kj) {
+            const float* kh = qkv.data() + static_cast<size_t>(kj) * static_cast<size_t>(3 * H) + H + h * DH;
+            float dot = 0.f;
+            for (int d = 0; d < DH; ++d) dot += qh[d] * kh[d];
+            scores[static_cast<size_t>(kj)] = dot;
+            if (dot > max_s) max_s = dot;
+          }
+          double sum_e = 0.0;
+          for (int kj = 0; kj < n_patches; ++kj) {
+            const float e = std::exp(scores[static_cast<size_t>(kj)] - max_s);
+            scores[static_cast<size_t>(kj)] = e;
+            sum_e += static_cast<double>(e);
+          }
+          const float inv_e = static_cast<float>(1.0 / sum_e);
+          float* oh = orow + h * DH;
+          std::memset(oh, 0, static_cast<size_t>(DH) * sizeof(float));
+          for (int kj = 0; kj < n_patches; ++kj) {
+            const float pv = scores[static_cast<size_t>(kj)] * inv_e;
+            const float* vh = qkv.data() + static_cast<size_t>(kj) * static_cast<size_t>(3 * H) + 2 * H + h * DH;
+            for (int d = 0; d < DH; ++d) oh[d] += pv * vh[d];
+          }
+        }
+      }
+    });
+
+    cpu_linear_f16w(attn_out.data(), lw.out_w.data(), nullptr, n_patches, H, H, proj.data());
+    cpu_rmsnorm(proj.data(), lw.post_attn_norm_w.data(), n_patches, H, cfg_.ln_eps, proj_norm.data());
+    for (size_t i = 0; i < x.size(); ++i) x[i] += proj_norm[i];
+
+    cpu_rmsnorm(x.data(), lw.ln2_w.data(), n_patches, H, cfg_.ln_eps, norm.data());
+    cpu_linear_f16w(norm.data(), lw.up_w.data(), nullptr, n_patches, H, 2 * FF, ffn_gu.data());
+    for (int p = 0; p < n_patches; ++p) {
+      const float* gu = ffn_gu.data() + static_cast<size_t>(p) * static_cast<size_t>(2 * FF);
+      float* dst = ffn_act.data() + static_cast<size_t>(p) * static_cast<size_t>(FF);
+      for (int i = 0; i < FF; ++i) dst[i] = gelu_pytorch_tanh(gu[i]) * gu[FF + i];
+    }
+    cpu_linear_f16w(ffn_act.data(), lw.dn_w.data(), nullptr, n_patches, FF, H, proj.data());
+    cpu_rmsnorm(proj.data(), lw.post_ffn_norm_w.data(), n_patches, H, cfg_.ln_eps, proj_norm.data());
+    for (size_t i = 0; i < x.size(); ++i) x[i] += proj_norm[i];
+  }
+
+  // k x k Spatial Avg-Pool * sqrt(H) + optional standardize + weightless RMSNorm -> projection [odim, H]
+  const int out_h = grid_h / pool_k;
+  const int out_w = grid_w / pool_k;
+  const float sqrt_h = std::sqrt(static_cast<float>(H));
+  const float inv_k2 = 1.0f / static_cast<float>(pool_k * pool_k);
+  const bool has_std = !std_bias_.empty() && !std_scale_.empty();
+  std::vector<float> pooled(static_cast<size_t>(n_merged) * static_cast<size_t>(H), 0.f);
+  for (int oh = 0; oh < out_h; ++oh) {
+    for (int ow = 0; ow < out_w; ++ow) {
+      float* dst = pooled.data() + static_cast<size_t>(oh * out_w + ow) * static_cast<size_t>(H);
+      for (int dy = 0; dy < pool_k; ++dy) {
+        for (int dx = 0; dx < pool_k; ++dx) {
+          const float* src = x.data() + static_cast<size_t>((oh * pool_k + dy) * grid_w + (ow * pool_k + dx)) * static_cast<size_t>(H);
+          for (int d = 0; d < H; ++d) dst[d] += src[d];
+        }
+      }
+      for (int d = 0; d < H; ++d) {
+        float v = dst[d] * inv_k2 * sqrt_h;
+        if (has_std) v = (v - std_bias_[static_cast<size_t>(d)]) * std_scale_[static_cast<size_t>(d)];
+        dst[d] = v;
+      }
+    }
+  }
+  std::vector<float> pooled_norm(pooled.size());
+  cpu_rmsnorm(pooled.data(), nullptr, n_merged, H, cfg_.ln_eps, pooled_norm.data());
+  cpu_linear_f16w(pooled_norm.data(), mm2_w_.data(), mm2_b_.empty() ? nullptr : mm2_b_.data(),
+                  n_merged, H, odim, out_embeds);
+}
+
 VisionCacheStats VisionEncoder::cache_stats() const {
   std::lock_guard lk(cache_mu_);
   return VisionCacheStats{cache_hits_, cache_misses_, cache_lru_.size(), cache_cap_};
@@ -758,6 +1067,117 @@ VisionSpan VisionEncoder::encode_image_impl(const RgbImage& img,
                                             int64_t max_px,
                                             int cuda_device,
                                             bool* ran_cuda_out) const {
+  if (cfg_.vision_arch == VisionArch::Gemma4) {
+    const int pool_k = cfg_.spatial_merge_size;
+    const int side_mult = cfg_.patch_size * pool_k;
+    int max_soft = cfg_.default_output_length;
+    if (max_pixels_explicit_ && side_mult > 0) {
+      max_soft = std::max(1, static_cast<int>(max_px / (static_cast<int64_t>(side_mult) * side_mult)));
+    }
+    const Gemma4PatchBatch pb = preprocess_gemma4_image(img, cfg_.patch_size, pool_k, max_soft);
+    const int n_patches = pb.num_patches;
+    const int n_merged = pb.num_merged_tokens;
+    const int H = cfg_.hidden_size;
+    const int DH = cfg_.d_head;
+    const int pos_sz = cfg_.position_embedding_size;
+
+    // 2D factorized position table lookup: pos_emb[y*W+x] = table[0][x] + table[1][y]
+    std::vector<float> pos_emb(static_cast<size_t>(n_patches) * static_cast<size_t>(H), 0.f);
+    for (int y = 0; y < pb.grid_h; ++y) {
+      const int cy = std::clamp(y, 0, pos_sz - 1);
+      const float* py = pos_embd_.data() + static_cast<size_t>(pos_sz + cy) * static_cast<size_t>(H);
+      for (int x = 0; x < pb.grid_w; ++x) {
+        const int cx = std::clamp(x, 0, pos_sz - 1);
+        const float* px = pos_embd_.data() + static_cast<size_t>(cx) * static_cast<size_t>(H);
+        float* dst = pos_emb.data() + static_cast<size_t>(y * pb.grid_w + x) * static_cast<size_t>(H);
+        for (int d = 0; d < H; ++d) dst[d] = px[d] + py[d];
+      }
+    }
+
+    // 2D Axial RoPE matching Gemma4VisionRotaryEmbedding: [x(0..d/4), x(0..d/4), y(0..d/4), y(0..d/4)]
+    const int spatial = DH / 2;
+    const int nf = spatial / 2;
+    std::vector<double> inv_freq(static_cast<size_t>(nf));
+    for (int k = 0; k < nf; ++k) {
+      inv_freq[static_cast<size_t>(k)] =
+          1.0 / std::pow(static_cast<double>(cfg_.rope_theta), static_cast<double>(2 * k) / static_cast<double>(spatial));
+    }
+    std::vector<float> rope_cos(static_cast<size_t>(n_patches) * static_cast<size_t>(DH));
+    std::vector<float> rope_sin(static_cast<size_t>(n_patches) * static_cast<size_t>(DH));
+    for (int y = 0; y < pb.grid_h; ++y) {
+      for (int x = 0; x < pb.grid_w; ++x) {
+        const size_t p = static_cast<size_t>(y * pb.grid_w + x);
+        float* cr = rope_cos.data() + p * static_cast<size_t>(DH);
+        float* sr = rope_sin.data() + p * static_cast<size_t>(DH);
+        for (int k = 0; k < nf; ++k) {
+          const double ax = static_cast<double>(x) * inv_freq[static_cast<size_t>(k)];
+          const double ay = static_cast<double>(y) * inv_freq[static_cast<size_t>(k)];
+          const float cx = static_cast<float>(std::cos(ax)), sx = static_cast<float>(std::sin(ax));
+          const float cy = static_cast<float>(std::cos(ay)), sy = static_cast<float>(std::sin(ay));
+          cr[k] = cx; cr[nf + k] = cx; cr[spatial + k] = cy; cr[spatial + nf + k] = cy;
+          sr[k] = sx; sr[nf + k] = sx; sr[spatial + k] = sy; sr[spatial + nf + k] = sy;
+        }
+      }
+    }
+
+    auto embeds = std::make_shared<std::vector<float>>(
+        static_cast<size_t>(n_merged) * static_cast<size_t>(cfg_.projection_dim));
+    bool ran_cuda = false;
+    if (cuda_device >= 0) {
+      if (auto fn = get_cuda_vision_forward()) {
+        VisionCudaRequest req;
+        req.vision_arch = VisionArch::Gemma4;
+        req.device = cuda_device;
+        req.n_patches = n_patches;
+        req.n_merged = n_merged;
+        req.grid_h = pb.grid_h;
+        req.grid_w = pb.grid_w;
+        req.pool_k = pool_k;
+        req.n_layer = cfg_.n_layer;
+        req.hidden = H;
+        req.n_head = cfg_.n_head;
+        req.d_head = DH;
+        req.inter = cfg_.intermediate_size;
+        req.out_dim = cfg_.projection_dim;
+        req.patch_dim = pb.patch_dim;
+        req.ln_eps = cfg_.ln_eps;
+        req.patches = pb.patches.data();
+        req.pos_emb = pos_emb.data();
+        req.rope_cos = rope_cos.data();
+        req.rope_sin = rope_sin.data();
+        req.patch_w = patch_w_.data();
+        req.patch_b = patch_b_.empty() ? nullptr : patch_b_.data();
+        req.layers = layers_.data();
+        req.mm2_w = mm2_w_.data();
+        req.mm2_b = mm2_b_.empty() ? nullptr : mm2_b_.data();
+        req.std_bias = std_bias_.empty() ? nullptr : std_bias_.data();
+        req.std_scale = std_scale_.empty() ? nullptr : std_scale_.data();
+        req.out_embeds = embeds->data();
+        std::string cuda_err;
+        ran_cuda = fn(req, &cuda_err);
+        if (!ran_cuda && !cuda_err.empty()) {
+          std::fprintf(stderr, "vx: gemma4 vision CUDA fallback to CPU (%s)\n", cuda_err.c_str());
+        }
+      }
+    }
+    if (!ran_cuda) {
+      forward_cpu_gemma4(pb.patches.data(), pos_emb.data(), rope_cos.data(), rope_sin.data(),
+                         pb.grid_h, pb.grid_w, n_patches, n_merged, embeds->data());
+    }
+    if (ran_cuda_out) *ran_cuda_out = ran_cuda;
+    VisionSpan span;
+    span.token_offset = 0;
+    span.n_tokens = n_merged;
+    span.grid_t = 1;
+    span.grid_h = pb.grid_h;
+    span.grid_w = pb.grid_w;
+    span.merge_size = pool_k;
+    span.hidden_dim = cfg_.projection_dim;
+    span.embeds = std::move(embeds);
+    span.digest_hex = digest_hex.empty() ? sha256_hex_bytes(img.rgb.data(), img.rgb.size()) : digest_hex;
+    return span;
+  }
+
   const int factor = cfg_.patch_size * cfg_.spatial_merge_size;
   const auto [rh, rw] = smart_resize(img.height, img.width, factor, cfg_.min_pixels, max_px);
   const RgbImage resized = resize_bicubic_rgb(img, rw, rh);

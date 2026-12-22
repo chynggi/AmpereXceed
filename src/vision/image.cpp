@@ -1,5 +1,26 @@
 #include "vision/image.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -8,6 +29,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 
 #include "core/error.h"
 #include "platform/platform.h"
@@ -458,6 +480,560 @@ PatchBatch extract_spatial_merge_patches(const RgbImage& resized,
             }
           }
           ++p;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+namespace {
+
+bool starts_ci_sv(std::string_view str, std::string_view pfx) {
+  if (str.size() < pfx.size()) return false;
+  for (size_t i = 0; i < pfx.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(str[i])) !=
+        std::tolower(static_cast<unsigned char>(pfx[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool is_ssrf_blocked_ipv4_bytes(const uint8_t b[4]) {
+  const uint32_t v = (static_cast<uint32_t>(b[0]) << 24) | (static_cast<uint32_t>(b[1]) << 16) |
+                     (static_cast<uint32_t>(b[2]) << 8) | static_cast<uint32_t>(b[3]);
+  if ((v & 0xFF000000u) == 0x00000000u) return true;  // 0.0.0.0/8 (this network)
+  if ((v & 0xFF000000u) == 0x0A000000u) return true;  // 10.0.0.0/8 (RFC1918)
+  if ((v & 0xFFC00000u) == 0x64400000u) return true;  // 100.64.0.0/10 (CGNAT)
+  if ((v & 0xFF000000u) == 0x7F000000u) return true;  // 127.0.0.0/8 (loopback)
+  if ((v & 0xFFFF0000u) == 0xA9FE0000u) return true;  // 169.254.0.0/16 (link-local / cloud metadata)
+  if ((v & 0xFFF00000u) == 0xAC100000u) return true;  // 172.16.0.0/12 (RFC1918)
+  if ((v & 0xFFFFFF00u) == 0xC0000000u) return true;  // 192.0.0.0/24 (IETF protocol)
+  if ((v & 0xFFFFFF00u) == 0xC0000200u) return true;  // 192.0.2.0/24 (TEST-NET-1)
+  if ((v & 0xFFFF0000u) == 0xC0A80000u) return true;  // 192.168.0.0/16 (RFC1918)
+  if ((v & 0xFFFE0000u) == 0xC6120000u) return true;  // 198.18.0.0/15 (benchmarking)
+  if ((v & 0xFFFFFF00u) == 0xC6336400u) return true;  // 198.51.100.0/24 (TEST-NET-2)
+  if ((v & 0xFFFFFF00u) == 0xCB007100u) return true;  // 203.0.113.0/24 (TEST-NET-3)
+  if ((v & 0xF0000000u) == 0xE0000000u) return true;  // 224.0.0.0/4 (multicast)
+  if ((v & 0xF0000000u) == 0xF0000000u) return true;  // 240.0.0.0/4 (reserved / broadcast)
+  return false;
+}
+
+bool is_ssrf_blocked_ipv6_bytes(const uint8_t b[16]) {
+  bool all_zero = true;
+  for (int i = 0; i < 15; ++i) {
+    if (b[i] != 0) { all_zero = false; break; }
+  }
+  if (all_zero && (b[15] == 0 || b[15] == 1)) return true;  // :: and ::1
+  // IPv4-mapped ::ffff:a.b.c.d
+  bool v4_mapped = true;
+  for (int i = 0; i < 10; ++i) if (b[i] != 0) v4_mapped = false;
+  if (v4_mapped && b[10] == 0xFFu && b[11] == 0xFFu) {
+    return is_ssrf_blocked_ipv4_bytes(b + 12);
+  }
+  // 64:ff9b::/96 (NAT64 well-known prefix -> embedded IPv4)
+  if (b[0] == 0x00u && b[1] == 0x64u && b[2] == 0xFFu && b[3] == 0x9Bu) {
+    bool mid_zero = true;
+    for (int i = 4; i < 12; ++i) if (b[i] != 0) mid_zero = false;
+    if (mid_zero) return is_ssrf_blocked_ipv4_bytes(b + 12);
+  }
+  if ((b[0] & 0xFEu) == 0xFCu) return true;                 // fc00::/7 (ULA private)
+  if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0x80u) return true; // fe80::/10 (link-local)
+  if (b[0] == 0xFEu && (b[1] & 0xC0u) == 0xC0u) return true; // fec0::/10 (site-local deprecated)
+  if (b[0] == 0xFFu) return true;                            // ff00::/8 (multicast)
+  if (b[0] == 0x20u && b[1] == 0x01u && b[2] == 0x0Du && b[3] == 0xB8u) return true;  // 2001:db8::/32 (doc)
+  return false;
+}
+
+struct ParsedUrl {
+  std::string scheme;  // "http" or "https"
+  std::string host;    // bare host (brackets stripped for IPv6)
+  int port = 80;
+  std::string path;    // starts with '/'
+};
+
+ParsedUrl parse_http_url(std::string_view raw) {
+  for (unsigned char ch : raw) {
+    if (ch <= 0x20u || ch == 0x7Fu) {
+      fail("vision: image URL contains invalid control or whitespace character");
+    }
+  }
+  ParsedUrl u;
+  size_t off = 0;
+  if (starts_ci_sv(raw, "https://")) {
+    u.scheme = "https";
+    u.port = 443;
+    off = 8;
+  } else if (starts_ci_sv(raw, "http://")) {
+    u.scheme = "http";
+    u.port = 80;
+    off = 7;
+  } else {
+    fail("vision: remote image URL must use http:// or https://");
+  }
+  const std::string_view rest = raw.substr(off);
+  const size_t path_pos = rest.find_first_of("/?#");
+  const std::string_view authority = (path_pos == std::string_view::npos) ? rest : rest.substr(0, path_pos);
+  if (authority.empty()) fail("vision: remote image URL missing host");
+  if (authority.find('@') != std::string_view::npos) {
+    fail("vision: remote image URL must not contain userinfo '@'");
+  }
+  if (authority.front() == '[') {
+    const size_t rb = authority.find(']');
+    if (rb == std::string_view::npos || rb <= 1) fail("vision: malformed IPv6 host in URL");
+    u.host = std::string(authority.substr(1, rb - 1));
+    if (rb + 1 < authority.size()) {
+      if (authority[rb + 1] != ':') fail("vision: malformed IPv6 authority in URL");
+      const std::string_view ps = authority.substr(rb + 2);
+      if (ps.empty()) fail("vision: empty port in URL");
+      int p = 0;
+      for (char c : ps) {
+        if (c < '0' || c > '9') fail("vision: invalid port in URL");
+        p = p * 10 + (c - '0');
+        if (p > 65535) fail("vision: port out of range in URL");
+      }
+      if (p <= 0) fail("vision: invalid port 0 in URL");
+      u.port = p;
+    }
+  } else {
+    const size_t col = authority.rfind(':');
+    if (col != std::string_view::npos) {
+      u.host = std::string(authority.substr(0, col));
+      const std::string_view ps = authority.substr(col + 1);
+      if (ps.empty()) fail("vision: empty port in URL");
+      int p = 0;
+      for (char c : ps) {
+        if (c < '0' || c > '9') fail("vision: invalid port in URL");
+        p = p * 10 + (c - '0');
+        if (p > 65535) fail("vision: port out of range in URL");
+      }
+      if (p <= 0) fail("vision: invalid port 0 in URL");
+      u.port = p;
+    } else {
+      u.host = std::string(authority);
+    }
+  }
+  if (u.host.empty()) fail("vision: empty host in remote image URL");
+  const size_t frag = (path_pos == std::string_view::npos) ? std::string_view::npos : rest.find('#', path_pos);
+  if (path_pos == std::string_view::npos) {
+    u.path = "/";
+  } else {
+    const std::string_view pq = (frag == std::string_view::npos) ? rest.substr(path_pos)
+                                                                 : rest.substr(path_pos, frag - path_pos);
+    u.path = pq.empty() ? "/" : (pq.front() == '/' ? std::string(pq) : ("/" + std::string(pq)));
+  }
+  return u;
+}
+
+std::string resolve_and_validate_host_ip(const ParsedUrl& u, bool allow_private) {
+#if defined(_WIN32)
+  static std::once_flag wsa_once;
+  std::call_once(wsa_once, [] {
+    WSADATA wd{};
+    (void)WSAStartup(MAKEWORD(2, 2), &wd);
+  });
+#endif
+  struct addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo* res = nullptr;
+  const std::string port_str = std::to_string(u.port);
+  const int gai = ::getaddrinfo(u.host.c_str(), port_str.c_str(), &hints, &res);
+  if (gai != 0 || !res) {
+    fail("vision: failed to resolve remote image host '{}'", u.host);
+  }
+  struct AddrGuard {
+    struct addrinfo* p;
+    ~AddrGuard() { if (p) ::freeaddrinfo(p); }
+  } guard{res};
+
+  std::string chosen_ip;
+  for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+    char buf[INET6_ADDRSTRLEN] = {};
+    if (ai->ai_family == AF_INET) {
+      const auto* sin = reinterpret_cast<const struct sockaddr_in*>(ai->ai_addr);
+      if (!::inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) continue;
+    } else if (ai->ai_family == AF_INET6) {
+      const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(ai->ai_addr);
+      if (!::inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf))) continue;
+    } else {
+      continue;
+    }
+    const std::string ip(buf);
+    if (!allow_private && is_ssrf_blocked_ip(ip)) {
+      fail("vision: remote image host '{}' resolved to blocked private/loopback/reserved IP '{}' (SSRF protection; pass --allow-private-image-urls to permit LAN URLs)",
+           u.host, ip);
+    }
+    if (chosen_ip.empty()) chosen_ip = ip;
+  }
+  if (chosen_ip.empty()) {
+    fail("vision: no usable IP address resolved for remote image host '{}'", u.host);
+  }
+  return chosen_ip;
+}
+
+struct CurlHopResult {
+  int http_status = 0;
+  std::string location;
+  std::vector<uint8_t> body;
+};
+
+// Executes one pinned-IP HTTP(S) hop via system curl (no shell! direct execvp / CreateProcessW).
+// Uses `-i` so headers + body arrive cleanly over stdout, and streams stdout with a hard byte cap.
+CurlHopResult fetch_single_hop_curl(const ParsedUrl& u, const std::string& pinned_ip,
+                                    const std::string& full_url, const RemoteImagePolicy& policy) {
+  const int timeout_s = std::max(1, (policy.timeout_ms + 999) / 1000);
+  const int connect_s = std::min(timeout_s, 5);
+  const std::string host_for_resolve = (u.host.find(':') != std::string::npos) ? ("[" + u.host + "]") : u.host;
+  const std::string ip_for_resolve = (pinned_ip.find(':') != std::string::npos) ? ("[" + pinned_ip + "]") : pinned_ip;
+  const std::string resolve_arg = host_for_resolve + ":" + std::to_string(u.port) + ":" + ip_for_resolve;
+  const size_t max_raw_bytes = policy.max_bytes + (64u << 10);  // room for HTTP headers
+
+  std::vector<std::string> args = {
+      "curl",
+      "--silent",
+      "--show-error",
+      "--include",
+      "--proto", "=http,https",
+      "--max-redirs", "0",
+      "--connect-timeout", std::to_string(connect_s),
+      "--max-time", std::to_string(timeout_s),
+      "--max-filesize", std::to_string(policy.max_bytes),
+      "--resolve", resolve_arg,
+      "--",
+      full_url,
+  };
+
+  std::vector<uint8_t> raw;
+  raw.reserve(65536);
+  int exit_code = -1;
+
+#if defined(_WIN32)
+  auto quote_win = [](const std::string& s) -> std::string {
+    std::string out = "\"";
+    size_t bs = 0;
+    for (char c : s) {
+      if (c == '\\') {
+        ++bs;
+      } else if (c == '"') {
+        out.append(bs * 2 + 1, '\\');
+        out.push_back('"');
+        bs = 0;
+      } else {
+        out.append(bs, '\\');
+        out.push_back(c);
+        bs = 0;
+      }
+    }
+    out.append(bs * 2, '\\');
+    out.push_back('"');
+    return out;
+  };
+  std::string cmdline;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (i > 0) cmdline.push_back(' ');
+    cmdline += quote_win(i == 0 ? std::string("curl.exe") : args[i]);
+  }
+  const int wlen = ::MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, nullptr, 0);
+  std::wstring wcmd(static_cast<size_t>(std::max(1, wlen)), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, wcmd.data(), wlen);
+
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  HANDLE rd_h = nullptr, wr_h = nullptr;
+  if (!::CreatePipe(&rd_h, &wr_h, &sa, 0)) fail("vision: CreatePipe failed for remote image fetch");
+  (void)::SetHandleInformation(rd_h, HANDLE_FLAG_INHERIT, 0);
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = wr_h;
+  si.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
+  si.hStdInput = nullptr;
+  PROCESS_INFORMATION pi{};
+  const BOOL ok = ::CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+  ::CloseHandle(wr_h);
+  if (!ok) {
+    ::CloseHandle(rd_h);
+    fail("vision: failed to launch curl.exe for remote image fetch");
+  }
+  bool exceeded = false;
+  uint8_t chunk[16384];
+  DWORD got = 0;
+  while (::ReadFile(rd_h, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
+    if (raw.size() + got > max_raw_bytes) {
+      exceeded = true;
+      ::TerminateProcess(pi.hProcess, 1);
+      break;
+    }
+    raw.insert(raw.end(), chunk, chunk + got);
+  }
+  ::CloseHandle(rd_h);
+  ::WaitForSingleObject(pi.hProcess, static_cast<DWORD>((timeout_s + 2) * 1000));
+  DWORD ec = 1;
+  ::GetExitCodeProcess(pi.hProcess, &ec);
+  ::CloseHandle(pi.hThread);
+  ::CloseHandle(pi.hProcess);
+  exit_code = static_cast<int>(ec);
+  if (exceeded) fail("vision: remote image exceeds {} byte limit", policy.max_bytes);
+#else
+  int pipefd[2] = {-1, -1};
+  if (::pipe(pipefd) != 0) fail("vision: pipe() failed for remote image fetch");
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    fail("vision: fork() failed for remote image fetch");
+  }
+  if (pid == 0) {
+    ::close(pipefd[0]);
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    ::close(pipefd[1]);
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    ::execvp("curl", argv.data());
+    ::_exit(127);
+  }
+  ::close(pipefd[1]);
+  bool exceeded = false;
+  uint8_t chunk[16384];
+  for (;;) {
+    const ssize_t n = ::read(pipefd[0], chunk, sizeof(chunk));
+    if (n <= 0) break;
+    if (raw.size() + static_cast<size_t>(n) > max_raw_bytes) {
+      exceeded = true;
+      ::kill(pid, SIGKILL);
+      break;
+    }
+    raw.insert(raw.end(), chunk, chunk + n);
+  }
+  ::close(pipefd[0]);
+  int status = 0;
+  ::waitpid(pid, &status, 0);
+  if (WIFEXITED(status)) exit_code = WEXITSTATUS(status);
+  if (exceeded) fail("vision: remote image exceeds {} byte limit", policy.max_bytes);
+#endif
+
+  if (exit_code != 0 || raw.empty()) {
+    fail("vision: remote image fetch failed for '{}' (curl exit={})", full_url, exit_code);
+  }
+
+  // Parse final HTTP response header block (handles any 100-continue prelude cleanly).
+  size_t off = 0;
+  CurlHopResult res;
+  while (off < raw.size()) {
+    const std::string_view sv(reinterpret_cast<const char*>(raw.data() + off), raw.size() - off);
+    size_t hdr_end = sv.find("\r\n\r\n");
+    size_t sep_len = 4;
+    if (hdr_end == std::string_view::npos) {
+      hdr_end = sv.find("\n\n");
+      sep_len = 2;
+    }
+    if (hdr_end == std::string_view::npos) {
+      fail("vision: malformed HTTP response fetching '{}'", full_url);
+    }
+    const std::string_view hdr = sv.substr(0, hdr_end);
+    // Parse status line: HTTP/x.y NNN ...
+    const size_t nl = hdr.find('\n');
+    std::string_view st_line = (nl == std::string_view::npos) ? hdr : hdr.substr(0, nl);
+    if (!st_line.empty() && st_line.back() == '\r') st_line.remove_suffix(1);
+    const size_t sp1 = st_line.find(' ');
+    int code = 0;
+    if (sp1 != std::string_view::npos) {
+      size_t k = sp1 + 1;
+      while (k < st_line.size() && st_line[k] == ' ') ++k;
+      while (k < st_line.size() && st_line[k] >= '0' && st_line[k] <= '9') {
+        code = code * 10 + (st_line[k] - '0');
+        ++k;
+      }
+    }
+    res.http_status = code;
+    res.location.clear();
+    // Scan headers for Location:
+    size_t pos = (nl == std::string_view::npos) ? hdr.size() : (nl + 1);
+    while (pos < hdr.size()) {
+      const size_t eol = hdr.find('\n', pos);
+      std::string_view line = (eol == std::string_view::npos) ? hdr.substr(pos) : hdr.substr(pos, eol - pos);
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      if (starts_ci_sv(line, "location:")) {
+        std::string_view val = line.substr(9);
+        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+        while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.remove_suffix(1);
+        res.location = std::string(val);
+      }
+      if (eol == std::string_view::npos) break;
+      pos = eol + 1;
+    }
+    off += hdr_end + sep_len;
+    if (code >= 100 && code < 200) continue;  // 100 Continue -> read actual response block next
+    break;
+  }
+  if (off < raw.size()) {
+    const size_t body_len = raw.size() - off;
+    if (body_len > policy.max_bytes) fail("vision: remote image exceeds {} byte limit", policy.max_bytes);
+    res.body.assign(raw.begin() + static_cast<std::ptrdiff_t>(off), raw.end());
+  }
+  return res;
+}
+
+}  // namespace
+
+bool is_ssrf_blocked_ip(std::string_view ip_str) {
+  std::string s(ip_str);
+  if (s.size() >= 2 && s.front() == '[' && s.back() == ']') s = s.substr(1, s.size() - 2);
+  // Strip IPv6 zone id (e.g. fe80::1%eth0)
+  if (const size_t pct = s.find('%'); pct != std::string::npos) s.resize(pct);
+  struct in_addr a4{};
+  if (::inet_pton(AF_INET, s.c_str(), &a4) == 1) {
+    uint8_t b[4];
+    std::memcpy(b, &a4, 4);
+    return is_ssrf_blocked_ipv4_bytes(b);
+  }
+  struct in6_addr a6{};
+  if (::inet_pton(AF_INET6, s.c_str(), &a6) == 1) {
+    uint8_t b[16];
+    std::memcpy(b, &a6, 16);
+    return is_ssrf_blocked_ipv6_bytes(b);
+  }
+  return true;  // fail closed on unparseable IP
+}
+
+std::vector<uint8_t> fetch_remote_image_url(std::string_view url, const RemoteImagePolicy& policy) {
+  if (!policy.enabled) {
+    fail("vision: remote http(s):// image URLs are disabled; pass a base64 data:image/...;base64,... URI or enable remote images");
+  }
+  std::string cur_url(url);
+  for (int hop = 0; hop <= std::max(0, policy.max_redirects); ++hop) {
+    const ParsedUrl u = parse_http_url(cur_url);
+    const std::string pinned_ip = resolve_and_validate_host_ip(u, policy.allow_private);
+    CurlHopResult r = fetch_single_hop_curl(u, pinned_ip, cur_url, policy);
+    if (r.http_status == 301 || r.http_status == 302 || r.http_status == 303 ||
+        r.http_status == 307 || r.http_status == 308) {
+      if (hop >= policy.max_redirects) {
+        fail("vision: remote image URL exceeded max redirects ({})", policy.max_redirects);
+      }
+      if (r.location.empty()) fail("vision: HTTP {} redirect missing Location header", r.http_status);
+      if (starts_ci_sv(r.location, "http://") || starts_ci_sv(r.location, "https://")) {
+        cur_url = r.location;
+      } else if (r.location.front() == '/') {
+        const bool def_port = (u.scheme == "http" && u.port == 80) || (u.scheme == "https" && u.port == 443);
+        const std::string host_fmt = (u.host.find(':') != std::string::npos) ? ("[" + u.host + "]") : u.host;
+        cur_url = u.scheme + "://" + host_fmt + (def_port ? "" : (":" + std::to_string(u.port))) + r.location;
+      } else {
+        fail("vision: unsupported redirect Location '{}'", r.location);
+      }
+      continue;
+    }
+    if (r.http_status < 200 || r.http_status >= 300) {
+      fail("vision: remote image URL returned HTTP {}", r.http_status);
+    }
+    if (r.body.empty()) fail("vision: remote image URL returned empty body");
+    return r.body;
+  }
+  fail("vision: remote image fetch exceeded redirect limit");
+}
+
+std::vector<uint8_t> decode_image_source(std::string_view s, const RemoteImagePolicy& policy, size_t max_bytes) {
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+  if (s.empty()) fail("vision: empty image_url");
+  if (starts_ci_sv(s, "http://") || starts_ci_sv(s, "https://")) {
+    RemoteImagePolicy p = policy;
+    p.max_bytes = std::min(p.max_bytes, max_bytes);
+    return fetch_remote_image_url(s, p);
+  }
+  return decode_data_uri_or_base64(s, max_bytes);
+}
+
+std::pair<int, int> aspect_ratio_preserving_size_gemma4(int height,
+                                                        int width,
+                                                        int patch_size,
+                                                        int max_patches,
+                                                        int pooling_kernel_size) {
+  if (height <= 0 || width <= 0 || patch_size <= 0 || max_patches <= 0 || pooling_kernel_size <= 0) {
+    fail("vision: invalid gemma4 resize inputs h={} w={} patch={} max_patches={} pool={}",
+         height, width, patch_size, max_patches, pooling_kernel_size);
+  }
+  const double total_px = static_cast<double>(height) * static_cast<double>(width);
+  const double target_px = static_cast<double>(max_patches) * static_cast<double>(patch_size) * static_cast<double>(patch_size);
+  const double factor = std::sqrt(target_px / total_px);
+  const double ideal_height = factor * static_cast<double>(height);
+  const double ideal_width = factor * static_cast<double>(width);
+  const int side_mult = pooling_kernel_size * patch_size;
+
+  int target_height = static_cast<int>(std::floor(ideal_height / static_cast<double>(side_mult))) * side_mult;
+  int target_width = static_cast<int>(std::floor(ideal_width / static_cast<double>(side_mult))) * side_mult;
+
+  if (target_height == 0 && target_width == 0) {
+    fail("vision: gemma4 image {}x{} resizes to 0x0 with side_mult={}", height, width, side_mult);
+  }
+
+  const int pool_sq = pooling_kernel_size * pooling_kernel_size;
+  const int max_side_length = std::max(1, max_patches / pool_sq) * side_mult;
+  if (target_height == 0) {
+    target_height = side_mult;
+    target_width = std::clamp(
+        static_cast<int>(std::floor(static_cast<double>(width) / static_cast<double>(height))) * side_mult,
+        side_mult, max_side_length);
+  } else if (target_width == 0) {
+    target_width = side_mult;
+    target_height = std::clamp(
+        static_cast<int>(std::floor(static_cast<double>(height) / static_cast<double>(width))) * side_mult,
+        side_mult, max_side_length);
+  }
+  if (static_cast<int64_t>(target_height) * target_width >
+      static_cast<int64_t>(max_patches) * patch_size * patch_size) {
+    fail("vision: gemma4 resize {}x{} -> {}x{} exceeds max_patches={}",
+         height, width, target_height, target_width, max_patches);
+  }
+  return {target_height, target_width};
+}
+
+Gemma4PatchBatch preprocess_gemma4_image(const RgbImage& img,
+                                         int patch_size,
+                                         int pooling_kernel_size,
+                                         int max_soft_tokens) {
+  if (max_soft_tokens <= 0) fail("vision: gemma4 max_soft_tokens={} must be > 0", max_soft_tokens);
+  const int pool_sq = pooling_kernel_size * pooling_kernel_size;
+  const int max_patches = max_soft_tokens * pool_sq;
+  const auto [dst_h, dst_w] = aspect_ratio_preserving_size_gemma4(
+      img.height, img.width, patch_size, max_patches, pooling_kernel_size);
+  const RgbImage resized = resize_bicubic_rgb(img, dst_w, dst_h);
+
+  const int grid_h = dst_h / patch_size;
+  const int grid_w = dst_w / patch_size;
+  const int num_patches = grid_h * grid_w;
+  const int patch_dim = 3 * patch_size * patch_size;
+
+  Gemma4PatchBatch out;
+  out.grid_h = grid_h;
+  out.grid_w = grid_w;
+  out.patch_size = patch_size;
+  out.pooling_kernel_size = pooling_kernel_size;
+  out.num_patches = num_patches;
+  out.num_merged_tokens = num_patches / pool_sq;
+  out.patch_dim = patch_dim;
+  out.patches.resize(static_cast<size_t>(num_patches) * static_cast<size_t>(patch_dim));
+
+  constexpr float kScale = 2.0f / 255.0f;
+  for (int gh = 0; gh < grid_h; ++gh) {
+    for (int gw = 0; gw < grid_w; ++gw) {
+      const size_t p_idx = static_cast<size_t>(gh * grid_w + gw);
+      float* dst = out.patches.data() + p_idx * static_cast<size_t>(patch_dim);
+      for (int py = 0; py < patch_size; ++py) {
+        const int y = gh * patch_size + py;
+        const uint8_t* row = resized.rgb.data() +
+                             (static_cast<size_t>(y) * static_cast<size_t>(dst_w) +
+                              static_cast<size_t>(gw * patch_size)) * 3u;
+        float* dst_row = dst + static_cast<size_t>(py * patch_size) * 3u;
+        for (int px = 0; px < patch_size; ++px) {
+          dst_row[px * 3 + 0] = static_cast<float>(row[px * 3 + 0]) * kScale - 1.0f;
+          dst_row[px * 3 + 1] = static_cast<float>(row[px * 3 + 1]) * kScale - 1.0f;
+          dst_row[px * 3 + 2] = static_cast<float>(row[px * 3 + 2]) * kScale - 1.0f;
         }
       }
     }

@@ -24,6 +24,8 @@ class ModelFiles;
 
 namespace vx::serve {
 
+class ChatTemplate;
+
 // Token types of GGUF tokenizer.ggml.token_type (llama.cpp llama_token_type).
 enum TokenType : int32_t { kTokUndefined = 0, kTokNormal = 1, kTokUnknown = 2, kTokControl = 3, kTokUserDefined = 4, kTokUnused = 5, kTokByte = 6 };
 
@@ -105,5 +107,24 @@ class StreamDecoder {
 
 // Length of the longest prefix of s that does not end inside a UTF-8 sequence (complete or invalid bytes count).
 size_t utf8_complete_prefix(std::string_view s);
+
+// Built-in fallback chat template for models whose GGUF metadata omits `tokenizer.chat_template`.
+std::unique_ptr<ChatTemplate> make_fallback_chat_template(
+    const Tokenizer& tok, bool is_mistral5 = false, bool is_gemma4 = false);
+
+struct CliPromptSeq {
+  std::string name;
+  std::vector<int32_t> tokens;
+};
+
+// Loads one or more tokenized prompts from a CLI `--prompts` file:
+//   - Plain text (.tok / comma- or whitespace-separated token IDs): returns 1 sequence.
+//   - JSON (.json): supports `{"items":[...]}`, `{"prompts":[...]}`, `[...]`:
+//       * int array `[t0, t1, ...]` -> 1 sequence
+//       * array of int arrays / strings / objects `{id?, file? | tokens? | p? | prompt?}` -> N sequences
+//         (string prompts are rendered via the GGUF chat template unless `raw=true`, then tokenized via `mf`).
+std::vector<CliPromptSeq> load_cli_prompt_file(
+    const std::string& path, const gguf::ModelFiles* mf = nullptr, bool raw = false, bool think = false,
+    int32_t max_vocab = 0, bool is_mistral5 = false, bool is_gemma4 = false);
 
 }  // namespace vx::serve

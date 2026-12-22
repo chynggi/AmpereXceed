@@ -368,25 +368,6 @@ spec::AcceptResult verify_relaxed_from_topk(const spec::DraftTree& t, const std:
   }
 }
 
-std::vector<int32_t> read_token_file(const std::string& path) {
-  std::ifstream f(platform::utf8_path(path));
-  if (!f) fail("mistral5: cannot read prompt file '{}'", path);
-  std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  std::vector<int32_t> ids;
-  std::string cur;
-  auto flush = [&]() {
-    if (cur.empty()) return;
-    ids.push_back(static_cast<int32_t>(std::stoll(cur)));
-    cur.clear();
-  };
-  for (char ch : s) {
-    if ((ch >= '0' && ch <= '9') || ch == '-') cur.push_back(ch);
-    else flush();
-  }
-  flush();
-  return ids;
-}
-
 struct KlMetric {
   double kl = 0.0;
   size_t am = 0, ar = 0;
@@ -421,7 +402,8 @@ inline double now_sec() { return static_cast<double>(platform::now_ns()) * 1e-9;
 
 class Mistral5GpuBackend final : public serve::Backend {
  public:
-  Mistral5GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes) {
+  Mistral5GpuBackend(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const Opt& o, std::string& notes)
+      : mf_(&mf), mb_(mb) {
     std::string mode_label = "default";
     cfg_ = config_from_opts(o, 4, 8192, mb.hp.mtp_depth > 0 ? mb.hp.mtp_depth : 3, &mode_label);
 
@@ -564,6 +546,7 @@ class Mistral5GpuBackend final : public serve::Backend {
     }
     info_.auto_draft_conf = 0.0f;
     info_.snapshots = true;
+    info_.snapshots_survive_sleep = false;  // sleep() destroys eng_ and resets snapshot IDs
     info_.snapshot_bytes = ei.snapshot_bytes;
     info_.kv_bytes_per_token = ei.kv_bytes_per_token;
     info_.kv_mode = ei.kv_mode;
@@ -622,6 +605,7 @@ class Mistral5GpuBackend final : public serve::Backend {
 
   int open() override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!eng_) return -1;
     const int sl = eng_->open_slot();
     if (sl >= 0 && static_cast<size_t>(sl) < slot_p_acc_.size()) {
       slot_p_acc_[static_cast<size_t>(sl)] = 0.85;
@@ -638,16 +622,17 @@ class Mistral5GpuBackend final : public serve::Backend {
       slot_probe_skip_[static_cast<size_t>(slot)] = 0u;
       slot_hist_[static_cast<size_t>(slot)].clear();
     }
-    eng_->close_slot(slot);
+    if (eng_) eng_->close_slot(slot);
   }
 
   int position(int slot) const override {
     std::lock_guard<std::mutex> lk(mu_);
-    return eng_->position(slot);
+    return eng_ ? eng_->position(slot) : 0;
   }
 
   void prefill(std::vector<serve::PrefillItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!eng_) fail("mistral5: backend is sleeping");
     const double t0 = now_sec();
     for (auto& it : items) {
       if (!it.vision_spans.empty()) {
@@ -659,7 +644,7 @@ class Mistral5GpuBackend final : public serve::Backend {
         slot_probe_skip_[static_cast<size_t>(it.slot)] = 0u;
       }
       eng_->prefill(it.slot, it.tokens, it.want_logits, it.want_logits ? &it.logits : nullptr,
-                    nullptr, false, nullptr);
+                    nullptr, false, nullptr, it.cancel_fn);
       append_slot_hist(it.slot, it.tokens.data(), it.tokens.size());
       st_.prefill_tokens += it.tokens.size();
     }
@@ -669,6 +654,7 @@ class Mistral5GpuBackend final : public serve::Backend {
   void decode(std::vector<serve::DecodeItem>& items) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (items.empty()) return;
+    if (!eng_) fail("mistral5: backend is sleeping");
     const double t0 = now_sec();
 
     const bool suffix_on = (spec::env_suffix_draft_mode() != 0) && !cfg_.exact_mode && !cfg_.reproducible;
@@ -761,109 +747,113 @@ class Mistral5GpuBackend final : public serve::Backend {
       *st = std::move(s);
     };
 
-    // 1. Plain batched decode items
+    // 1. Plain batched decode items (chunked by max_rows so high-concurrency batches never overflow buf_rows)
     if (!plain_idx.empty()) {
-      std::vector<StepRowIn> rows;
-      rows.reserve(plain_idx.size());
-      std::vector<uint8_t> fast_greedy(plain_idx.size(), 0);
-      std::vector<uint8_t> gpu_shaped(plain_idx.size(), 0);
-      std::vector<int> row_topk(plain_idx.size(), 0);
-      bool any_plain_logits = false;
-      for (size_t k = 0; k < plain_idx.size(); ++k) {
-        const auto& it = items[plain_idx[k]];
-        const spec::SamplerConfig dflt{};
-        const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
-        const bool fg = is_unconstrained_greedy(cfg);
-        const bool want_lp = (it.want_top_logprobs >= 0);
-        fast_greedy[k] = fg ? 1 : 0;
-        StepRowIn row{};
-        row.slot = it.slot;
-        row.token = it.root;
-        int tk = 0;
-        if (fg && !want_lp) {
-          row.want_logits = false;
-        } else if (!want_lp && can_use_gpu_shaped(cfg, false, false, gpu_topk_enabled_, tk)) {
-          try {
-            const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
-            const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
-            build_logit_shape_row(cfg, cur_st, info_.n_vocab, row.shape);
-            gpu_shaped[k] = 1;
-            row_topk[k] = tk;
-            row.top_k = tk;
+      const size_t max_plain_chunk = static_cast<size_t>(std::max(1, info_.max_rows));
+      for (size_t p0 = 0; p0 < plain_idx.size(); p0 += max_plain_chunk) {
+        const size_t pb = std::min(max_plain_chunk, plain_idx.size() - p0);
+        std::vector<StepRowIn> rows;
+        rows.reserve(pb);
+        std::vector<uint8_t> fast_greedy(pb, 0);
+        std::vector<uint8_t> gpu_shaped(pb, 0);
+        std::vector<int> row_topk(pb, 0);
+        bool any_plain_logits = false;
+        for (size_t k = 0; k < pb; ++k) {
+          const auto& it = items[plain_idx[p0 + k]];
+          const spec::SamplerConfig dflt{};
+          const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
+          const bool fg = is_unconstrained_greedy(cfg);
+          const bool want_lp = (it.want_top_logprobs >= 0);
+          fast_greedy[k] = fg ? 1 : 0;
+          StepRowIn row{};
+          row.slot = it.slot;
+          row.token = it.root;
+          int tk = 0;
+          if (fg && !want_lp) {
             row.want_logits = false;
-          } catch (const std::exception&) {
-            row.shape = {};
+          } else if (!want_lp && can_use_gpu_shaped(cfg, false, false, gpu_topk_enabled_, tk)) {
+            try {
+              const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
+              const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
+              build_logit_shape_row(cfg, cur_st, info_.n_vocab, row.shape);
+              gpu_shaped[k] = 1;
+              row_topk[k] = tk;
+              row.top_k = tk;
+              row.want_logits = false;
+            } catch (const std::exception&) {
+              row.shape = {};
+              row.want_logits = true;
+              any_plain_logits = true;
+            }
+          } else {
             row.want_logits = true;
             any_plain_logits = true;
           }
-        } else {
-          row.want_logits = true;
-          any_plain_logits = true;
+          rows.push_back(std::move(row));
         }
-        rows.push_back(std::move(row));
-      }
-      if (any_plain_logits) {
-        for (size_t k = 0; k < plain_idx.size(); ++k) {
-          if (gpu_shaped[k]) {
-            gpu_shaped[k] = 0;
-            row_topk[k] = 0;
-            rows[k].want_logits = true;
-            rows[k].top_k = 0;
-            rows[k].shape = {};
+        if (any_plain_logits) {
+          for (size_t k = 0; k < pb; ++k) {
+            if (gpu_shaped[k]) {
+              gpu_shaped[k] = 0;
+              row_topk[k] = 0;
+              rows[k].want_logits = true;
+              rows[k].top_k = 0;
+              rows[k].shape = {};
+            }
           }
         }
-      }
-      StepOut so;
-      eng_->decode_batch(rows, so);
-      for (size_t k = 0; k < plain_idx.size(); ++k) {
-        auto& it = items[plain_idx[k]];
-        const spec::SamplerConfig dflt{};
-        const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
-        try {
-          int32_t next_tok = -1;
-          const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
-          const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
-          if (fast_greedy[k]) {
-            next_tok = so.argmax[k];
-          } else if (gpu_shaped[k]) {
-            if (row_topk[k] == 0) {
-              if (so.argmax[k] < 0) fail_request(-1, "sampler: every token is masked");
+        StepOut so;
+        eng_->decode_batch(rows, so);
+        for (size_t k = 0; k < pb; ++k) {
+          auto& it = items[plain_idx[p0 + k]];
+          const spec::SamplerConfig dflt{};
+          const spec::SamplerConfig& cfg = it.cfg ? *it.cfg : dflt;
+          try {
+            int32_t next_tok = -1;
+            const spec::SamplerState base_st = it.st ? *it.st : spec::SamplerState{};
+            const spec::SamplerState cur_st = spec::advance(base_st, cfg, it.root);
+            if (fast_greedy[k]) {
               next_tok = so.argmax[k];
+            } else if (gpu_shaped[k]) {
+              if (row_topk[k] == 0) {
+                if (so.argmax[k] < 0) fail_request(-1, "sampler: every token is masked");
+                next_tok = so.argmax[k];
+              } else {
+                const spec::Dist dist = make_dist_from_topk(so.topk[k], cfg);
+                spec::PhiloxDecider dec(it.seed);
+                const int32_t pos_next = eng_->position(it.slot);
+                const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
+                next_tok = dist.tok[static_cast<size_t>(idx)];
+              }
             } else {
-              const spec::Dist dist = make_dist_from_topk(so.topk[k], cfg);
-              spec::PhiloxDecider dec(it.seed);
-              const int32_t pos_next = eng_->position(it.slot);
-              const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
-              next_tok = dist.tok[static_cast<size_t>(idx)];
+              const spec::Dist dist = spec::make_dist(so.logits[k].data(), info_.n_vocab, cfg, cur_st);
+              if (cfg.greedy()) {
+                next_tok = dist.argmax();
+              } else {
+                spec::PhiloxDecider dec(it.seed);
+                const int32_t pos_next = eng_->position(it.slot);
+                const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
+                next_tok = dist.tok[static_cast<size_t>(idx)];
+              }
             }
-          } else {
-            const spec::Dist dist = spec::make_dist(so.logits[k].data(), info_.n_vocab, cfg, cur_st);
-            if (cfg.greedy()) {
-              next_tok = dist.argmax();
-            } else {
-              spec::PhiloxDecider dec(it.seed);
-              const int32_t pos_next = eng_->position(it.slot);
-              const int32_t idx = dec.pick(dist, pos_next, 0, 0, spec::Draw::Plain);
-              next_tok = dist.tok[static_cast<size_t>(idx)];
+            if (it.want_top_logprobs >= 0 && !so.logits[k].empty()) {
+              std::vector<float> z_lp = so.logits[k];
+              spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
+              it.logprobs.push_back(serve::compute_token_logprob(z_lp.data(), z_lp.size(), next_tok, it.want_top_logprobs));
             }
+            commit_sampler_state(it.st, cfg, it.root, {});
+            append_slot_hist(it.slot, &it.root, 1);
+            it.out.push_back(next_tok);
+            it.flags = check_eos_flags(it, it.out);
+          } catch (const RequestError& re) {
+            append_slot_hist(it.slot, &it.root, 1);
+            it.error_status = re.http_status;
+            it.error_msg = re.what();
+          } catch (const std::exception& e) {
+            append_slot_hist(it.slot, &it.root, 1);
+            it.error_status = 400;
+            it.error_msg = e.what();
           }
-          if (it.want_top_logprobs >= 0 && !so.logits[k].empty()) {
-            std::vector<float> z_lp = so.logits[k];
-            spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
-            it.logprobs.push_back(serve::compute_token_logprob(z_lp.data(), z_lp.size(), next_tok, it.want_top_logprobs));
-          }
-          commit_sampler_state(it.st, cfg, it.root, {});
-          append_slot_hist(it.slot, &it.root, 1);
-          it.out.push_back(next_tok);
-          it.flags = check_eos_flags(it, it.out);
-        } catch (const RequestError& re) {
-          append_slot_hist(it.slot, &it.root, 1);
-          it.error_status = re.http_status;
-          it.error_msg = re.what();
-        } catch (const std::exception& e) {
-          append_slot_hist(it.slot, &it.root, 1);
-          it.error_status = 400;
-          it.error_msg = e.what();
         }
       }
       st_.decode_rows += plain_idx.size();
@@ -1334,6 +1324,7 @@ class Mistral5GpuBackend final : public serve::Backend {
 
   serve::SnapshotId snapshot(int slot) override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!eng_) return -1;
     const double t0 = now_sec();
     const int64_t id = eng_->snapshot_slot(slot);
     if (id >= 0) {
@@ -1348,6 +1339,7 @@ class Mistral5GpuBackend final : public serve::Backend {
 
   bool restore(serve::SnapshotId id, int slot) override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!eng_) return false;
     const double t0 = now_sec();
     const bool ok = eng_->restore_slot(id, slot);
     if (ok) {
@@ -1367,12 +1359,12 @@ class Mistral5GpuBackend final : public serve::Backend {
   void drop(serve::SnapshotId id) override {
     std::lock_guard<std::mutex> lk(mu_);
     snap_hist_.erase(id);
-    eng_->drop_snapshot(id);
+    if (eng_) eng_->drop_snapshot(id);
   }
 
   int snapshot_position(serve::SnapshotId id) const override {
     std::lock_guard<std::mutex> lk(mu_);
-    return eng_->snapshot_position(id);
+    return eng_ ? eng_->snapshot_position(id) : -1;
   }
 
   serve::BackendStats stats() const override {
@@ -1380,8 +1372,39 @@ class Mistral5GpuBackend final : public serve::Backend {
     return st_;
   }
 
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!eng_) fail("mistral5: backend is sleeping");
+    eng_->embed(tokens, out);
+    return true;
+  }
+
+  bool sleep() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!eng_) return true;
+    eng_.reset();
+    snap_hist_.clear();
+    for (auto& h : slot_hist_) h.clear();
+    return true;
+  }
+
+  bool wake() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (eng_) return true;
+    eng_ = std::make_unique<Mistral5Engine>(*mf_, mb_, cfg_);
+    return true;
+  }
+
+  bool sleeping() const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return eng_ == nullptr;
+  }
+
   std::string status_json() const override {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!eng_) {
+      return "{\"arch\":\"mistral5\",\"sleeping\":true}";
+    }
     const EngineStats es = eng_->stats();
     const double etau = es.mtp_windows > 0
                             ? 1.0 + static_cast<double>(es.mtp_accepted) / static_cast<double>(es.mtp_windows)
@@ -1477,6 +1500,8 @@ class Mistral5GpuBackend final : public serve::Backend {
     return false;
   }
 
+  const gguf::ModelFiles* mf_ = nullptr;
+  model::ModelBinding mb_;
   Mistral5Config cfg_;
   std::unique_ptr<Mistral5Engine> eng_;
   serve::BackendInfo info_;
@@ -1737,6 +1762,8 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
   const plan::ResolvedCliKv rkv = plan::resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
   plan::validate_arch_kv_mode(model::ArchKind::Mistral5, rkv.mode, "mistral5");
   c.kv_mode = rkv.mode;
+  c.kv_ram_policy = plan::resolve_cli_kv_ram(norm);
+  c.kv_ram = (c.kv_ram_policy == KvRamPolicy::ForceOn);
 
   c.timing = flag_on(norm, "timing");
   c.trace_layers = flag_on(norm, "trace");
@@ -1779,12 +1806,15 @@ int run_cli_run(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
   std::vector<Seq> seqs;
   size_t longest = 0;
   for (const auto& f : files) {
-    Seq s;
-    s.name = f;
-    s.prompt = read_token_file(f);
-    if (s.prompt.empty()) fail("mistral5: prompt '{}' has no tokens", f);
-    longest = std::max(longest, s.prompt.size());
-    seqs.push_back(std::move(s));
+    for (auto& cp : serve::load_cli_prompt_file(f, &mf, has_opt(opt, "raw"), has_opt(opt, "think"),
+                                                mb.hp.effective_vocab(), /*is_mistral5=*/true, /*is_gemma4=*/false)) {
+      Seq s;
+      s.name = std::move(cp.name);
+      s.prompt = std::move(cp.tokens);
+      if (s.prompt.empty()) fail("mistral5: prompt '{}' has no tokens", f);
+      longest = std::max(longest, s.prompt.size());
+      seqs.push_back(std::move(s));
+    }
   }
 
   if (flag_on(opt, "check-invariance")) {
@@ -1952,9 +1982,14 @@ void validate_mistral5_prefill_opts(const std::map<std::string, std::string>& op
       fail("mistral5 prefill: --prompts must specify at least one token file");
     }
     if (has_opt(opt, "kl-ref")) {
-      const auto rf = split_str(get_opt(opt, "kl-ref"), ',');
-      if (rf.size() != pf.size()) {
-        fail("mistral5 prefill: --kl-ref needs one file per prompt ({} ref vs {} prompt)", rf.size(), pf.size());
+      const bool any_json = std::any_of(pf.begin(), pf.end(), [](const std::string& p) {
+        return p.size() >= 5 && (p.compare(p.size() - 5, 5, ".json") == 0 || p.compare(p.size() - 5, 5, ".JSON") == 0);
+      });
+      if (!any_json) {
+        const auto rf = split_str(get_opt(opt, "kl-ref"), ',');
+        if (rf.size() != pf.size()) {
+          fail("mistral5 prefill: --kl-ref needs one file per prompt ({} ref vs {} prompt)", rf.size(), pf.size());
+        }
       }
     }
   }
@@ -1984,18 +2019,22 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
     fail("mistral5 prefill: --prompts must specify at least one token file");
   }
   std::vector<std::vector<int32_t>> prompts;
+  std::vector<std::string> prompt_names;
   size_t longest = 0;
   for (const auto& f : files) {
-    auto ids = read_token_file(f);
-    if (ids.empty()) fail("mistral5: prompt '{}' has no tokens", f);
-    longest = std::max(longest, ids.size());
-    prompts.push_back(std::move(ids));
+    for (auto& cp : serve::load_cli_prompt_file(f, &mf, has_opt(opt, "raw"), has_opt(opt, "think"),
+                                                mb.hp.effective_vocab(), /*is_mistral5=*/true, /*is_gemma4=*/false)) {
+      if (cp.tokens.empty()) fail("mistral5: prompt '{}' has no tokens", cp.name);
+      longest = std::max(longest, cp.tokens.size());
+      prompt_names.push_back(std::move(cp.name));
+      prompts.push_back(std::move(cp.tokens));
+    }
   }
   if (has_opt(opt, "decode-check")) {
     const int tail_n = cli::parse_strict_int(get_opt(opt, "decode-check"), "--decode-check");
     for (size_t i = 0; i < prompts.size(); ++i) {
       if (static_cast<size_t>(tail_n) >= prompts[i].size()) {
-        fail("mistral5 prefill: --decode-check {} must be < prompt '{}' length ({})", tail_n, files[i], prompts[i].size());
+        fail("mistral5 prefill: --decode-check {} must be < prompt '{}' length ({})", tail_n, prompt_names[i], prompts[i].size());
       }
     }
   }
@@ -2025,7 +2064,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       const double dt = now_sec() - t0;
       eng.close_slot(sl);
       std::printf("prefill %s: %zu tok in %.3f s = %.1f tok/s, next=%d\n",
-                  files[i].c_str(), prompts[i].size(), dt, dt > 0.0 ? prompts[i].size() / dt : 0.0, next_tok);
+                  prompt_names[i].c_str(), prompts[i].size(), dt, dt > 0.0 ? prompts[i].size() / dt : 0.0, next_tok);
     }
     if (has_opt(opt, "logits-out")) {
       for (size_t i = 0; i < prompts.size(); ++i) {
@@ -2085,11 +2124,11 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       best_tps = std::max(best_tps, tps);
       eng.close_slot(sl);
       std::printf("bench %s #%d: %zu tok in %.3f s = %.1f tok/s (next=%d)\n",
-                  files[i].c_str(), r, prompts[i].size(), dt, tps, next_tok);
+                  prompt_names[i].c_str(), r, prompts[i].size(), dt, tps, next_tok);
       std::fflush(stdout);
     }
     if (reps > 1) {
-      std::printf("bench %s best-of-%d: %.1f tok/s\n", files[i].c_str(), reps, best_tps);
+      std::printf("bench %s best-of-%d: %.1f tok/s\n", prompt_names[i].c_str(), reps, best_tps);
     }
   }
 
@@ -2115,7 +2154,7 @@ int run_cli_prefill(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
       fails += !ok;
       ++checks_executed;
       std::printf("%s decode-check %s (tail=%d): argmax_pf=%d argmax_dec=%d KL=%.3e\n",
-                  ok ? "ok  " : "FAIL", files[i].c_str(), tail_n, am1, am2, kl.kl);
+                  ok ? "ok  " : "FAIL", prompt_names[i].c_str(), tail_n, am1, am2, kl.kl);
       eng.close_slot(s1);
       eng.close_slot(s2);
     }

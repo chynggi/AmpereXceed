@@ -70,7 +70,9 @@ class MockBackend final : public Backend {
     info_.max_context = c_.max_context;
     info_.max_rows = c_.max_rows;
     info_.snapshots = true;
+    info_.snapshots_survive_sleep = !c_.clear_snapshots_on_sleep;
     info_.snapshot_bytes = 0;
+    info_.kv_bytes_per_token = c_.kv_bytes_per_token;
     info_.drafter = c_.drafter;
     info_.mode = c_.mode.empty() ? "mock" : c_.mode;
     info_.page_tokens = std::max(1, c_.page_tokens);
@@ -177,6 +179,7 @@ class MockBackend final : public Backend {
   void decode_wait(int lane) override {
     auto& th = lanes_.at(static_cast<size_t>(lane));
     if (th.joinable()) th.join();
+    if (c_.decode_wait_hook) c_.decode_wait_hook(lane);
   }
   ~MockBackend() override {
     for (auto& th : lanes_)
@@ -364,6 +367,10 @@ class MockBackend final : public Backend {
 
   bool sleep() override {
     sleeping_.store(true, std::memory_order_release);
+    if (c_.clear_snapshots_on_sleep) {
+      snaps_.clear();
+      next_snap_ = 1;
+    }
     return true;
   }
   bool wake() override {
@@ -407,6 +414,81 @@ class MockBackend final : public Backend {
     }
     return false;
   }
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+    if (tokens.empty()) return false;
+    if (static_cast<int>(tokens.size()) > c_.max_context) {
+      fail_request(-1, "mock: embed input of {} tokens exceeds context ({})", tokens.size(), c_.max_context);
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      if (tokens[i] < 0 || tokens[i] >= c_.n_vocab) {
+        fail_request(-1, "mock: embed token {} at index {} outside vocabulary ({})", tokens[i], i, c_.n_vocab);
+      }
+    }
+    constexpr size_t kMockEmbedDim = 64;
+    uint64_t h = mix64(c_.salt ^ 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(tokens.size()));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      h = mix64(h ^ (static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) * 0xBF58476D1CE4E5B9ULL + i));
+    }
+    out.resize(kMockEmbedDim);
+    double n2 = 0.0;
+    for (size_t d = 0; d < kMockEmbedDim; ++d) {
+      const uint64_t v = mix64(h + static_cast<uint64_t>(d) * 0x94D049BB133111EBULL);
+      const float x = static_cast<float>(static_cast<int32_t>(v >> 40) - (1 << 23)) / static_cast<float>(1 << 23);
+      out[d] = x;
+      n2 += static_cast<double>(x) * static_cast<double>(x);
+    }
+    const float inv = (n2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(n2)) : 1.0f;
+    for (float& x : out) x *= inv;
+    return true;
+  }
+
+  bool load_lora_adapter(const std::string& path, float scale, std::string& err) override {
+    if (c_.lora_load_hook && !c_.lora_load_hook(path, scale, err)) return false;
+    if (path.empty() || !std::isfinite(scale) || scale < -16.0f || scale > 16.0f) {
+      err = "invalid LoRA path or scale";
+      return false;
+    }
+    std::lock_guard lk(lora_mu_);
+    // Derive adapter name from filename stem.
+    size_t slash = path.find_last_of("/\\");
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    const size_t dot = base.rfind('.');
+    if (dot != std::string::npos && dot > 0) base.resize(dot);
+    if (base.empty()) base = std::format("lora_{}", lora_adapters_.size());
+    for (const auto& ad : lora_adapters_) {
+      if (ad.name == base || (!ad.path.empty() && ad.path == path)) {
+        err = std::format("LoRA adapter '{}' is already loaded", base);
+        return false;
+      }
+    }
+    lora_adapters_.push_back(LoraAdapterState{base, path, scale, 16.0f, 1});
+    return true;
+  }
+  bool unload_lora_adapter(const std::string& name_or_idx, std::string& err) override {
+    if (c_.lora_unload_hook && !c_.lora_unload_hook(name_or_idx, err)) return false;
+    std::lock_guard lk(lora_mu_);
+    if (lora_adapters_.empty()) {
+      err = "not_found";
+      return false;
+    }
+    char* end = nullptr;
+    const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+    if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+        static_cast<size_t>(idx) < lora_adapters_.size()) {
+      lora_adapters_.erase(lora_adapters_.begin() + idx);
+      return true;
+    }
+    for (size_t i = 0; i < lora_adapters_.size(); ++i) {
+      if (lora_adapters_[i].name == name_or_idx ||
+          (!lora_adapters_[i].path.empty() && lora_adapters_[i].path == name_or_idx)) {
+        lora_adapters_.erase(lora_adapters_.begin() + static_cast<std::ptrdiff_t>(i));
+        return true;
+      }
+    }
+    err = "not_found";
+    return false;
+  }
+
   BackendStats stats() const override {
     std::lock_guard lk(stat_mu_);
     return st_;

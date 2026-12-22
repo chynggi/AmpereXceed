@@ -14,7 +14,7 @@
 **AmpereXceed**는 **NVIDIA Ampere (`sm_80` + `sm_86`)** — **A100 40/80 GB**, **풀언락 CMP 170HX 64/80 GB**, **RTX 30시리즈 / A40 / A6000** 전용 독립형 C++20/CUDA 추론 엔진입니다.
 **`qwen4exp`** MoE 모델(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`**(**NemoChonk-Nano-95B-A7B-Preview**), **`gemma4`**(**Gemma 4 26B-A4B MoE**)을 네이티브 **FITQ-128** · **FITQ 1.0 (`.fitq`)** 및 표준 GGUF 커널, **DFlash / DFlash2 / DMTP / Native MTP** 투기 디코딩, **AVX2 / 제로카피 `mmap` CPU 오프로드**, `--lang-guard`, OpenAI/Anthropic/Ollama 호환 HTTP 서버와 함께 구동합니다.
 
-**빠른 이동:** [빠른 시작](#빠른-시작) · [v0.7.0 신기능](#v070-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [타깃 하드웨어](#주요-타깃-하드웨어) · [상세 문서](#상세-문서-안내)
+**빠른 이동:** [빠른 시작](#빠른-시작) · [v0.7.1 신기능](#v071-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [타깃 하드웨어](#주요-타깃-하드웨어) · [상세 문서](#상세-문서-안내)
 
 ---
 
@@ -105,20 +105,24 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ---
 
-## `v0.7.0` 주요 변경 사항
+## `v0.7.1` 주요 변경 사항
 
-- **네이티브 Ampere `Gemma 4 26B-A4B` MoE 엔진 + `DFlash B=16` (Track D)**:
-  - `general.architecture == "gemma4"` 전용 `sm_80`/`sm_86` 네이티브 CUDA 엔진(`30`레이어: `25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE + rope_freqs`, `128E/8A` fused/split 전문가, 병렬 공유 GeGLU FFN, `layer_output_scale`, `30.0` 소프트캡, 30종+ 표준 GGUF 양자화, 7종 전체 KV 정밀도, 3-Tier Static VRAM / LRU / 제로카피 `mmap` CPU 하이브리드 오프로드, 멀티 GPU PCIe `TP+EP`).
-  - 네이티브 **`z-lab/gemma-4-26B-A4B-it-DFlash` (`B=16`)** GPU 블록 디퓨전 드래프터(`vx pull gemma4-26b-dflash`, 타깃 `token_embd`/`lm_head` 공유, `T=0.0`/`T>0` 100% 무손실), SentencePiece-BPE 토크나이저(`▁` 메타스페이스 + `<0xNN>` 바이트 폴백 + HF `tokenizer.json`), `<|channel>thought\n...<channel|>` 추론 파싱 + `--max-think-tokens`/`reasoning_budget_tokens`, `<|tool_call>call:NAME{...}<tool_call|>` 툴콜링 지원.
-- **포터블 Linux 릴리스(`glibc <= 2.35`), 공식 `Dockerfile` 및 Windows 패키저 (Track A)**:
-  - Linux 릴리스 타르볼을 **Ubuntu 22.04** + 정적 `libstdc++` + 자동 `ldd`/`readelf` 호환성 게이트로 빌드해 구형 배포판·WSL2·컨테이너에서 즉시 실행 가능. 멀티스테이지 [`Dockerfile`](Dockerfile) 및 [`scripts/package_windows_release.ps1`](scripts/package_windows_release.ps1) 제공.
-- **8–12 GB 소비자 GPU OOB 기본값 최적화 및 `vx pull --list` 추천 (Track B)**:
-  - `< 13 GB` 데스크톱 GPU 기본값을 **`slots=1`** + **`ctx=8192` (8 GB)** / **`ctx=16384` (10–12 GB)**로 자동 설정해 단일 사용자 긴 문맥과 전문가 VRAM 상주율을 동시에 극대화(`>= 16 GB`는 `8×8192` 유지). `KvTier::Ram` 구제 하한 `1024` 확장 및 `vx pull --list` GPU VRAM 맞춤 추천 표시.
-- **초고속 기동 캐시(`VX_RQ_CACHE=1`) 및 1× RAM 제로카피 `mmap` 오프로드(`VX_MMAP_OFFLOAD=auto`) (Track C)**:
-  - 로드 타임 `Q8_0 → Q4_K/Q5_K/Q6_K` 재양자화 결과를 디스크(`~/.cache/.../rq_cache`)에 영속 캐싱하고, S3 오프로드 전문가를 `mmap` 슬랩에서 직접 읽어 호스트 RAM 2배 점유를 방지(`40초 → 10초 미만` 재기동).
+- **Gemma 4 SigLIP 비전 인코더, Q4/K8V4 FWHT 및 엔진 완성도 강화**:
+  - 27레이어 **Gemma 4 SigLIP 비전 인코더**(CPU + CUDA), 양방향 SWA 다중 이미지 어텐션 스팬, SSRF 방어 원격 `http(s)://` 이미지 로드(DNS 사전 해석 + 홉별 리다이렉트 검증), 256-pt 정규화 FWHT(`Q4` K+V / `K8V4` V), 동적 SMEM 라우터 Top-K(`<= 8192`), 다중 슬롯 DFlash 배칭 + 스냅샷/복원, GPU P2P AllReduce, `KvTier::Ram`(`--kv-ram`), `embed()`, `sleep()`/`wake()` 추가.
+- **Mistral 5 범용 양자화 및 통합 3-상태 `--kv-ram`**:
+  - Mistral 5 범용 GGML 양자화 디스패치, `KvTier::Ram`, `embed()`, `sleep()`/`wake()`, `plain_idx` 프리필 청킹과 Qwen 4 `GpuBackend::embed()`·DFlash2 부분 배치 수정을 적용하고, 3개 엔진 공통 4-상태 `KvRamPolicy`(`--kv-ram[=auto|on|off]` / `VX_KV_RAM`)로 다중 요청 KV 용량을 보존하도록 통일.
+- **OpenAI API 완성도, 런타임 LoRA 핫로드 & HTTP 서버 하드닝**:
+  - `POST /v1/embeddings`(float/base64 + Matryoshka `dimensions`), `GET /slots`, `GET /props`, 확장 `POST /tokenize`, Prometheus TTFT/ITL 히스토그램(`GET /metrics`), `n=1..16` 다중 후보 및 다중 `prompt` 배열, 런타임 LoRA 핫로드/언로드(`POST /v1/lora`, `vx ctl lora load|unload`, 스케줄러 quiesce 배리어 · 슬립 GPU 검증 · 다중 레플리카 롤백) 구현.
+  - `tool_choice=auto` 지연 `strict:true`, 복합 `tools`+`response_format` 유니온 GBNF, HTTP Keep-Alive, 200 ms 스트림 단절 감지, 관리자 예약 스레드 2개 + HTTP 503 과부하 방어, 프리필 도중 취소, 기아 방지 HoL 스킵 추가.
+- **CLI 및 토크나이저 사용성 개선**:
+  - 폴백 프리토크나이저 및 채팅 템플릿, `vx chat` Ctrl-C 턴 중단 + 멀티라인(`/ml`, `\`), `vx run`/`vx prefill` `.json` 프롬프트 로드, `vx bench` `_c16.json` 자동 동시성 지원.
 
 <details>
-<summary><b>이전 릴리스 주요 성과 (<code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+<summary><b>이전 릴리스 주요 성과 (<code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+
+### `v0.7.0` — 네이티브 Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, 포터블 Linux 릴리스 & 고속 `mmap`/RQ-Cache 기동
+- `general.architecture == "gemma4"` 전용 `sm_80`/`sm_86` 네이티브 CUDA 엔진(`25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE`, `128E/8A` MoE + 병렬 GeGLU FFN, 30종+ GGML 양자화, 7종 KV, 3-Tier 오프로드, PCIe `TP+EP`) 및 네이티브 `z-lab/gemma-4-26B-A4B-it-DFlash`(`B=16`), SentencePiece-BPE, `<|channel>thought`, `<|tool_call>` 지원.
+- Ubuntu 22.04 포터블 Linux 타르볼(`glibc <= 2.35`, 정적 `libstdc++`, `ldd`/`readelf` 게이트), 공식 [`Dockerfile`](Dockerfile), [`scripts/package_windows_release.ps1`](scripts/package_windows_release.ps1), 8–12 GB 소비자 GPU OOB 기본값(`slots=1`, `ctx=8K/16K`), `VX_RQ_CACHE=1`, 제로카피 `VX_MMAP_OFFLOAD=auto`.
 
 ### `v0.6.1` — 실사용 교차 감사 안정화 (P0 4건 + P1 23건)
 - `qwen4exp` `hc_mix` `R>16` 인자 반전, `mistral5` FITQ 1.0 LRU 슬랩 동기화, `mistral5` `mtp_draft_batch_impl` 경계 클램프, `vx serve` 종료 UAF + `ApiLease` 논블로킹 `/v1/models/swap` 수정.

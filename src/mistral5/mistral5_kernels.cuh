@@ -29,7 +29,10 @@ struct CublasCtx {
 void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s);
 void cublas_destroy(CublasCtx& ctx);
 
-// ---- Dense Linear Projections (Q8_0, BF16, F16, F32) ----
+// ---- Dense Linear Projections (Q8_0, BF16, F16, F32 + all universal GGML quants) ----
+// Single source of truth for all GGML weight types natively supported by Mistral 5 CUDA linear & MoE kernels.
+bool is_supported_m5_ggml_type(uint32_t w_type);
+
 // Computes Y [R, M] = X [R, K] @ W^T [K, M] (optional + Y if add_to_y).
 // Uses Ampere dp4a Q8_0 / vectorized Split-K float GEMV (R < 16), native cuBLAS FP16 / BF16 / F32 Tensor Core GEMM
 // (R >= 16), and exact FP32 dequant GEMV when exact_mode == true.

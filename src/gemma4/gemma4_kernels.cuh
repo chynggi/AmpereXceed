@@ -1,7 +1,6 @@
 #pragma once
 // Native Ampere sm_80/sm_86 CUDA kernel launchers for Gemma 4 MoE (26B-A4B) and DFlash drafter.
-// Supports ALL 30+ GGML quant formats via vx::kern::deq32<T> + cuBLAS Tensor Core FP16 GEMM prefill
-// AND Morrowmake FITQ 1.0 (.fitq) containers via vx::mistral5::fitq1.
+// Supports ALL 30+ GGML quant formats via vx::kern::deq32<T> + cuBLAS Tensor Core FP16 GEMM prefill.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -101,8 +100,9 @@ void launch_g4_qkv_prep_and_kv_write(
 
 // ---- Gemma 4 Attention (scale = 1.0f for Gemma 4, 1/sqrt(hd) for DFlash) ----
 // Supports hd=128, 256, 512; SWA ring wrap (`sliding_window > 0`) and Global causal (`sliding_window == 0`);
-// optional chain/bidirectional mask (`bidir_len > 0` for DFlash draft block); all 7 KvModes.
-// Uses Split-KV Flash-Decoding for long contexts when `split_scratch != nullptr` and `max_kv_len >= 256`.
+// optional chain/bidirectional mask (`bidir_len > 0` for DFlash draft block or per-row `img_bidir_end_opt` for
+// Gemma 4 multimodal image spans preserving SWA window bounds); all 7 KvModes (with 256-pt FWHT on Q4/K8V4).
+// Uses Split-KV Flash-Decoding for long contexts when `split_scratch != nullptr` and `max_kv_len >= 128`.
 void launch_g4_attention(
     const float* q_in,            // [R, n_head_q * head_dim]
     const void* kv_k_pool,        // [max_slots, kv_cap, n_head_kv, head_dim]
@@ -118,7 +118,8 @@ void launch_g4_attention(
     float* attn_out,              // [R, n_head_q * head_dim]
     cudaStream_t s,
     bool bidirectional_block = false, int block_start_pos = 0, int block_len = 0,
-    bool det_mode = false);
+    bool det_mode = false,
+    const int32_t* img_bidir_end_opt = nullptr);
 
 // ---- Gemma 4 Router Top-K + L1 Renorm + Per-Expert Down Scale ----
 // router_logits: [R, n_exp] FP32
@@ -140,7 +141,8 @@ void launch_g4_moe_gate_up_geglu(
     int ng, int n_cells, int H, int exp_ff,
     const uint64_t* d_ptrs_gate, const uint64_t* d_ptrs_up,
     const int32_t* d_starts, const int32_t* d_cell_row,
-    const float* e_in, float* h_act_out, cudaStream_t s);
+    const float* e_in, float* h_act_out, cudaStream_t s,
+    float* tmp_up_scratch = nullptr);
 
 // Computes z_out[cell_row[cell], :] += cell_w[cell] * (h_act[cell] @ W_down[g]^T).
 // When `atomic_out == false`, writes weighted per-cell output into `cell_out[cell, H]` for deterministic reduction.
@@ -161,6 +163,10 @@ void launch_g4_unpack_bf16(const uint16_t* src_bf16, int64_t n, float* dst_f32, 
 
 // ---- Helper: Fill repeated mask token embedding into rows [1..q_len-1] ----
 void launch_g4_fill_rows(const float* row_vec, int n_rows, int D, float* dst, cudaStream_t s);
+
+// ---- Helper: Stream-ordered GPU fill for contiguous (slot, pos) metadata (eliminates async H2D pinned races) ----
+void launch_g4_fill_slot_pos(int32_t* d_slots, int32_t* d_pos, int32_t slot, int32_t start_pos, int n,
+                             cudaStream_t s, int32_t* d_tok0_opt = nullptr, int32_t tok0 = 0);
 
 // ---- Helper: Copy specific KV slot/range for snapshot/restore ----
 void launch_g4_argmax_simple(const float* logits, int R, int V, int32_t* argmax_out, cudaStream_t s);

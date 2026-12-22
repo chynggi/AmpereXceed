@@ -52,6 +52,8 @@ bool validate_swap_path(const std::string& raw, const char* kind, const std::fil
                         bool allow_dflash_dir = false);
 
 void usage();
+// Parses serving CLI argv options (exposed for host unit tests validating real argv handling).
+std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int from = 0);
 // -1 = not an S6 command
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu);
 

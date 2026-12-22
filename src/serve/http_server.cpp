@@ -104,6 +104,8 @@ struct HttpServer::Impl {
   Api* active_api = nullptr;  // nullptr while swapping or shutting down
   Api* cancel_api = nullptr;  // stays valid until inflight == 0 so /v1/cancel and shutdown can cancel active work safely
   int inflight = 0;
+  std::shared_ptr<std::atomic<int>> active_streams = std::make_shared<std::atomic<int>>(0);
+  int max_concurrent_req = 32;
   bool shutting_down = false;
   HttpServer::SwapFn swap_fn;
   HttpConfig c;
@@ -147,10 +149,33 @@ struct HttpServer::Impl {
     explicit operator bool() const { return api != nullptr; }
   };
 
-  ApiLease acquire_api(bool allow_during_drain = false) {
+  struct StreamCounterGuard {
+    std::shared_ptr<std::atomic<int>> counter;
+    bool active = false;
+    explicit StreamCounterGuard(std::shared_ptr<std::atomic<int>> cnt) : counter(std::move(cnt)), active(true) {
+      if (counter) counter->fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~StreamCounterGuard() { release(); }
+    void release() {
+      if (active) {
+        active = false;
+        if (counter) counter->fetch_sub(1, std::memory_order_acq_rel);
+      }
+    }
+    StreamCounterGuard(const StreamCounterGuard&) = delete;
+    StreamCounterGuard& operator=(const StreamCounterGuard&) = delete;
+  };
+
+  ApiLease acquire_api(bool allow_during_drain = false, bool* out_busy = nullptr, bool exempt_overload = false) {
+    if (out_busy) *out_busy = false;
     std::lock_guard lk(state_mu);
     Api* a = allow_during_drain ? cancel_api : active_api;
     if (!a) return {};
+    const int cur_active = inflight + (active_streams ? active_streams->load(std::memory_order_acquire) : 0);
+    if (!exempt_overload && max_concurrent_req > 0 && cur_active >= max_concurrent_req) {
+      if (out_busy) *out_busy = true;
+      return {};
+    }
     ++inflight;
     return ApiLease(this, a);
   }
@@ -171,13 +196,21 @@ struct HttpServer::Impl {
   }
 
   void access(const httplib::Request& req, int status, double ms) {
-    if (!log.is_open()) return;
+    if (!log.is_open() && !c.verbose) return;
+    const std::string line = std::format("{} {} {} {} {:.1f}ms\n",
+                                         std::chrono::system_clock::now().time_since_epoch().count(),
+                                         sanitize_log_field(req.remote_addr),
+                                         sanitize_log_field(req.method) + " " + sanitize_log_field(req.path),
+                                         status, ms);
     std::lock_guard lk(log_mu);
-    log << std::format("{} {} {} {} {:.1f}ms\n", std::chrono::system_clock::now().time_since_epoch().count(),
-                       sanitize_log_field(req.remote_addr),
-                       sanitize_log_field(req.method) + " " + sanitize_log_field(req.path),
-                       status, ms);
-    log.flush();
+    if (log.is_open()) {
+      log << line;
+      log.flush();
+    }
+    if (c.verbose) {
+      std::fprintf(stderr, "[http] %s %s -> %d (%.1fms)\n",
+                   sanitize_log_field(req.method).c_str(), sanitize_log_field(req.path).c_str(), status, ms);
+    }
   }
 
   static void reply(httplib::Response& res, const HttpReply& r) {
@@ -187,17 +220,20 @@ struct HttpServer::Impl {
 
   // A streaming reply: SSE events pulled from the request's queue on this connection's thread. A failed write = the
   // client is gone: the queue is marked and the scheduler cancels the request at the next window boundary.
-  static void stream(httplib::Response& res, const Api::Result& r) {
+  static void stream(httplib::Response& res, const Api::Result& r, std::function<bool()> is_closed = {},
+                     std::shared_ptr<StreamCounterGuard> sg = nullptr) {
     auto q = r.stream;
+    auto idle_ticks = std::make_shared<int>(0);
     res.status = 200;
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-VX-Request", std::to_string(r.request));
     res.set_chunked_content_provider(
         "text/event-stream",
-        [q](size_t, httplib::DataSink& sink) {
+        [q, idle_ticks, is_closed](size_t, httplib::DataSink& sink) {
           std::string ev;
           bool timed_out = false;
-          if (q->pop(ev, 1000, timed_out)) {
+          if (q->pop(ev, 200, timed_out)) {
+            *idle_ticks = 0;
             std::string batch;
             batch.reserve(std::max<size_t>(256u, ev.size() + 8u));
             bool done = false;
@@ -227,33 +263,38 @@ struct HttpServer::Impl {
             sink.done();
             return true;
           }
-          if (sink.is_writable && !sink.is_writable()) {
+          if ((is_closed && is_closed()) || (sink.is_writable && !sink.is_writable())) {
             q->client_gone();
             return false;
           }
-          static const std::string ping = ": ping\n\n";  // SSE comment keeps proxies and idle checks quiet
-          if (!sink.write(ping.data(), ping.size())) {
-            q->client_gone();
-            return false;
+          if (++(*idle_ticks) >= 5) {
+            *idle_ticks = 0;
+            static const std::string ping = ": ping\n\n";  // SSE comment keeps proxies and idle checks quiet
+            if (!sink.write(ping.data(), ping.size())) {
+              q->client_gone();
+              return false;
+            }
           }
           return true;
         },
-        [q](bool success) {
+        [q, sg](bool success) {
           if (!success) q->client_gone();
+          if (sg) sg->release();
         });
   }
 
   // Ollama's streaming form: one JSON object per line (application/x-ndjson), converted from the OpenAI events
-  static void stream_lines(httplib::Response& res, const OllamaResult& o) {
+  static void stream_lines(httplib::Response& res, const OllamaResult& o, std::function<bool()> is_closed = {},
+                           std::shared_ptr<StreamCounterGuard> sg = nullptr) {
     auto q = o.stream;
     auto conv = o.line;
     res.status = 200;
     res.set_chunked_content_provider(
         "application/x-ndjson",
-        [q, conv](size_t, httplib::DataSink& sink) {
+        [q, conv, is_closed](size_t, httplib::DataSink& sink) {
           std::string ev;
           bool timed_out = false;
-          if (q->pop(ev, 1000, timed_out)) {
+          if (q->pop(ev, 200, timed_out)) {
             if (ev == "[DONE]") {
               sink.done();
               return true;
@@ -272,30 +313,34 @@ struct HttpServer::Impl {
             sink.done();
             return true;
           }
-          if (sink.is_writable && !sink.is_writable()) {
+          if ((is_closed && is_closed()) || (sink.is_writable && !sink.is_writable())) {
             q->client_gone();
             return false;
           }
           return true;
         },
-        [q](bool success) {
+        [q, sg](bool success) {
           if (!success) q->client_gone();
+          if (sg) sg->release();
         });
   }
 
   // Anthropic Messages API streaming SSE: typed `event: <type>\ndata: <json>\n\n` frames converted from OpenAI events.
-  static void stream_anthropic(httplib::Response& res, const AnthropicResult& ar) {
+  static void stream_anthropic(httplib::Response& res, const AnthropicResult& ar, std::function<bool()> is_closed = {},
+                               std::shared_ptr<StreamCounterGuard> sg = nullptr) {
     auto q = ar.stream;
     auto conv = ar.sse_chunk;
+    auto idle_ticks = std::make_shared<int>(0);
     res.status = 200;
     res.set_header("Cache-Control", "no-cache");
     res.set_header("X-VX-Request", std::to_string(ar.request));
     res.set_chunked_content_provider(
         "text/event-stream",
-        [q, conv](size_t, httplib::DataSink& sink) {
+        [q, conv, idle_ticks, is_closed](size_t, httplib::DataSink& sink) {
           std::string ev;
           bool timed_out = false;
-          if (q->pop(ev, 1000, timed_out)) {
+          if (q->pop(ev, 200, timed_out)) {
+            *idle_ticks = 0;
             std::string batch;
             bool done = false;
             for (;;) {
@@ -322,19 +367,23 @@ struct HttpServer::Impl {
             sink.done();
             return true;
           }
-          if (sink.is_writable && !sink.is_writable()) {
+          if ((is_closed && is_closed()) || (sink.is_writable && !sink.is_writable())) {
             q->client_gone();
             return false;
           }
-          static const std::string ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
-          if (!sink.write(ping.data(), ping.size())) {
-            q->client_gone();
-            return false;
+          if (++(*idle_ticks) >= 5) {
+            *idle_ticks = 0;
+            static const std::string ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+            if (!sink.write(ping.data(), ping.size())) {
+              q->client_gone();
+              return false;
+            }
           }
           return true;
         },
-        [q](bool success) {
+        [q, sg](bool success) {
           if (!success) q->client_gone();
+          if (sg) sg->release();
         });
   }
 
@@ -426,17 +475,25 @@ struct HttpServer::Impl {
     });
     auto post_gen = [this](bool chat) {
       return [this, chat](const httplib::Request& req, httplib::Response& res) {
-        auto is_closed = [&req]() { return req.is_connection_closed(); };
+        auto is_closed = req.is_connection_closed;
         Api::Result r;
+        std::shared_ptr<StreamCounterGuard> sg;
         {
-          auto lease = acquire_api();
+          bool busy = false;
+          auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
           if (!lease) {
-            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress","type":"server_error"}})"});
+            if (busy) {
+              res.set_header("Retry-After", "1");
+              reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server_busy: HTTP worker capacity reached","type":"server_error","code":"server_busy"}})"});
+            } else {
+              reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress","type":"server_error"}})"});
+            }
             return;
           }
           r = chat ? lease.api->chat(req.body, is_closed) : lease.api->completions(req.body, is_closed);
+          if (r.stream) sg = std::make_shared<StreamCounterGuard>(active_streams);
         }
-        if (r.stream) stream(res, r);
+        if (r.stream) stream(res, r, is_closed, std::move(sg));
         else reply(res, r.reply);
       };
     };
@@ -446,18 +503,42 @@ struct HttpServer::Impl {
     });
     svr.Post("/v1/chat/completions", post_gen(true));
     svr.Post("/v1/completions", post_gen(false));
-    svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
-      auto is_closed = [&req]() { return req.is_connection_closed(); };
-      AnthropicResult ar;
-      {
-        auto lease = acquire_api();
-        if (!lease) {
+    auto post_embed = [this](const httplib::Request& req, httplib::Response& res) {
+      bool busy = false;
+      auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+      if (!lease) {
+        if (busy) {
+          res.set_header("Retry-After", "1");
+          reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server_busy: HTTP worker capacity reached","type":"server_error","code":"server_busy"}})"});
+        } else {
           reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress","type":"server_error"}})"});
+        }
+        return;
+      }
+      reply(res, lease.api->embeddings(req.body));
+    };
+    svr.Post("/v1/embeddings", post_embed);
+    svr.Post("/embeddings", post_embed);
+    svr.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
+      auto is_closed = req.is_connection_closed;
+      AnthropicResult ar;
+      std::shared_ptr<StreamCounterGuard> sg;
+      {
+        bool busy = false;
+        auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
+        if (!lease) {
+          if (busy) {
+            res.set_header("Retry-After", "1");
+            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server_busy: HTTP worker capacity reached","type":"server_error","code":"server_busy"}})"});
+          } else {
+            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress","type":"server_error"}})"});
+          }
           return;
         }
         ar = anthropic_messages(*lease.api, req.body, lease.api->model_id(), is_closed);
+        if (ar.stream) sg = std::make_shared<StreamCounterGuard>(active_streams);
       }
-      if (ar.stream) stream_anthropic(res, ar);
+      if (ar.stream) stream_anthropic(res, ar, is_closed, std::move(sg));
       else reply(res, ar.reply);
     });
     svr.Post("/v1/messages/count_tokens", [this](const httplib::Request& req, httplib::Response& res) {
@@ -514,19 +595,27 @@ struct HttpServer::Impl {
       reply(res, lease ? lease.api->lora_update(req.body) : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
     });
     svr.Get("/v1/status", [this](const httplib::Request&, httplib::Response& res) {
-      auto lease = acquire_api();
+      auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
       reply(res, lease ? lease.api->status() : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
     });
+    svr.Get("/slots", [this](const httplib::Request&, httplib::Response& res) {
+      auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
+      reply(res, lease ? lease.api->slots() : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
+    svr.Get("/props", [this](const httplib::Request&, httplib::Response& res) {
+      auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
+      reply(res, lease ? lease.api->props() : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+    });
     svr.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
-      auto lease = acquire_api();
+      auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
       reply(res, lease ? lease.api->metrics() : HttpReply{503, "text/plain", ""});
     });
     svr.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
-      auto lease = acquire_api();
+      auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
       reply(res, lease ? lease.api->health() : HttpReply{503, "application/json", R"({"status":"swapping"})"});
     });
     svr.Post("/v1/cancel", [this](const httplib::Request& req, httplib::Response& res) {
-      auto lease = acquire_api(/*allow_during_drain=*/true);
+      auto lease = acquire_api(/*allow_during_drain=*/true, nullptr, /*exempt_overload=*/true);
       reply(res, lease ? lease.api->cancel(req.body) : HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
     });
     svr.Post("/v1/sleep", [this](const httplib::Request&, httplib::Response& res) {
@@ -539,18 +628,26 @@ struct HttpServer::Impl {
     });
     auto ollama = [this](bool chat) {
       return [this, chat](const httplib::Request& req, httplib::Response& res) {
-        auto is_closed = [&req]() { return req.is_connection_closed(); };
+        auto is_closed = req.is_connection_closed;
         OllamaResult o;
+        std::shared_ptr<StreamCounterGuard> sg;
         {
-          auto lease = acquire_api();
+          bool busy = false;
+          auto lease = acquire_api(/*allow_during_drain=*/false, &busy);
           if (!lease) {
-            reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+            if (busy) {
+              res.set_header("Retry-After", "1");
+              reply(res, HttpReply{503, "application/json", R"({"error":{"message":"server_busy: HTTP worker capacity reached","type":"server_error","code":"server_busy"}})"});
+            } else {
+              reply(res, HttpReply{503, "application/json", R"({"error":{"message":"model swap in progress"}})"});
+            }
             return;
           }
           o = chat ? ollama_chat(*lease.api, req.body, lease.api->model_id(), is_closed)
                    : ollama_generate(*lease.api, req.body, lease.api->model_id(), is_closed);
+          if (o.stream) sg = std::make_shared<StreamCounterGuard>(active_streams);
         }
-        if (o.stream) stream_lines(res, o);
+        if (o.stream) stream_lines(res, o, is_closed, std::move(sg));
         else reply(res, o.reply);
       };
     };
@@ -578,7 +675,7 @@ struct HttpServer::Impl {
       reply(res, lease ? lease.api->detokenize(req.body) : HttpReply{503, "application/json", "{}"});
     });
     svr.set_logger([this](const httplib::Request& req, const httplib::Response& res) {
-      if (!log.is_open()) return;
+      if (!log.is_open() && !c.verbose) return;
       double ms = 0.0;
       if (req.start_time_ != (std::chrono::steady_clock::time_point::min)()) {
         ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req.start_time_).count();
@@ -617,10 +714,16 @@ void HttpServer::start() {
     if (!m.log.is_open()) fail("cannot open access log: {}", m.c.access_log);
   }
   const int threads = std::max(4, m.c.threads);
-  m.svr.new_task_queue = [threads] {
-    return new httplib::ThreadPool(static_cast<size_t>(threads), 0, static_cast<size_t>(threads) * 4);
+  m.max_concurrent_req = threads;
+  const size_t pool_threads = static_cast<size_t>(std::max(threads * 2 + 4, threads + 16));
+  m.svr.new_task_queue = [pool_threads] {
+    // Decouple connection worker pool from `max_concurrent_req` (`threads`) so idle HTTP/1.1 Keep-Alive
+    // sockets cannot starve /health, /slots, /props, /metrics, /v1/cancel, or new inference admissions.
+    return new httplib::ThreadPool(pool_threads, 0, pool_threads * 4);
   };
-  m.svr.set_read_timeout(30);
+  m.svr.set_read_timeout(m.c.read_timeout_s > 0 ? m.c.read_timeout_s : 30);
+  m.svr.set_keep_alive_timeout(m.c.keep_alive_timeout_s > 0 ? m.c.keep_alive_timeout_s : 5);
+  m.svr.set_keep_alive_max_count(static_cast<size_t>(m.c.keep_alive_max_count > 0 ? m.c.keep_alive_max_count : 100));
   m.svr.set_header_read_timeout(m.c.header_read_timeout_ms > 0 ? m.c.header_read_timeout_ms : 10000);
   m.svr.set_write_timeout(m.c.write_timeout_s > 0 ? m.c.write_timeout_s : 600);
   const size_t max_payload_mib = static_cast<size_t>(m.c.payload_max_mib > 0 ? m.c.payload_max_mib : 64);

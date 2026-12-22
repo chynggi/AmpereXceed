@@ -2005,12 +2005,18 @@ struct Prefiller::Impl {
         R.vis_req_idx = vis_ri;
         R.vis_req_slot = vrq.req;
         R.vis_mrope_delta = sched.mrope_delta;
-        if (!flat_emb.empty()) {
+        const bool need_embed_vis = (!pp || pp_k == 0);
+        const bool need_mtp_vis = (mtp_hdr != nullptr);
+        if ((need_embed_vis || need_mtp_vis) && !flat_emb.empty()) {
           VX_CK_ALLOC(cudaMalloc(&R.d_vis_emb, flat_emb.size() * sizeof(float)));
           VX_CK(cudaMemcpyAsync(R.d_vis_emb, flat_emb.data(), flat_emb.size() * sizeof(float), cudaMemcpyHostToDevice, cs));
         }
-        VX_CK_ALLOC(cudaMalloc(&R.d_vis_idx, static_cast<size_t>(std::max(1, C)) * sizeof(int32_t)));
-        VX_CK_ALLOC(cudaMalloc(&R.d_mtp_vis_idx, static_cast<size_t>(std::max(1, S)) * sizeof(int32_t)));
+        if (need_embed_vis) {
+          VX_CK_ALLOC(cudaMalloc(&R.d_vis_idx, static_cast<size_t>(std::max(1, C)) * sizeof(int32_t)));
+        }
+        if (need_mtp_vis) {
+          VX_CK_ALLOC(cudaMalloc(&R.d_mtp_vis_idx, static_cast<size_t>(std::max(1, S)) * sizeof(int32_t)));
+        }
         VX_CK_ALLOC(cudaMalloc(&R.d_mrope_pos, sched.pos3d.size() * sizeof(int32_t)));
         VX_CK(cudaMemcpyAsync(R.d_mrope_pos, sched.pos3d.data(), sched.pos3d.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs));
         VX_CK(cudaStreamSynchronize(cs));
@@ -2525,7 +2531,7 @@ struct Prefiller::Impl {
     R.dgr = reinterpret_cast<const PfGroup*>(d_in + off_groups);
     R.dli = reinterpret_cast<const int32_t*>(d_in + off_lidx);
     // ---- GPU: embedding, 48 layers, head ------------------------------------------------------------------------------
-    if (R.has_vision) {
+    if (R.has_vision && R.d_vis_idx != nullptr) {
       R.h_vis_idx.assign(static_cast<size_t>(R.rows), -1);
       for (size_t k = 0; k < ps.size(); ++k) {
         if (ps[k].ri != R.vis_req_idx) continue;

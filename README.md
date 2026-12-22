@@ -14,7 +14,7 @@
 **AmpereXceed** is a standalone C++20/CUDA inference engine specialized for **NVIDIA Ampere (`sm_80` + `sm_86`)** — **A100 40/80 GB**, **Fully-Unlocked CMP 170HX 64/80 GB**, and **RTX 30-Series / A40 / A6000**.
 It runs **`qwen4exp`** MoE models (**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`** (**NemoChonk-Nano-95B-A7B-Preview**), and **`gemma4`** (**Gemma 4 26B-A4B MoE**) with native **FITQ-128** & **FITQ 1.0 (`.fitq`)** + standard GGUF kernels, **DFlash / DFlash2 / DMTP / Native MTP** speculative decoding, **AVX2 / zero-copy `mmap` CPU offloading**, `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
 
-**Jump to:** [Quick Start](#quick-start) · [What's New](#whats-new-in-v070) · [Benchmarks](#verified-hardware-benchmarks) · [Optimal Multi-GPU Setup](#optimal-setup-guide-multi-gpu-tpep--dflash2--dmtp) · [Hardware Targets](#scope--hardware-targets) · [Docs](#documentation-map)
+**Jump to:** [Quick Start](#quick-start) · [What's New](#whats-new-in-v071) · [Benchmarks](#verified-hardware-benchmarks) · [Optimal Multi-GPU Setup](#optimal-setup-guide-multi-gpu-tpep--dflash2--dmtp) · [Hardware Targets](#scope--hardware-targets) · [Docs](#documentation-map)
 
 ---
 
@@ -105,20 +105,24 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ---
 
-## What's New in `v0.7.0`
+## What's New in `v0.7.1`
 
-- **Native Ampere `Gemma 4 26B-A4B` MoE Engine + `DFlash B=16` (Track D)**:
-  - Full `sm_80`/`sm_86` native CUDA engine for `general.architecture == "gemma4"` (`30` layers: `25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE + rope_freqs`, `128E/8A` fused/split experts, parallel shared GeGLU FFN, `layer_output_scale`, `30.0` softcap, all 30+ standard GGUF quant formats, all 7 KV modes, 3-tier Static VRAM / LRU / zero-copy `mmap` CPU-hybrid offload, and multi-GPU PCIe `TP+EP`).
-  - Native **`z-lab/gemma-4-26B-A4B-it-DFlash` (`B=16`)** GPU block-diffusion drafter (`vx pull gemma4-26b-dflash`, sharing target `token_embd` & `lm_head`, 100% lossless `T=0.0` and `T>0`), SentencePiece-BPE tokenizer (`▁` metaspace + `<0xNN>` byte fallback + HF `tokenizer.json`), `<|channel>thought\n...<channel|>` reasoning with `--max-think-tokens` / `reasoning_budget_tokens`, and `<|tool_call>call:NAME{...}<tool_call|>` tool calling.
-- **Portable Linux Releases (`glibc <= 2.35`), Official `Dockerfile` & Windows Release Packager (Track A)**:
-  - Linux release tarballs now build on **Ubuntu 22.04** with static `libstdc++` and an automated `ldd`/`readelf` portability gate (works on Ubuntu 22.04+, Debian 12+, Rocky/Alma 9+, WSL2, and containers), alongside a multi-stage [`Dockerfile`](Dockerfile) and [`scripts/package_windows_release.ps1`](scripts/package_windows_release.ps1).
-- **8–12 GB Consumer Desktop OOB Defaults & `vx pull --list` GPU Advisor (Track B)**:
-  - Consumer `< 13 GB` cards now default OOB to **`slots=1`** with **`ctx=8192` (8 GB)** / **`ctx=16384` (10–12 GB)** so single-user long prompts work immediately while maximizing MoE VRAM residency (`>= 16 GB` stays `8×8192`); pinned `KvTier::Ram` rescue reaches down to `fit.ctx >= 1024`; `vx pull --list` auto-recommends presets for your detected GPU VRAM.
-- **Fast Startup Load (`VX_RQ_CACHE=1`) & 1× RAM Zero-Copy `mmap` Offload (`VX_MMAP_OFFLOAD=auto`) (Track C)**:
-  - Persistent disk cache (`~/.cache/.../rq_cache`) eliminates repeated load-time `Q8_0 → Q4_K/Q5_K/Q6_K` CPU requantization, while zero-copy split-slab `mmap` offload (`VX_MMAP_OFFLOAD=auto|1|0`) avoids 2× host-RAM duplication on low-RAM PCs (`40s → <10s` warm restarts).
+- **Gemma 4 SigLIP Vision, Q4/K8V4 FWHT & Engine Completeness**:
+  - Added the 27-layer **Gemma 4 SigLIP Vision Encoder** (CPU + CUDA), bidirectional SWA multi-image attention spans, SSRF-safe remote `http(s)://` image fetching (DNS pre-resolution + hop-by-hop redirect validation), 256-pt normalized FWHT (`Q4` K+V & `K8V4` V), dynamic-SMEM router Top-K (`<= 8192`), multi-slot DFlash batching + snapshot/restore, GPU P2P AllReduce, `KvTier::Ram` (`--kv-ram`), `embed()`, and `sleep()`/`wake()`.
+- **Mistral 5 Universal Quants & Unified Tri-State `--kv-ram`**:
+  - Added universal GGML quant dispatch, `KvTier::Ram`, `embed()`, `sleep()`/`wake()`, and `plain_idx` prefill chunking in Mistral 5, plus Qwen 4 `GpuBackend::embed()`, DFlash2 partial-batch fixes, and a unified 4-state `KvRamPolicy` (`--kv-ram[=auto|on|off]` / `VX_KV_RAM`) preserving multi-request KV capacity across all 3 engines.
+- **OpenAI API Completeness, Runtime LoRA Hot-Load & HTTP Hardening**:
+  - Added `POST /v1/embeddings` (float/base64 + Matryoshka `dimensions`), `GET /slots`, `GET /props`, enhanced `POST /tokenize`, Prometheus TTFT/ITL histograms (`GET /metrics`), `n=1..16` multi-choice & multi-item `prompt` arrays, and runtime LoRA hot-load/hot-unload (`POST /v1/lora`, `vx ctl lora load|unload`) with quiesce barrier, sleeping-GPU wake-verify, and fault-aware multi-replica rollback.
+  - Added lazy `strict:true` under `tool_choice=auto`, composite `tools` + `response_format` union GBNF, HTTP Keep-Alive, 200 ms stream disconnect detection, 2 reserved admin threads + HTTP 503 overload guard, mid-prefill cancel, and starvation-free HoL skip.
+- **CLI & Tokenizer Ergonomics**:
+  - Added fallback pre-tokenizers & chat templates, `vx chat` Ctrl-C turn interrupt + multi-line (`/ml`, `\`), `.json` prompt loading in `vx run`/`vx prefill`, and `_c16.json` auto-concurrency in `vx bench`.
 
 <details>
-<summary><b>Previous Release Highlights (<code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+<summary><b>Previous Release Highlights (<code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+
+### `v0.7.0` — Native Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, Portable Linux Releases & Fast `mmap`/RQ-Cache Load
+- Full `sm_80`/`sm_86` native CUDA engine for `general.architecture == "gemma4"` (`25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE`, `128E/8A` MoE + parallel GeGLU FFN, 30+ GGML quants, 7 KV modes, 3-tier offload, PCIe `TP+EP`) with native `z-lab/gemma-4-26B-A4B-it-DFlash` (`B=16`) drafter, SentencePiece-BPE tokenizer, `<|channel>thought` reasoning, and `<|tool_call>` tool calling.
+- Ubuntu 22.04 portable Linux tarballs (`glibc <= 2.35`, static `libstdc++`, `ldd`/`readelf` gate), official [`Dockerfile`](Dockerfile), [`scripts/package_windows_release.ps1`](scripts/package_windows_release.ps1), 8–12 GB consumer OOB defaults (`slots=1`, `ctx=8K/16K`), `VX_RQ_CACHE=1`, and zero-copy `VX_MMAP_OFFLOAD=auto`.
 
 ### `v0.6.1` — Real-World Cross-Audit Hardening (4 P0 + 23 P1 Fixes)
 - Fixed `qwen4exp` `hc_mix` `R>16` swapped args, `mistral5` FITQ 1.0 LRU slab sync, `mistral5` `mtp_draft_batch_impl` bounds/clamps, and `vx serve` shutdown UAF + `ApiLease` non-blocking `/v1/models/swap`.

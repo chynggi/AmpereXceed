@@ -42,9 +42,11 @@
 #include "kern/registry.h"
 #include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
+#include "plan/vram_plan_cli.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
 #include "serve/selection_opts.h"
+#include "serve/tokenizer.h"
 #include "multi/multi_engine.h"
 #include "multi/split_plan.h"
 
@@ -147,27 +149,6 @@ std::vector<int> int_list(const std::string& s, const char* flag = "list") {
   }
   return out;
 }
-std::vector<int32_t> read_ids(const std::string& path) {
-  std::ifstream f(platform::utf8_path(path));
-  if (!f) fail("cannot read {}", path);
-  std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-  std::vector<int32_t> ids;
-  auto push_id = [&](const std::string& tok) {
-    const int64_t v = parse_strict_i64(tok, path.c_str());
-    if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
-      fail("{}: token id {} out of int32 range", path, v);
-    }
-    ids.push_back(static_cast<int32_t>(v));
-  };
-  std::string cur;
-  for (char ch : s) {
-    if ((ch >= '0' && ch <= '9') || ch == '-') cur += ch;
-    else if (!cur.empty()) push_id(cur), cur.clear();
-  }
-  if (!cur.empty()) push_id(cur);
-  return ids;
-}
-
 // KL(ref || this) over the whole vocabulary in double (the same formula as vx ref --kl-ref) + both argmaxes.
 struct Kl {
   double kl = 0;
@@ -525,11 +506,14 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
   std::vector<Seq> seqs;
   size_t longest = 0;
   for (const auto& f : split(get(o, "prompts"), ',')) {
-    Seq q;
-    q.name = f;
-    q.prompt = read_ids(f);
-    longest = std::max(longest, q.prompt.size());
-    seqs.push_back(std::move(q));
+    for (auto& cp : serve::load_cli_prompt_file(f, &mf, has(o, "raw"), has(o, "think"), mb.hp.effective_vocab(),
+                                                mb.hp.is_mistral5(), mb.hp.is_gemma4())) {
+      Seq q;
+      q.name = std::move(cp.name);
+      q.prompt = std::move(cp.tokens);
+      longest = std::max(longest, q.prompt.size());
+      seqs.push_back(std::move(q));
+    }
   }
   const int nb = parse_strict_int(get(o, "bench", "32"), "--bench");
   if (nb < 0) fail("--bench must be >= 0, got {}", nb);
@@ -718,6 +702,8 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
       if (!km && kv != "auto") fail("unknown --kv mode '{}': expected f16, k32, f32, or i8", kv);
       c.kv_mode = km;
     }
+    c.kv_ram_policy = plan::resolve_cli_kv_ram(o);
+    if (c.kv_ram_policy == KvRamPolicy::ForceOn) c.kv_ram_overflow = true;
     const std::string dis = get(o, "disable", "");
     if (has(o, "disable") && dis != "none") c.sel.disable = kern::split_selection_csv(dis, "--disable");
     if (c.sel.mode != kern::Mode::Default && !c.sel.lossless_preset && dis != "none" && !c.sel.has_disable("*/dense2", false)) {
@@ -848,11 +834,14 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
   }
   const bool limited = !lim.stops.empty() || lim.max_active != SIZE_MAX;
   for (const auto& f : files) {
-    Seq s;
-    s.name = f;
-    s.prompt = read_ids(f);
-    if (s.prompt.empty()) fail("{}: no token ids", f);
-    seqs.push_back(std::move(s));
+    for (auto& cp : serve::load_cli_prompt_file(f, &mf, has(o, "raw"), has(o, "think"), mb.hp.effective_vocab(),
+                                                mb.hp.is_mistral5(), mb.hp.is_gemma4())) {
+      Seq s;
+      s.name = std::move(cp.name);
+      s.prompt = std::move(cp.tokens);
+      if (s.prompt.empty()) fail("{}: no token ids", f);
+      seqs.push_back(std::move(s));
+    }
   }
   if (seqs.empty()) fail("run: no prompt files provided");
   const int gen = parse_strict_int(get(o, "gen", "32"), "--gen");

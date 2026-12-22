@@ -8629,7 +8629,8 @@ int main(int argc, char** argv) {
           catch (const std::exception&) { threw = true; }
           check(threw, msg);
         };
-        expect_g4_reject({{"mmproj", "mm.gguf"}}, "PASS 61: gemma4 rejects --mmproj");
+        const auto c_mm = vx::gemma4::parse_gemma4_config({{"mmproj", "mm.gguf"}, {"kv-ram", "1"}}, 1, 8192, 15, nullptr, false);
+        check(c_mm.kv_ram, "PASS 61: gemma4 accepts --mmproj and --kv-ram");
         expect_g4_reject({{"lora", "l.gguf"}}, "PASS 61: gemma4 rejects --lora");
         expect_g4_reject({{"lang-guard", "auto"}}, "PASS 61: gemma4 rejects --lang-guard");
         expect_g4_reject({{"ko-en-penalty", "on"}}, "PASS 61: gemma4 rejects --ko-en-penalty");
@@ -8638,6 +8639,111 @@ int main(int argc, char** argv) {
 
       fs::remove_all(tmp_dir, ec);
       std::puts("PASS 61 v0.7.0 Gemma 4 26B-A4B MoE binding/ledger/planner, 8-12GB OOB defaults, and VX_RQ_CACHE verified");
+    }
+
+    // PASS 62: Canonical tri-state --kv-ram / VX_KV_RAM precedence across Qwen, Mistral 5, and Gemma 4.
+    {
+      {
+        ScopedEnv env_off("VX_KV_RAM", nullptr);
+        check(vx::plan::resolve_cli_kv_ram({}) == vx::KvRamPolicy::Auto,
+              "PASS 62: resolve_cli_kv_ram defaults to Auto when unset");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "1"}}) == vx::KvRamPolicy::ForceOn,
+              "PASS 62: --kv-ram=1 yields ForceOn");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "0"}}) == vx::KvRamPolicy::ForceOff,
+              "PASS 62: --kv-ram=0 yields ForceOff");
+      }
+      {
+        ScopedEnv env_on("VX_KV_RAM", "1");
+        check(vx::plan::resolve_cli_kv_ram({}) == vx::KvRamPolicy::ForceOn,
+              "PASS 62: VX_KV_RAM=1 with unset CLI yields ForceOn");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "0"}}) == vx::KvRamPolicy::ForceOff,
+              "PASS 62: explicit --kv-ram=0 overrides VX_KV_RAM=1");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "auto"}}) == vx::KvRamPolicy::Auto,
+              "PASS 62: explicit --kv-ram=auto overrides VX_KV_RAM=1");
+#if defined(VX_HAVE_CUDA)
+        const auto m5_off = vx::mistral5::parse_mistral5_config({{"kv-ram", "0"}}, 1, 8192, 3, nullptr, false);
+        check(m5_off.kv_ram_policy == vx::KvRamPolicy::ForceOff && !m5_off.kv_ram,
+              "PASS 62: mistral5 --kv-ram=0 overrides VX_KV_RAM=1");
+        const auto g4_off = vx::gemma4::parse_gemma4_config({{"kv-ram", "0"}}, 1, 8192, 15, nullptr, false);
+        check(g4_off.kv_ram_policy == vx::KvRamPolicy::ForceOff && !g4_off.kv_ram,
+              "PASS 62: gemma4 --kv-ram=0 overrides VX_KV_RAM=1");
+#endif
+      }
+      {
+        ScopedEnv env_zero("VX_KV_RAM", "0");
+        check(vx::plan::resolve_cli_kv_ram({}) == vx::KvRamPolicy::ForceOff,
+              "PASS 62: VX_KV_RAM=0 with unset CLI yields ForceOff");
+        check(vx::plan::resolve_cli_kv_ram({{"kv-ram", "1"}}) == vx::KvRamPolicy::ForceOn,
+              "PASS 62: explicit --kv-ram=1 overrides VX_KV_RAM=0");
+#if defined(VX_HAVE_CUDA)
+        const auto m5_on = vx::mistral5::parse_mistral5_config({{"kv-ram", "1"}}, 1, 8192, 3, nullptr, false);
+        check(m5_on.kv_ram_policy == vx::KvRamPolicy::ForceOn && m5_on.kv_ram,
+              "PASS 62: mistral5 --kv-ram=1 overrides VX_KV_RAM=0");
+        const auto g4_on = vx::gemma4::parse_gemma4_config({{"kv-ram", "1"}}, 1, 8192, 15, nullptr, false);
+        check(g4_on.kv_ram_policy == vx::KvRamPolicy::ForceOn && g4_on.kv_ram,
+              "PASS 62: gemma4 --kv-ram=1 overrides VX_KV_RAM=0");
+#endif
+      }
+      {
+        ScopedEnv env_auto("VX_KV_RAM", "auto");
+        check(vx::resolve_effective_kv_ram_policy(vx::KvRamPolicy::Unset) == vx::KvRamPolicy::Auto,
+              "PASS 62: VX_KV_RAM=auto resolves to Auto (never treated as 0 via atoi)");
+      }
+      {
+        // [Codex R2 P1-4] Real CLI argv parsing for tri-state --kv-ram[=auto|0|1]
+        auto parse_vec = [](std::vector<std::string> args) {
+          std::vector<char*> ptrs;
+          ptrs.reserve(args.size());
+          for (auto& s : args) ptrs.push_back(s.data());
+          return vx::serve::parse_serve_argv(static_cast<int>(ptrs.size()), ptrs.data(), 0);
+        };
+        {
+          ScopedEnv env_on("VX_KV_RAM", "1");
+          const auto opt_auto_eq = parse_vec({"m.gguf", "--kv-ram=auto"});
+          check(opt_auto_eq.count("kv-ram") == 1 && opt_auto_eq.at("kv-ram") == "auto" &&
+                    vx::plan::resolve_cli_kv_ram(opt_auto_eq) == vx::KvRamPolicy::Auto &&
+                    vx::resolve_effective_kv_ram_policy(vx::plan::resolve_cli_kv_ram(opt_auto_eq)) == vx::KvRamPolicy::Auto,
+                "PASS 62: real CLI argv --kv-ram=auto overrides VX_KV_RAM=1 end-to-end");
+          const auto opt_auto_sp = parse_vec({"--kv-ram", "auto", "m.gguf"});
+          check(opt_auto_sp.count("kv-ram") == 1 && opt_auto_sp.at("kv-ram") == "auto" &&
+                    vx::plan::resolve_cli_kv_ram(opt_auto_sp) == vx::KvRamPolicy::Auto,
+                "PASS 62: real CLI argv --kv-ram auto overrides VX_KV_RAM=1");
+          const auto opt_off = parse_vec({"m.gguf", "--kv-ram=0"});
+          check(vx::plan::resolve_cli_kv_ram(opt_off) == vx::KvRamPolicy::ForceOff &&
+                    vx::resolve_effective_kv_ram_policy(vx::plan::resolve_cli_kv_ram(opt_off)) == vx::KvRamPolicy::ForceOff,
+                "PASS 62: real CLI argv --kv-ram=0 overrides VX_KV_RAM=1");
+        }
+        {
+          ScopedEnv env_off("VX_KV_RAM", "0");
+          const auto opt_bare = parse_vec({"--kv-ram", "m.gguf"});
+          check(opt_bare.count("kv-ram") == 1 && opt_bare.at("kv-ram") == "1" &&
+                    vx::plan::resolve_cli_kv_ram(opt_bare) == vx::KvRamPolicy::ForceOn,
+                "PASS 62: real CLI argv bare --kv-ram before model path yields ForceOn");
+          const auto opt_auto = parse_vec({"--kv-ram=auto", "m.gguf"});
+          check(vx::resolve_effective_kv_ram_policy(vx::plan::resolve_cli_kv_ram(opt_auto)) == vx::KvRamPolicy::Auto,
+                "PASS 62: real CLI argv --kv-ram=auto overrides VX_KV_RAM=0");
+        }
+        bool threw_bad = false;
+        try {
+          (void)parse_vec({"m.gguf", "--kv-ram=bogus"});
+        } catch (const std::exception&) {
+          threw_bad = true;
+        }
+        check(threw_bad, "PASS 62: real CLI argv rejects invalid --kv-ram=bogus");
+      }
+      {
+        // [Codex R2 P1-1] Multi-request Qwen --kv-ram capacity preservation (e.g. R=2, D.max_pages=128 -> target=256)
+        const auto r_full = vx::gpu::rebalance_ram_kv_pool(256, 8, 9, false, true, false, 248);
+        check(r_full.usable_pages == 8 && r_full.total_pages == 9 && r_full.usable_pages + 248 == 256,
+              "PASS 62: multi-request --kv-ram keeps full 256-page total when RAM satisfies 248 pages");
+        const auto r_part = vx::gpu::rebalance_ram_kv_pool(256, 8, 9, false, true, false, 100);
+        check(r_part.usable_pages == 156 && r_part.total_pages == 157 && r_part.usable_pages + 100 == 256,
+              "PASS 62: multi-request --kv-ram rebalances VRAM up to 156 pages when RAM provides only 100 pages");
+        const auto r_fail = vx::gpu::rebalance_ram_kv_pool(256, 8, 9, false, true, false, 0);
+        check(r_fail.usable_pages == 256 && r_fail.total_pages == 257 && !r_fail.upfront_single,
+              "PASS 62: multi-request --kv-ram restores full 256 VRAM pages when RAM allocation fails");
+      }
+      std::puts("PASS 62 Tri-state --kv-ram / VX_KV_RAM precedence, real argv parser, and Qwen batch KV-RAM capacity verified");
     }
 
 #if defined(VX_HAVE_CUDA)

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.7.0 LANGUAGES CXX)
+project(CUDAXceed VERSION 0.7.1 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -567,7 +567,7 @@ add_library(vxhost STATIC
 target_include_directories(vxhost PUBLIC src)
 target_include_directories(vxhost SYSTEM PRIVATE third_party)
 if(WIN32)
-  target_link_libraries(vxhost PUBLIC synchronization)
+  target_link_libraries(vxhost PUBLIC synchronization ws2_32)
 endif()
 if(UNIX)
   find_package(Threads REQUIRED)
