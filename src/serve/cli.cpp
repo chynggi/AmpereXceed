@@ -175,7 +175,7 @@ const std::set<std::string> kFlags = {
     "remeasure", "no-reuse", "no-async-overlap", "no-think", "yes", "check", "check-invariance", "no-gpu",
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
     "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "enable-swap",
-    "allow-remote-images", "no-remote-images", "allow-private-image-urls", "help"};
+    "allow-remote-images", "no-remote-images", "allow-private-image-urls", "no-vision", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -205,7 +205,7 @@ const std::set<std::string> kValueOpts = {
     "keep-alive-timeout-s", "keep-alive-max-count", "http-max-body-mib", "access-log", "port-file", "url", "system", "max-tokens", "set", "relax",
     "relax-prose", "route-tau", "pf-far-topk", "pf-far-near", "seed", "item-idx", "reps", "cancel-after", "turns", "turns-items", "out", "python", "swap-dir",
     "conns", "tool", "dir", "rev", "ram", "mtp-gb", "bw-cpu", "cards", "what-if", "storage", "plan-margin-gb",
-    "plan-hit-threshold", "vision-max-tokens"};
+    "plan-hit-threshold", "vision-max-tokens", "vision-quant"};
 
 Args parse(int argc, char** argv, int from) {
   Args a;
@@ -1751,6 +1751,43 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         plan::validate_gemma4_cli_opts(next_a.opt, next_sel);
       }
       (void)api_config(next_a, &next_rt->m, nullptr);
+      if (want_gpu && next_rt->m.mb) {
+        const auto& hp = next_rt->m.mb->hp;
+        const std::string explicit_mm = next_a.has("mmproj") ? next_a.get("mmproj") : std::string{};
+        const bool no_vis = next_a.has("no-vision") && next_a.get("no-vision", "1") != "0";
+        if (!vision::is_vision_disabled(no_vis, explicit_mm)) {
+          const vision::VisionArch expected_arch =
+              hp.is_mistral5() ? vision::VisionArch::Mistral5
+                               : (hp.is_gemma4() ? vision::VisionArch::Gemma4 : vision::VisionArch::Qwen4VL);
+          std::string model_p;
+          if (next_rt->m.mf) {
+            if (next_rt->m.mf->is_fitq() && next_rt->m.mf->fitq()) {
+              model_p = platform::path_to_utf8(next_rt->m.mf->fitq()->path());
+            } else if (!next_rt->m.mf->shards().empty()) {
+              model_p = platform::path_to_utf8(next_rt->m.mf->shards().front().path);
+            }
+          } else if (!next_a.pos.empty()) {
+            model_p = next_a.pos[0];
+          }
+          const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
+          if (!mm_path.empty()) {
+            if (vision::is_mmproj_compat_fatal(expected_arch, explicit_mm,
+                                               next_a.has("vision-quant"), next_a.has("vision-max-tokens"))) {
+              (void)vision::validate_mmproj_compatibility(mm_path, expected_arch, hp.n_embd);
+            }
+          } else if (next_rt->m.mf && vision::has_vision_tensors(*next_rt->m.mf)) {
+            const auto vcfg = vision::parse_vision_config(*next_rt->m.mf);
+            if (vcfg.vision_arch != expected_arch) {
+              fail("vision: embedded vision architecture '{}' does not match text model architecture '{}'",
+                   vision::vision_arch_name(vcfg.vision_arch), vision::vision_arch_name(expected_arch));
+            }
+            if (hp.n_embd > 0 && vcfg.projection_dim != hp.n_embd) {
+              fail("vision: embedded vision projection_dim={} does not match text model hidden_size={}",
+                   vcfg.projection_dim, hp.n_embd);
+            }
+          }
+        }
+      }
       if (want_gpu && next_a.has("drafter") && spec::is_embedded_drafter_spec(next_a.get("drafter"))) {
         if (!next_rt->m.mf || !next_rt->m.mb) {
           fail("drafter '{}' requested, but candidate model metadata was not loaded", next_a.get("drafter"));
@@ -4073,7 +4110,7 @@ std::map<std::string, std::string> parse_serve_argv(int argc, char** argv, int f
 void usage() {
   std::printf(
       CX_BRAND_NAME " serving\n"
-      "  vx serve <model.gguf> [--mmproj <mmproj.gguf>] [--vision-max-tokens N] [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--max-active N]\n"
+      "  vx serve <model.gguf> [--mmproj <mmproj.gguf>] [--no-vision] [--vision-quant fp16|int8|q4] [--vision-max-tokens N] [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"
       "           [--prefix-cache-dir DIR] [--prefix-cache-ram MB] [--prefix-cache-max-gb GB] [--lora FILE[:SCALE]]\n"
@@ -4084,7 +4121,7 @@ void usage() {
       "           [--lang-guard off|auto|force|auto-en|force-en|auto-latin|force-latin|auto-ko-only|force-ko-only] [--lang-profile ko-en|en|latin|ko]\n"
       "           [--mode default|exact|lossless|reproducible|fast] [--no-relax] [--no-async-overlap] [--disable LIST] [--opt-in LIST]\n"
       "           [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|k16v8|i8|k8v4|q4] [--kv-ram] [--remeasure] [--backend gpu|mock]\n"
-      "  vx chat <model.gguf> [--mmproj <mmproj.gguf>] [--vision-max-tokens N] [--image <img.png>] [--drafter <vxd>] [--kv f16|k32|f32|i8] [--kv-ram] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
+      "  vx chat <model.gguf> [--mmproj <mmproj.gguf>] [--no-vision] [--vision-quant fp16|int8|q4] [--vision-max-tokens N] [--image <img.png>] [--drafter <vxd>] [--kv f16|k32|f32|i8] [--kv-ram] [--system TEXT] [--max-tokens N] [--no-think] [--show-reasoning]\n"
       "  vx chat [--url http://127.0.0.1:8080/v1] [--image <img.png>] [--system TEXT] [--no-think] [--show-reasoning]\n"
       "  vx ctl status|sleep|wake|cancel ID|swap MODEL|lora [load PATH [SCALE] | unload NAME|IDX | NAME SCALE] [--url ...]\n"
       "  vx plan <model.gguf> [--notice] [--ctx N] [--slots N] [--kv f16|k32|f32|i8] [--remeasure]\n"

@@ -1780,8 +1780,8 @@ class GpuBackend final : public Backend {
     // Reserve transient VRAM for on-demand CUDA Vision encoder when --mmproj or embedded ViT tensors are active.
     {
       const std::string explicit_mmproj_res = get(o, "mmproj", "");
-      const bool vis_disabled = !explicit_mmproj_res.empty() &&
-                                (explicit_mmproj_res == "0" || explicit_mmproj_res == "off" || explicit_mmproj_res == "none");
+      const bool vis_disabled =
+          vision::is_vision_disabled(o.count("no-vision") && get(o, "no-vision", "1") != "0", explicit_mmproj_res);
       if (!vis_disabled) {
         const std::string mpath_res = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
         const std::string mm_res = vision::discover_mmproj_path(mpath_res, explicit_mmproj_res);
@@ -2305,12 +2305,12 @@ class GpuBackend final : public Backend {
       }
       const std::string explicit_mmproj = get(o, "mmproj", "");
       const std::string model_path_str = !mf.shards().empty() ? platform::path_to_utf8(mf.shards().front().path) : std::string();
-      if (!explicit_mmproj.empty() &&
-          (explicit_mmproj == "0" || explicit_mmproj == "off" || explicit_mmproj == "none")) {
-        // explicitly disabled
+      if (vision::is_vision_disabled(o.count("no-vision") && get(o, "no-vision", "1") != "0", explicit_mmproj)) {
+        // explicitly disabled (--no-vision, --mmproj off, or VX_MMPROJ=off)
       } else {
         const std::string mm_path = vision::discover_mmproj_path(model_path_str, explicit_mmproj);
         if (!mm_path.empty()) {
+          (void)vision::validate_mmproj_compatibility(mm_path, vision::VisionArch::Qwen4VL, mb.hp.n_embd);
           vision_enc_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
         } else if (vision::has_vision_tensors(mf)) {
           vision_enc_ = vision::VisionEncoder::load(mf, model_path_str, mb.hp.n_embd);

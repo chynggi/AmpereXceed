@@ -1,6 +1,7 @@
 // Comprehensive host + optional CUDA unit tests for Qwen4 Vision Encoding, 3D Interleaved M-RoPE,
 // OpenAI/Ollama multimodal APIs, prefix-cache image isolation, logprobs/top_logprobs, and completions echo.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -705,6 +707,527 @@ void test_ssrf_and_gemma4_preprocess() {
   check(finite, "Gemma 4 preprocess normalized values bounded in [-1, 1]");
 }
 
+// Write a tiny synthetic Mistral 5 / Pixtral standalone mmproj GGUF (2L ViT, H=32, 4 heads, d_head=8,
+// FF=64, patch=4, spatial_merge_size=2, out=48, pre_mm_projector_norm=true, gelu_tanh=true).
+void write_tiny_mistral5_mmproj_gguf(const std::filesystem::path& path) {
+  std::vector<uint8_t> hdr;
+  auto push_u32 = [&](uint32_t v) {
+    for (int i = 0; i < 4; ++i) hdr.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+  };
+  auto push_u64 = [&](uint64_t v) {
+    for (int i = 0; i < 8; ++i) hdr.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFFu));
+  };
+  auto push_f32 = [&](float f) {
+    uint32_t v = 0;
+    std::memcpy(&v, &f, 4);
+    push_u32(v);
+  };
+  auto push_str = [&](std::string_view s) {
+    push_u64(s.size());
+    hdr.insert(hdr.end(), s.begin(), s.end());
+  };
+  auto kv_str = [&](std::string_view k, std::string_view v) { push_str(k); push_u32(8); push_str(v); };
+  auto kv_u32 = [&](std::string_view k, uint32_t v) { push_str(k); push_u32(4); push_u32(v); };
+  auto kv_f32 = [&](std::string_view k, float v) { push_str(k); push_u32(6); push_f32(v); };
+  auto kv_bool = [&](std::string_view k, bool v) { push_str(k); push_u32(7); hdr.push_back(v ? 1 : 0); };
+  auto kv_f32_arr = [&](std::string_view k, const std::vector<float>& vals) {
+    push_str(k); push_u32(9); push_u32(6); push_u64(vals.size());
+    for (float f : vals) push_f32(f);
+  };
+
+  const int n_layer = 2, H = 32, NH = 4, FF = 64, P = 4, M = 2, OD = 48;
+  const int pdim = 3 * P * P;
+  const int mdim = H * M * M;
+
+  struct TSpec {
+    std::string name;
+    std::vector<uint64_t> dims;
+    std::vector<float> data;
+  };
+  std::vector<TSpec> specs;
+  auto make_w = [](size_t n, float seed) {
+    std::vector<float> v(n);
+    uint32_t st = static_cast<uint32_t>(seed * 2654435761.0f) ^ 0x9E3779B9u;
+    for (size_t i = 0; i < n; ++i) {
+      st ^= st << 13;
+      st ^= st >> 17;
+      st ^= st << 5;
+      const float u = static_cast<float>(st & 0xFFFFu) / 32768.0f - 1.0f;
+      v[i] = 0.08f * u;
+    }
+    return v;
+  };
+  auto make_ones = [](size_t n) { return std::vector<float>(n, 1.0f); };
+
+  specs.push_back({"v.patch_embd.weight", {static_cast<uint64_t>(P), static_cast<uint64_t>(P), 3, static_cast<uint64_t>(H)}, make_w(static_cast<size_t>(H * pdim), 1.0f)});
+  specs.push_back({"v.pre_ln.weight", {static_cast<uint64_t>(H)}, make_ones(static_cast<size_t>(H))});
+  for (int l = 0; l < n_layer; ++l) {
+    const std::string pfx = "v.blk." + std::to_string(l) + ".";
+    const float sf = static_cast<float>(l + 1) * 11.0f;
+    specs.push_back({pfx + "ln1.weight", {static_cast<uint64_t>(H)}, make_ones(static_cast<size_t>(H))});
+    specs.push_back({pfx + "attn_q.weight", {static_cast<uint64_t>(H), static_cast<uint64_t>(H)}, make_w(static_cast<size_t>(H * H), sf + 1.f)});
+    specs.push_back({pfx + "attn_k.weight", {static_cast<uint64_t>(H), static_cast<uint64_t>(H)}, make_w(static_cast<size_t>(H * H), sf + 2.f)});
+    specs.push_back({pfx + "attn_v.weight", {static_cast<uint64_t>(H), static_cast<uint64_t>(H)}, make_w(static_cast<size_t>(H * H), sf + 3.f)});
+    specs.push_back({pfx + "attn_out.weight", {static_cast<uint64_t>(H), static_cast<uint64_t>(H)}, make_w(static_cast<size_t>(H * H), sf + 4.f)});
+    specs.push_back({pfx + "ln2.weight", {static_cast<uint64_t>(H)}, make_ones(static_cast<size_t>(H))});
+    specs.push_back({pfx + "ffn_gate.weight", {static_cast<uint64_t>(H), static_cast<uint64_t>(FF)}, make_w(static_cast<size_t>(FF * H), sf + 5.f)});
+    specs.push_back({pfx + "ffn_up.weight", {static_cast<uint64_t>(H), static_cast<uint64_t>(FF)}, make_w(static_cast<size_t>(FF * H), sf + 6.f)});
+    specs.push_back({pfx + "ffn_down.weight", {static_cast<uint64_t>(FF), static_cast<uint64_t>(H)}, make_w(static_cast<size_t>(H * FF), sf + 7.f)});
+  }
+  specs.push_back({"mm.input_norm.weight", {static_cast<uint64_t>(H)}, make_ones(static_cast<size_t>(H))});
+  specs.push_back({"mm.patch_merger.weight", {static_cast<uint64_t>(mdim), static_cast<uint64_t>(H)}, make_w(static_cast<size_t>(H * mdim), 90.f)});
+  specs.push_back({"mm.0.weight", {static_cast<uint64_t>(H), static_cast<uint64_t>(OD)}, make_w(static_cast<size_t>(OD * H), 91.f)});
+  specs.push_back({"mm.2.weight", {static_cast<uint64_t>(OD), static_cast<uint64_t>(OD)}, make_w(static_cast<size_t>(OD * OD), 92.f)});
+
+  // Header
+  hdr.insert(hdr.end(), {'G', 'G', 'U', 'F'});
+  push_u32(3);
+  push_u64(specs.size());
+  push_u64(14);  // kv count
+  kv_str("general.architecture", "clip");
+  kv_bool("clip.has_vision_encoder", true);
+  kv_str("clip.projector_type", "pixtral");
+  kv_u32("clip.vision.block_count", static_cast<uint32_t>(n_layer));
+  kv_u32("clip.vision.embedding_length", static_cast<uint32_t>(H));
+  kv_u32("clip.vision.attention.head_count", static_cast<uint32_t>(NH));
+  kv_u32("clip.vision.feed_forward_length", static_cast<uint32_t>(FF));
+  kv_u32("clip.vision.projection_dim", static_cast<uint32_t>(OD));
+  kv_u32("clip.vision.patch_size", static_cast<uint32_t>(P));
+  kv_u32("clip.vision.spatial_merge_size", static_cast<uint32_t>(M));
+  kv_u32("clip.vision.image_size", 64);
+  kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+  kv_f32_arr("clip.vision.image_mean", {0.48145466f, 0.4578275f, 0.40821073f});
+  kv_f32_arr("clip.vision.image_std", {0.26862954f, 0.26130258f, 0.27577711f});
+
+  uint64_t rel_off = 0;
+  for (const auto& s : specs) {
+    push_str(s.name);
+    push_u32(static_cast<uint32_t>(s.dims.size()));
+    for (uint64_t d : s.dims) push_u64(d);
+    push_u32(0u);  // F32
+    push_u64(rel_off);
+    const uint64_t nb = s.data.size() * sizeof(float);
+    rel_off = (rel_off + nb + 31ull) & ~31ull;
+  }
+  while ((hdr.size() % 32u) != 0u) hdr.push_back(0);
+  std::ofstream out(path, std::ios::binary);
+  check(static_cast<bool>(out), "open synthetic mistral5 mmproj");
+  out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+  uint64_t written = 0;
+  for (const auto& s : specs) {
+    out.write(reinterpret_cast<const char*>(s.data.data()), static_cast<std::streamsize>(s.data.size() * sizeof(float)));
+    written += s.data.size() * sizeof(float);
+    const uint64_t next_off = (written + 31ull) & ~31ull;
+    while (written < next_off) {
+      char z = 0;
+      out.write(&z, 1);
+      ++written;
+    }
+  }
+}
+
+void test_mistral5_pixtral_vision_and_serving() {
+  // 1. Pixtral preprocessing (CLIP mean/std, ceiling multiple of patch*merge, longest_edge clamping)
+  const auto bmp = make_bmp_rgb(24, 16, 200, 120, 60, true);
+  const auto img = vx::vision::decode_image_bytes(bmp.data(), bmp.size());
+  const float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+  const float stdv[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+  const auto pb = vx::vision::preprocess_pixtral_image(img, 4, 2, 64, 64 * 64, mean, stdv);
+  check(pb.grid_h == 4 && pb.grid_w == 6 && pb.merge_size == 2 && pb.num_merged_tokens == 6,
+        "Pixtral preprocess computes exact 4x6 patch grid -> 2x3 merged tokens");
+  check(pb.patches.size() == static_cast<size_t>(pb.grid_h * pb.grid_w * 3 * 4 * 4),
+        "Pixtral preprocess patch buffer layout");
+
+  // 2. Synthetic Pixtral mmproj: FP16 vs Int8Row vs Q4_0 memory savings + numerical parity + CUDA parity
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "vx_m5_vision_test";
+  std::filesystem::create_directories(tmp_dir);
+  const auto mm_path = tmp_dir / "mmproj_pixtral_test.gguf";
+  write_tiny_mistral5_mmproj_gguf(mm_path);
+
+  const auto enc_fp16 = vx::vision::VisionEncoder::load_file(
+      vx::platform::path_to_utf8(mm_path), 48, vx::vision::VisionWeightQuant::FP16);
+  const auto enc_i8 = vx::vision::VisionEncoder::load_file(
+      vx::platform::path_to_utf8(mm_path), 48, vx::vision::VisionWeightQuant::Int8Row);
+  const auto enc_q4 = vx::vision::VisionEncoder::load_file(
+      vx::platform::path_to_utf8(mm_path), 48, vx::vision::VisionWeightQuant::Q4_0);
+  check(enc_fp16->config().vision_arch == vx::vision::VisionArch::Mistral5, "Pixtral mmproj detected as VisionArch::Mistral5");
+  check(enc_i8->loaded_weight_bytes() < enc_fp16->loaded_weight_bytes(),
+        "Int8Row vision weight RAM is smaller than FP16");
+  check(enc_q4->loaded_weight_bytes() < enc_i8->loaded_weight_bytes(),
+        "Q4_0 vision weight RAM is smaller than Int8Row");
+
+  // Pixtral 2D axial RoPE check: even indices use h, odd indices use w
+  std::vector<float> rcos, rsin;
+  enc_fp16->build_pixtral_rope_2d(4, 6, rcos, rsin);
+  check(rcos.size() == 4u * 6u * 4u && rsin.size() == 4u * 6u * 4u, "Pixtral 2D RoPE shape [N, DH/2]");
+  // Position (0,0) must have angle 0 -> cos=1, sin=0
+  for (int d = 0; d < 4; ++d) {
+    check(std::abs(rcos[static_cast<size_t>(d)] - 1.0f) < 1e-6f && std::abs(rsin[static_cast<size_t>(d)]) < 1e-6f,
+          "Pixtral 2D RoPE at (0,0) is identity");
+  }
+  // Position (0,1): first quarter (H, row=0) has sin=0; second quarter (W, col=1) has sin(10000^(-(4k+2)/8))
+  check(std::abs(rsin[4u + 0u]) < 1e-6f && std::abs(rsin[4u + 1u]) < 1e-6f &&
+            std::abs(rsin[4u + 2u] - std::sin(0.1f)) < 1e-6f &&
+            std::abs(rsin[4u + 3u] - std::sin(0.001f)) < 1e-6f,
+        "Pixtral 2D RoPE puts row*inv_freq[0::2] in first half and col*inv_freq[1::2] in second half (0,1)");
+  // Position (1,0): first quarter (H, row=1) has sin(10000^(-4k/8)); second quarter (W, col=0) has sin=0
+  const size_t p10 = 6u * 4u;
+  check(std::abs(rsin[p10 + 0u] - std::sin(1.0f)) < 1e-6f &&
+            std::abs(rsin[p10 + 1u] - std::sin(0.01f)) < 1e-6f &&
+            std::abs(rsin[p10 + 2u]) < 1e-6f && std::abs(rsin[p10 + 3u]) < 1e-6f,
+        "Pixtral 2D RoPE puts row*inv_freq[0::2] in first half and col*inv_freq[1::2] in second half (1,0)");
+
+  const auto sp_fp16 = enc_fp16->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/-1);
+  const auto sp_i8 = enc_i8->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/-1);
+  const auto sp_q4 = enc_q4->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/-1);
+  check(sp_fp16.n_tokens == 6 && sp_fp16.hidden_dim == 48 && sp_fp16.grid_h == 4 && sp_fp16.grid_w == 6 && sp_fp16.merge_size == 2,
+        "Mistral5 Pixtral VisionSpan dimensions match 2x3 merged grid");
+  auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+      dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+      na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+      nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+  };
+  const double c_i8 = cos_sim(*sp_fp16.embeds, *sp_i8.embeds);
+  const double c_q4 = cos_sim(*sp_fp16.embeds, *sp_q4.embeds);
+  std::fprintf(stderr, "  Mistral5 Pixtral synthetic cosine: Int8Row=%.6f Q4_0=%.6f\n", c_i8, c_q4);
+  check(c_i8 > 0.999, "Mistral5 Pixtral Int8Row vs FP16 cosine > 0.999");
+  check(c_q4 > 0.95, "Mistral5 Pixtral Q4_0 vs FP16 cosine > 0.95");
+
+  // Lazy load lifecycle: 0 B before first encode -> loaded after encode -> 0 B after unload_weights()
+  {
+    const auto mf = vx::gguf::ModelFiles::open(mm_path);
+    const auto enc_lazy = vx::vision::VisionEncoder::load_lazy(
+        mf, vx::platform::path_to_utf8(mm_path), 48, vx::vision::VisionWeightQuant::Int8Row);
+    check(!enc_lazy->weights_loaded() && enc_lazy->loaded_weight_bytes() == 0,
+          "VisionEncoder::load_lazy holds 0 B weight RAM before first image");
+    const auto sp_lazy = enc_lazy->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/-1);
+    check(enc_lazy->weights_loaded() && enc_lazy->loaded_weight_bytes() > 0,
+          "VisionEncoder::load_lazy materializes weights on first image");
+    check(cos_sim(*sp_i8.embeds, *sp_lazy.embeds) > 0.99999,
+          "VisionEncoder::load_lazy output matches eager Int8Row identically");
+    enc_lazy->unload_weights();
+    check(!enc_lazy->weights_loaded() && enc_lazy->loaded_weight_bytes() == 0,
+          "VisionEncoder::unload_weights releases weight RAM back to 0 B");
+
+    // Concurrent encode_bytes() + unload_weights() thread-safety stress test (immutable VisionWeights snapshot)
+    std::atomic<bool> stop_unloader{false};
+    std::atomic<int> err_count{0};
+    std::thread unloader([&] {
+      while (!stop_unloader.load(std::memory_order_relaxed)) {
+        enc_lazy->unload_weights();
+        std::this_thread::yield();
+      }
+    });
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 3; ++t) {
+      workers.emplace_back([&] {
+        for (int it = 0; it < 12; ++it) {
+          try {
+            enc_lazy->clear_cache();
+            const auto sp = enc_lazy->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/-1);
+            if (cos_sim(*sp_i8.embeds, *sp.embeds) <= 0.99999) ++err_count;
+          } catch (...) {
+            ++err_count;
+          }
+        }
+      });
+    }
+    for (auto& th : workers) th.join();
+    stop_unloader.store(true, std::memory_order_relaxed);
+    unloader.join();
+    check(err_count.load() == 0, "Concurrent encode_bytes + unload_weights completes with zero races/errors");
+  }
+
+  // Strict --vision-max-tokens upper bound on non-square & large images (patch=14, merge=2)
+  {
+    auto test_budget = [&](int w, int h, int max_tok, const char* label) {
+      vx::vision::RgbImage big;
+      big.width = w;
+      big.height = h;
+      big.rgb.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u, 128u);
+      const int64_t max_px = static_cast<int64_t>(max_tok) * 28LL * 28LL;
+      const auto pbb = vx::vision::preprocess_pixtral_image(big, 14, 2, 1540, max_px, mean, stdv);
+      check(pbb.num_merged_tokens > 0 && pbb.num_merged_tokens <= max_tok, label);
+    };
+    test_budget(1280, 720, 128, "Pixtral preprocess 1280x720 honors strict max_tokens=128 budget");
+    test_budget(1024, 1024, 512, "Pixtral preprocess 1024x1024 honors strict max_tokens=512 budget");
+    test_budget(1920, 1080, 1024, "Pixtral preprocess 1920x1080 honors strict max_tokens=1024 budget");
+  }
+
+  // Pre-flight mmproj compatibility validator (architecture + projection_dim)
+  {
+    const std::string mm_s = vx::platform::path_to_utf8(mm_path);
+    const auto vcfg_ok = vx::vision::validate_mmproj_compatibility(mm_s, vx::vision::VisionArch::Mistral5, 48);
+    check(vcfg_ok.vision_arch == vx::vision::VisionArch::Mistral5 && vcfg_ok.projection_dim == 48,
+          "validate_mmproj_compatibility accepts matching Mistral5 mmproj");
+    auto expect_compat_fail = [&](vx::vision::VisionArch arch, int hdim, const char* msg) {
+      bool threw = false;
+      try {
+        (void)vx::vision::validate_mmproj_compatibility(mm_s, arch, hdim);
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      check(threw, msg);
+    };
+    expect_compat_fail(vx::vision::VisionArch::Qwen4VL, 48, "validate_mmproj_compatibility rejects Qwen4VL arch mismatch");
+    expect_compat_fail(vx::vision::VisionArch::Gemma4, 48, "validate_mmproj_compatibility rejects Gemma4 arch mismatch");
+    expect_compat_fail(vx::vision::VisionArch::Mistral5, 64, "validate_mmproj_compatibility rejects projection_dim mismatch");
+  }
+
+  // Unified is_vision_disabled + VX_MMPROJ=off handling across all backends
+  {
+    const std::string mm_s = vx::platform::path_to_utf8(mm_path);
+    check(vx::vision::is_vision_disabled(true, ""), "is_vision_disabled honors --no-vision");
+    check(vx::vision::is_vision_disabled(false, "off") && vx::vision::is_vision_disabled(false, "0") &&
+              vx::vision::is_vision_disabled(false, "NONE") && vx::vision::is_vision_disabled(false, "false"),
+          "is_vision_disabled honors explicit --mmproj off|0|none|false");
+    check(vx::vision::discover_mmproj_path(mm_s, "off").empty(),
+          "discover_mmproj_path treats explicit --mmproj off as disabled");
+    struct ScopedEnv {
+      std::string name;
+      std::optional<std::string> prev;
+      ScopedEnv(const char* k, const char* v) : name(k), prev(vx::platform::env_utf8(k)) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+      }
+      ~ScopedEnv() {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), prev ? prev->c_str() : "");
+#else
+        if (prev) setenv(name.c_str(), prev->c_str(), 1); else unsetenv(name.c_str());
+#endif
+      }
+    };
+    ScopedEnv ev_mm("VX_MMPROJ", "off");
+    check(vx::vision::is_vision_disabled(false, ""), "is_vision_disabled honors VX_MMPROJ=off when --mmproj is unset");
+    check(!vx::vision::is_vision_disabled(false, mm_s), "explicit --mmproj path overrides VX_MMPROJ=off");
+    check(vx::vision::discover_mmproj_path(mm_s, "").empty(), "discover_mmproj_path honors VX_MMPROJ=off");
+    // Shared mmproj compatibility fatality policy (identical between /v1/models/swap Phase 2 and backends)
+    ScopedEnv ev_vq_clear("VX_VISION_QUANT", nullptr);
+    check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Qwen4VL, "", false, false),
+          "is_mmproj_compat_fatal is always true for Qwen4VL");
+    check(!vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, "", false, false),
+          "is_mmproj_compat_fatal allows auto-discovery skip on Mistral5 when no explicit vision flags set");
+    check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, "", false, true),
+          "is_mmproj_compat_fatal is true for Mistral5 with --vision-max-tokens");
+    check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, "", true, false),
+          "is_mmproj_compat_fatal is true for Mistral5 with --vision-quant");
+    check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, mm_s, false, false),
+          "is_mmproj_compat_fatal is true for Mistral5 with explicit --mmproj");
+    check(!vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Gemma4, "", false, false) &&
+              vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Gemma4, "", false, true),
+          "is_mmproj_compat_fatal honors --vision-max-tokens on Gemma4");
+    {
+      ScopedEnv ev_vq("VX_VISION_QUANT", "q4");
+      check(vx::vision::is_mmproj_compat_fatal(vx::vision::VisionArch::Mistral5, "", false, false),
+            "is_mmproj_compat_fatal is true for Mistral5 when VX_VISION_QUANT is set");
+    }
+  }
+
+  // FITQ companion integrity check in parse_vision_config() (same-length tampering of preprocessor_config.json must throw)
+  {
+    const auto fitq_dir = tmp_dir / "synth_fitq_vis";
+    std::filesystem::create_directories(fitq_dir);
+    const std::string pre_ok = "{\"image_mean\":[0.25,0.50,0.75],\"image_std\":[0.20,0.20,0.20]}\n";
+    const auto pre_path = fitq_dir / "preprocessor_config.json";
+    {
+      std::ofstream pf(pre_path, std::ios::binary);
+      pf.write(pre_ok.data(), static_cast<std::streamsize>(pre_ok.size()));
+    }
+    const std::string pre_sha = vx::vision::sha256_hex_bytes(
+        reinterpret_cast<const uint8_t*>(pre_ok.data()), pre_ok.size());
+
+    auto write_exact_f32_fitq = [&](const std::filesystem::path& out_p) {
+      struct FSpec { std::string name; std::vector<int64_t> shape; size_t nbytes; };
+      std::vector<FSpec> fs = {
+          {"vision_encoder.patch_conv.weight", {64, 3, 4, 4}, 64u * 3u * 4u * 4u * 4u},
+          {"vision_encoder.transformer.layers.0.feed_forward.w1.weight", {64, 64}, 64u * 64u * 4u},
+          {"vision_language_adapter.w_in.weight", {48, 64}, 48u * 64u * 4u},
+          {"vision_language_adapter.w_out.weight", {48, 48}, 48u * 48u * 4u},
+      };
+      std::sort(fs.begin(), fs.end(), [](const FSpec& a, const FSpec& b) { return a.name < b.name; });
+      std::vector<uint8_t> payload;
+      nlohmann::json j_tensors = nlohmann::json::object();
+      nlohmann::json j_tsha = nlohmann::json::object();
+      uint64_t cur = 0;
+      for (size_t i = 0; i < fs.size(); ++i) {
+        const uint64_t off = (i == 0) ? 0ULL : ((cur + 63ULL) & ~63ULL);
+        if (off > cur) payload.resize(static_cast<size_t>(off), 0);
+        std::vector<uint8_t> zeros(fs[i].nbytes, 0);
+        payload.insert(payload.end(), zeros.begin(), zeros.end());
+        cur = off + fs[i].nbytes;
+        j_tensors[fs[i].name] = {
+            {"dtype", "F32"},
+            {"kind", "exact"},
+            {"layer", -1},
+            {"parts", {{"data", {off, fs[i].nbytes}}}},
+            {"role", "vision"},
+            {"shape", fs[i].shape},
+        };
+        j_tsha[fs[i].name] = vx::vision::sha256_hex_bytes(zeros.data(), zeros.size());
+      }
+      const std::string w_in = "{\"tensor_sha256\":" + j_tsha.dump() + ",\"tensors\":" + j_tensors.dump() + "}";
+      const std::string w_sha = vx::vision::sha256_hex_bytes(
+          reinterpret_cast<const uint8_t*>(w_in.data()), w_in.size());
+      nlohmann::json j_meta = {
+          {"activation_route", "test"},
+          {"model", {{"model_type", "mistral5"}}},
+          {"names", {{"embedding", "e"}, {"experts", "experts"}, {"head", "h"}, {"layers", "layers"}}},
+          {"signature", std::string(64, '0')},
+          {"snapshot", "test"},
+          {"source_files", {{"preprocessor_config.json", {{"bytes", pre_ok.size()}, {"sha256", pre_sha}}}}},
+          {"tensor_sha256", j_tsha},
+          {"weights_sha256", w_sha},
+      };
+      nlohmann::json j_hdr = {{"format", "FITQ"}, {"meta", j_meta}, {"tensors", j_tensors}, {"version", 1}};
+      const std::string hdr_zero = j_hdr.dump();
+      const std::string sig = vx::vision::sha256_hex_bytes(
+          reinterpret_cast<const uint8_t*>(hdr_zero.data()), hdr_zero.size());
+      j_hdr["meta"]["signature"] = sig;
+      std::string hdr_final = j_hdr.dump();
+      const uint64_t padded_len = ((16ULL + hdr_final.size() + 63ULL) & ~63ULL) - 16ULL;
+      hdr_final.append(static_cast<size_t>(padded_len - hdr_final.size()), ' ');
+      std::ofstream fout(out_p, std::ios::binary);
+      fout.write("FITQ", 4);
+      const uint32_t ver = 1;
+      fout.write(reinterpret_cast<const char*>(&ver), 4);
+      fout.write(reinterpret_cast<const char*>(&padded_len), 8);
+      fout.write(hdr_final.data(), static_cast<std::streamsize>(hdr_final.size()));
+      fout.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    };
+    write_exact_f32_fitq(fitq_dir / "model.fitq");
+    const auto fmf_ok = vx::gguf::ModelFiles::open(fitq_dir);
+    const auto fcfg_ok = vx::vision::parse_vision_config(fmf_ok);
+    check(fcfg_ok.vision_arch == vx::vision::VisionArch::Mistral5 &&
+              std::abs(fcfg_ok.image_mean[0] - 0.25f) < 1e-6f && !fcfg_ok.source_is_int8row,
+          "FITQ parse_vision_config verifies intact preprocessor_config.json and reads image_mean");
+
+    // Same-length 1-byte tamper in preprocessor_config.json (0.25 -> 0.35) MUST be caught by parse_vision_config!
+    const std::string pre_bad = "{\"image_mean\":[0.35,0.50,0.75],\"image_std\":[0.20,0.20,0.20]}\n";
+    check(pre_bad.size() == pre_ok.size(), "tampered preprocessor_config.json keeps identical byte length");
+    {
+      std::ofstream pf(pre_path, std::ios::binary | std::ios::trunc);
+      pf.write(pre_bad.data(), static_cast<std::streamsize>(pre_bad.size()));
+    }
+    const auto fmf_bad = vx::gguf::ModelFiles::open(fitq_dir);
+    bool threw_tamper = false;
+    try {
+      (void)vx::vision::parse_vision_config(fmf_bad);
+    } catch (const std::exception&) {
+      threw_tamper = true;
+    }
+    check(threw_tamper, "FITQ parse_vision_config catches same-length tampering of companion preprocessor_config.json");
+  }
+
+#ifdef VX_HAVE_CUDA
+  vx::vision::init_cuda_vision_backend();
+  if (vx::vision::get_cuda_vision_forward() != nullptr && vx::vision::cuda_vision_has_device()) {
+    bool ran_fp16 = false, ran_i8 = false, ran_q4 = false;
+    const auto sp_gpu_fp16 = enc_fp16->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0, &ran_fp16);
+    const auto sp_gpu_i8 = enc_i8->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0, &ran_i8);
+    const auto sp_gpu_q4 = enc_q4->encode_bytes(bmp.data(), bmp.size(), -1, /*cuda_device=*/0, &ran_q4);
+    check(ran_fp16 && ran_i8 && ran_q4, "Mistral5 Pixtral CUDA parity test actually executed on CUDA (no silent CPU fallback)");
+    check(cos_sim(*sp_fp16.embeds, *sp_gpu_fp16.embeds) > 0.9999, "Mistral5 Pixtral CUDA vs CPU FP16 parity");
+    check(cos_sim(*sp_i8.embeds, *sp_gpu_i8.embeds) > 0.9999, "Mistral5 Pixtral CUDA vs CPU Int8Row parity");
+    check(cos_sim(*sp_q4.embeds, *sp_gpu_q4.embeds) > 0.9999, "Mistral5 Pixtral CUDA vs CPU Q4_0 parity");
+  }
+#endif
+
+  // 3. End-to-end Mistral 5 Tekken row-broken [IMG]/[IMG_BREAK]/[IMG_END] tokenization & VisionSpan::embed_offset
+  {
+    vx::serve::VocabData vd;
+    vd.model = "gpt2";
+    vd.pre = "tekken";
+    vd.tokens.resize(16);
+    vd.types.assign(16, vx::serve::kTokControl);
+    for (int i = 0; i < 16; ++i) vd.tokens[static_cast<size_t>(i)] = "<res_" + std::to_string(i) + ">";
+    vd.tokens[1] = "<s>";
+    vd.tokens[2] = "</s>";
+    vd.tokens[3] = "[INST]";
+    vd.tokens[4] = "[/INST]";
+    vd.tokens[10] = "[IMG]";
+    vd.tokens[12] = "[IMG_BREAK]";
+    vd.tokens[13] = "[IMG_END]";
+    uint32_t extra = 0;
+    for (uint32_t b = 0; b < 256; ++b) {
+      const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+      const uint32_t cp = printable ? b : (256 + extra++);
+      std::string u8;
+      if (cp < 0x80) {
+        u8.push_back(static_cast<char>(cp));
+      } else {
+        u8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        u8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+      }
+      vd.tokens.push_back(std::move(u8));
+      vd.types.push_back(vx::serve::kTokNormal);
+    }
+    vd.bos = 1;
+    vd.eos = 2;
+    vd.add_bos = true;
+    vd.chat_template =
+        "{%- for message in messages -%}"
+        "[INST]{{ message.content }}[/INST]"
+        "{%- endfor -%}";
+
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(vd.chat_template, "", "</s>");
+    VisionMockBackend backend(tok.n_vocab(), vd.eos, enc_i8);
+    vx::serve::SchedConfig sc;
+    sc.park_slots = 0;
+    sc.max_snapshots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "mistral5-vision-test";
+    ac.model_meta.has_vision = true;
+    ac.temperature = 0.0f;
+    vx::serve::Api api(sched, tok, &tmpl, nullptr, ac);
+
+    const std::string b64 = base64_encode(bmp);
+    json req = {
+        {"model", "mistral5-vision-test"},
+        {"stream", false},
+        {"max_tokens", 2},
+        {"messages", json::array({
+            {{"role", "user"},
+             {"content", json::array({
+                 {{"type", "image_url"}, {"image_url", {{"url", "data:image/bmp;base64," + b64}}}},
+                 {{"type", "text"}, {"text", "hi"}},
+             })}}
+        })},
+    };
+    const auto rep = api.chat(req.dump());
+    check(rep.reply.status == 200, "Mistral 5 Pixtral multimodal chat returns 200");
+    // 2 merged rows x 3 merged cols -> 2 VisionSpans (embed_offset=0 & embed_offset=3) separated by [IMG_BREAK] and terminated by [IMG_END]!
+    check(backend.seen_spans.size() == 1 && backend.seen_spans[0].size() == 2,
+          "Mistral 5 Pixtral emits 1 VisionSpan per merged image row (mh=2)");
+    const auto& p = backend.seen_prompts[0];
+    const auto& r0 = backend.seen_spans[0][0];
+    const auto& r1 = backend.seen_spans[0][1];
+    check(p[0] == 1, "Mistral 5 prompt starts with <s> BOS");
+    check(r0.n_tokens == 3 && r0.embed_offset == 0 && r1.n_tokens == 3 && r1.embed_offset == 3,
+          "Mistral 5 row spans carry exact n_tokens=mw=3 and embed_offset={0, 3}");
+    for (int c = 0; c < 3; ++c) {
+      check(p[static_cast<size_t>(r0.token_offset + c)] == 10, "Row 0 tokens are [IMG]=10");
+      check(p[static_cast<size_t>(r1.token_offset + c)] == 10, "Row 1 tokens are [IMG]=10");
+    }
+    check(p[static_cast<size_t>(r0.token_offset + 3)] == 12, "Row 0 ends with [IMG_BREAK]=12");
+    check(r1.token_offset == r0.token_offset + 4, "Row 1 starts immediately after [IMG_BREAK]");
+    check(p[static_cast<size_t>(r1.token_offset + 3)] == 13, "Final row ends with [IMG_END]=13");
+    sched.stop();
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -712,6 +1235,7 @@ int main() {
     test_image_and_mrope();
     test_vit_encoder_and_serving();
     test_ssrf_and_gemma4_preprocess();
+    test_mistral5_pixtral_vision_and_serving();
     std::printf("vision_fixture: PASS (%d checks)\n", g_checks);
     return 0;
   } catch (const std::exception& e) {

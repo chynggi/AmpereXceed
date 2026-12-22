@@ -110,8 +110,9 @@ When bound to `127.0.0.1` without `--api-key`, `vx serve` rejects non-loopback `
 | **`VX_S3_EVICT`** / **`VX_S3_LRFU_LAMBDA`** / **`VX_S3_PF_REUSE`** / **`VX_S3_SLOT_LEND`** | `s3fifo` / `0.02` / `1` / `1` | S3 VRAM L1 dynamic expert eviction policy (`s3fifo\|lrfu\|val`), LRFU half-life decay constant, S4 prefill routing histogram reuse into S3 (`0` = off), and idle slot/KV-tail lending to S3 expert cache in default mode (`0` = off). |
 | **`VX_API_KEY`** | *(unset)* | Bearer / `x-api-key` authentication token for `vx serve` HTTP endpoints (redacted in `vx env`). |
 | **`VX_SWAP_DIR`** | *(unset)* | Root directory allowlist confining `POST /v1/models/swap` file paths (same as `--swap-dir`). |
-| **`VX_MMPROJ`** | *(auto-detect)* | Explicit path to standalone `mmproj-*.gguf` vision projector (`0`/`off` disables auto-discovery beside the model). |
-| **`VX_VISION_MAX_PIXELS`** / **`VX_VISION_CACHE_ENTRIES`** | `1003520` / `16` | Maximum smart-resized pixel budget (`[65536, 16777216]`) and SHA-256 LRU embedding cache capacity (`0` disables, max `256`) for Qwen4 vision encoding. |
+| **`VX_MMPROJ`** | *(auto-detect)* | Explicit path to standalone `mmproj-*.gguf` vision projector (`0`/`off` disables auto-discovery and embedded vision). |
+| **`VX_VISION_QUANT`** / **`VX_VISION_LAZY`** | `int8` / `1` | Host linear weight storage precision for Mistral 5 / Pixtral Vision (`int8` default saves `52%` RAM / `2x` less H2D; `q4` saves `72%` RAM; `fp16` exact; overridden by `--vision-quant`) and on-demand lazy loading for embedded FITQ 1.0 vision weights (`1` = `0 B` RAM/VRAM on text-only serving, unloaded on `sleep()`; `0` = eager). |
+| **`VX_VISION_MAX_PIXELS`** / **`VX_VISION_CACHE_ENTRIES`** | `1003520` / `16` | Maximum smart-resized pixel budget (`[65536, 16777216]`) and SHA-256 LRU embedding cache capacity (`0` disables, max `256`) for vision encoding. |
 | **`VX_AUTO_TP_EP`** / **`VX_PARALLEL_MODE`** | `1` / `auto` | Automatic `TP+EP`, `Dual TP+EP`, and `Hybrid` selection under `--stages auto` (`VX_PARALLEL_MODE`: `auto\|pp\|tp_ep\|hybrid`). |
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0` = disable; OFF in `reproducible`/`exact`). |
 | **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0` = serialized stages, `1` = overlapped wavefront). |

@@ -14,13 +14,14 @@ namespace vx::vision {
 // attention uses exact 3D interleaved M-RoPE coordinates (T, H, W).
 struct VisionSpan {
   int32_t token_offset = 0;   // 0-based index inside the prompt token sequence
-  int32_t n_tokens = 0;       // == grid_t * (grid_h / merge_size) * (grid_w / merge_size)
+  int32_t n_tokens = 0;       // number of contiguous vision tokens covered by this span
+  int32_t embed_offset = 0;   // starting token row inside `embeds` (for row-split Pixtral [IMG_BREAK] spans or sliced chunks)
   int32_t grid_t = 1;         // temporal grid size (1 for still images)
   int32_t grid_h = 0;         // unmerged patch rows (multiple of merge_size)
   int32_t grid_w = 0;         // unmerged patch cols (multiple of merge_size)
-  int32_t merge_size = 2;     // spatial merge factor (2 for Qwen4 / Qwen3-VL)
-  int32_t hidden_dim = 0;     // LLM hidden dimension (2048 for Qwen4-35B-A3B)
-  std::shared_ptr<const std::vector<float>> embeds;  // [n_tokens * hidden_dim] FP32
+  int32_t merge_size = 2;     // spatial merge factor (2 for Qwen4 / Mistral5; 3 for Gemma4)
+  int32_t hidden_dim = 0;     // LLM hidden dimension (2048 for Qwen4-35B-A3B, 3072 for NemoChonk-Nano)
+  std::shared_ptr<const std::vector<float>> embeds;  // [total_img_tokens * hidden_dim] FP32
   std::string digest_hex;     // SHA-256 hex digest of raw image bytes for prefix-cache isolation
 };
 

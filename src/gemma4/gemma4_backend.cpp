@@ -472,18 +472,20 @@ class Gemma4GpuBackend final : public serve::Backend {
     // Load optional Gemma 4 27L SigLIP Vision Encoder BEFORE creating Gemma4Engine so max_batch and SWA ring
     // headroom are sized to fit full images intact (preserving bidirectional image attention even when > prefill_chunk!).
     std::string vision_notes;
+    const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
+    bool from_auto_discovered_mmproj = false;
     try {
-      const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
-      std::string mm_lo = explicit_mm;
-      for (char& ch : mm_lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-      const bool mm_disabled = (mm_lo == "0" || mm_lo == "off" || mm_lo == "none" || mm_lo == "false");
-      if (!mm_disabled) {
+      const auto env_mm = platform::env_utf8("VX_MMPROJ");
+      const bool explicit_mm_req = !explicit_mm.empty() || (env_mm && !env_mm->empty());
+      if (!vision::is_vision_disabled(flag_on(o, "no-vision"), explicit_mm)) {
 #ifdef VX_HAVE_CUDA
         vision::init_cuda_vision_backend();
 #endif
         const std::string model_p = mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path);
         const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
         if (!mm_path.empty()) {
+          from_auto_discovered_mmproj = !explicit_mm_req;
+          (void)vision::validate_mmproj_compatibility(mm_path, vision::VisionArch::Gemma4, mb.hp.n_embd);
           vision_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
         } else if (vision::has_vision_tensors(mf)) {
           vision_ = vision::VisionEncoder::load(mf, model_p, mb.hp.n_embd);
@@ -504,7 +506,11 @@ class Gemma4GpuBackend final : public serve::Backend {
         }
       }
     } catch (const std::exception& e) {
-      if (has_opt(o, "mmproj")) throw;
+      if (!from_auto_discovered_mmproj ||
+          vision::is_mmproj_compat_fatal(vision::VisionArch::Gemma4, explicit_mm,
+                                         false, has_opt(o, "vision-max-tokens"))) {
+        throw;
+      }
       vision_notes = std::format("gemma4: vision encoder auto-discovery skipped ({})\n", e.what());
     }
 
