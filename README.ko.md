@@ -14,7 +14,7 @@
 **AmpereXceed**는 **NVIDIA Ampere (`sm_80` + `sm_86`)** — **A100 40/80 GB**, **풀언락 CMP 170HX 64/80 GB**, **RTX 30시리즈 / A40 / A6000** 전용 독립형 C++20/CUDA 추론 엔진입니다.
 **`qwen4exp`** MoE 모델(**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`**(**NemoChonk-Nano-95B-A7B-Preview**), **`gemma4`**(**Gemma 4 26B-A4B MoE**)을 네이티브 **FITQ-128** · **FITQ 1.0 (`.fitq`)** 및 표준 GGUF 커널, **DFlash / DFlash2 / DMTP / Native MTP** 투기 디코딩, **AVX2 / 제로카피 `mmap` CPU 오프로드**, `--lang-guard`, OpenAI/Anthropic/Ollama 호환 HTTP 서버와 함께 구동합니다.
 
-**빠른 이동:** [빠른 시작](#빠른-시작) · [v0.7.1 신기능](#v071-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [타깃 하드웨어](#주요-타깃-하드웨어) · [상세 문서](#상세-문서-안내)
+**빠른 이동:** [빠른 시작](#빠른-시작) · [v0.7.2 신기능](#v072-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [타깃 하드웨어](#주요-타깃-하드웨어) · [상세 문서](#상세-문서-안내)
 
 ---
 
@@ -105,20 +105,22 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ---
 
-## `v0.7.1` 주요 변경 사항
+## `v0.7.2` 주요 변경 사항
 
-- **Gemma 4 SigLIP 비전 인코더, Q4/K8V4 FWHT 및 엔진 완성도 강화**:
-  - 27레이어 **Gemma 4 SigLIP 비전 인코더**(CPU + CUDA), 양방향 SWA 다중 이미지 어텐션 스팬, SSRF 방어 원격 `http(s)://` 이미지 로드(DNS 사전 해석 + 홉별 리다이렉트 검증), 256-pt 정규화 FWHT(`Q4` K+V / `K8V4` V), 동적 SMEM 라우터 Top-K(`<= 8192`), 다중 슬롯 DFlash 배칭 + 스냅샷/복원, GPU P2P AllReduce, `KvTier::Ram`(`--kv-ram`), `embed()`, `sleep()`/`wake()` 추가.
-- **Mistral 5 범용 양자화 및 통합 3-상태 `--kv-ram`**:
-  - Mistral 5 범용 GGML 양자화 디스패치, `KvTier::Ram`, `embed()`, `sleep()`/`wake()`, `plain_idx` 프리필 청킹과 Qwen 4 `GpuBackend::embed()`·DFlash2 부분 배치 수정을 적용하고, 3개 엔진 공통 4-상태 `KvRamPolicy`(`--kv-ram[=auto|on|off]` / `VX_KV_RAM`)로 다중 요청 KV 용량을 보존하도록 통일.
-- **OpenAI API 완성도, 런타임 LoRA 핫로드 & HTTP 서버 하드닝**:
-  - `POST /v1/embeddings`(float/base64 + Matryoshka `dimensions`), `GET /slots`, `GET /props`, 확장 `POST /tokenize`, Prometheus TTFT/ITL 히스토그램(`GET /metrics`), `n=1..16` 다중 후보 및 다중 `prompt` 배열, 런타임 LoRA 핫로드/언로드(`POST /v1/lora`, `vx ctl lora load|unload`, 스케줄러 quiesce 배리어 · 슬립 GPU 검증 · 다중 레플리카 롤백) 구현.
-  - `tool_choice=auto` 지연 `strict:true`, 복합 `tools`+`response_format` 유니온 GBNF, HTTP Keep-Alive, 200 ms 스트림 단절 감지, 관리자 예약 스레드 2개 + HTTP 503 과부하 방어, 프리필 도중 취소, 기아 방지 HoL 스킵 추가.
-- **CLI 및 토크나이저 사용성 개선**:
-  - 폴백 프리토크나이저 및 채팅 템플릿, `vx chat` Ctrl-C 턴 중단 + 멀티라인(`/ml`, `\`), `vx run`/`vx prefill` `.json` 프롬프트 로드, `vx bench` `_c16.json` 자동 동시성 지원.
+- **네이티브 Mistral 5 / NemoChonk Pixtral 비전 인코더 (CPU + 1레이어 CUDA 스트리밍)**:
+  - 30레이어 Pixtral ViT(`VisionArch::Mistral5`), 인접 쌍 2D 축 RoPE, `Mistral3PatchMerger`, `vision_language_adapter`를 내장 FITQ 1.0 및 단독 GGUF `mmproj` 양쪽에서 지원하며, Tekken `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` 서빙과 상주 VRAM `0 B` 스트리밍을 제공합니다.
+  - 불변 참조 카운트 `VisionWeights`로 동시 이미지 인코딩·절전(`sleep()`) 경쟁을 원천 차단하고, FITQ companion SHA-256 검증, `--vision-max-tokens` 엄격 상한, `/v1/models/swap` 및 3개 백엔드 공통 `mmproj` 사전 호환성 검사를 통합했습니다.
+- **비전 RAM·VRAM·디스크 절감 및 무손실 FITQ 비전 스트리퍼**:
+  - 기본 지연 로딩(`VX_VISION_LAZY=1` → 텍스트 전용 서빙 시 RAM/VRAM `0 B`), 경량 `--vision-quant int8`(`-52%` RAM) / `q4`(`-72%` RAM) / `fp16`(`exact`/`lossless` 강제), 통합 `--no-vision` / `VX_MMPROJ=off`, 트랜잭션 롤백·무결성 검증 지원 [`scripts/fitq_strip_vision.py`](scripts/fitq_strip_vision.py)(`~1.56~1.70 GB` 무손실 디스크 절감) 추가.
+- **REAP 및 무손실 프루닝 Mistral 5 MoE 지원**:
+  - REAP 및 데드뉴런 프루닝 NemoChonk 모델을 위해 가변 전문가 수(`E in [1..512]`, 독립 `mtp_E`)와 레이어별 128-정렬 가변 `exp_ff`(`1792..7168`)를 지원합니다.
 
 <details>
-<summary><b>이전 릴리스 주요 성과 (<code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+<summary><b>이전 릴리스 주요 성과 (<code>v0.7.1</code> · <code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+
+### `v0.7.1` — 프로덕션 완성도 강화 (Gemma 4 SigLIP 비전·Q4 FWHT, Mistral 5 범용 양자화, 임베딩, `n=1..16`, 런타임 LoRA 핫로드 & HTTP 하드닝)
+- **Gemma 4 SigLIP 비전·Q4/K8V4 FWHT & 엔진 완성도**: 27레이어 Gemma 4 SigLIP 비전(CPU+CUDA), 양방향 SWA 다중 이미지, SSRF 방어 원격 이미지, 256-pt FWHT(`Q4`/`K8V4`), 다중 슬롯 DFlash + 스냅샷/복원, `KvTier::Ram`, `embed()`, `sleep()`/`wake()` 추가.
+- **Mistral 5·Qwen 4 & OpenAI/HTTP 완성도**: Mistral 5 범용 GGML 양자화, 통합 4-상태 `KvRamPolicy`, `POST /v1/embeddings`, `GET /slots`, `GET /props`, Prometheus 히스토그램, `n=1..16` 다중 후보, 런타임 LoRA 핫로드/언로드(`POST /v1/lora`), HTTP Keep-Alive, 폴백 토크나이저/템플릿 추가.
 
 ### `v0.7.0` — 네이티브 Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, 포터블 Linux 릴리스 & 고속 `mmap`/RQ-Cache 기동
 - `general.architecture == "gemma4"` 전용 `sm_80`/`sm_86` 네이티브 CUDA 엔진(`25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE`, `128E/8A` MoE + 병렬 GeGLU FFN, 30종+ GGML 양자화, 7종 KV, 3-Tier 오프로드, PCIe `TP+EP`) 및 네이티브 `z-lab/gemma-4-26B-A4B-it-DFlash`(`B=16`), SentencePiece-BPE, `<|channel>thought`, `<|tool_call>` 지원.

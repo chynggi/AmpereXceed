@@ -9,8 +9,8 @@
   computes its SHA-256 digest, and optionally uploads both files to a GitHub Release via `gh`.
 
 .EXAMPLE
-  .\scripts\package_windows_release.ps1 -Tag v0.7.1 -BuildDir D:\build-sm86
-  .\scripts\package_windows_release.ps1 -Tag v0.7.1 -BuildDir D:\build-ampere -ArchLabel sm80-sm86 -Upload
+  .\scripts\package_windows_release.ps1 -Tag v0.7.2 -BuildDir D:\build-sm86
+  .\scripts\package_windows_release.ps1 -Tag v0.7.2 -BuildDir D:\build-ampere -ArchLabel sm80-sm86 -Upload
 #>
 [CmdletBinding()]
 param(

@@ -4,6 +4,22 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.7.2] - 2026-12-22
+
+### Native Mistral 5 / NemoChonk Pixtral Vision, Vision Memory/Disk Savings (`Int8Row`/`Q4_0`/Lazy/Stripper) & REAP / Pruned MoE Support (PR #49)
+- **Native Mistral 5 / NemoChonk Pixtral Vision (`src/vision/*`, `src/mistral5/*`, `src/serve/*`)**:
+  - Implemented the 30-layer Pixtral Vision Encoder (`VisionArch::Mistral5`, CPU + 1-layer CUDA streaming with `0 B` persistent VRAM) with exact adjacent-pair `(2*i, 2*i+1)` 2D axial RoPE, `Mistral3PatchMerger`, and `vision_language_adapter` supporting both embedded FITQ 1.0 `.fitq` vision tensors and standalone Pixtral/Mistral 3 GGUF `mmproj`.
+  - Added Tekken `[IMG]` / `[IMG_BREAK]` / `[IMG_END]` row-broken multimodal tokenization (`VisionSpan::embed_offset`), strict `--vision-max-tokens` grid budget enforcement, and pre-flight `validate_mmproj_compatibility` + unified `is_mmproj_compat_fatal` guards across `/v1/models/swap` and Qwen 4 / Gemma 4 / Mistral 5 backends.
+  - Added immutable ref-counted `VisionWeights` snapshots so concurrent `sleep()` / `unload_weights()` never races with in-flight image encoding, and FITQ companion `verify_used_source_file()` integrity checks in `parse_vision_config()`.
+- **Vision RAM / VRAM / Disk Savings (`scripts/fitq_strip_vision.py`, `src/vision/*`, `src/plan/vram_plan_cli.h`)**:
+  - Added lazy on-demand FITQ vision loading (`VX_VISION_LAZY=1` default → `0 B` RAM/VRAM on text-only serving), compact `--vision-quant int8` (`-52%` RAM, default on FITQ) / `q4` (`-72%` RAM) / `fp16` (enforced in `--mode exact|lossless`), `unload_weights()` on `sleep()`, and unified `--no-vision` / `VX_MMPROJ=off` across all 3 engines.
+  - Added `scripts/fitq_strip_vision.py` to losslessly strip `role=="vision"` tensors from FITQ 1.0 containers (`~1.56 GiB` saved on Nano-95B / `~1.70 GB` on Flash-422B) with full per-tensor SHA-256 verification, transactional two-phase companion commit with backup-preserving rollback, exclusive output-dir locking, and stale runtime companion guards.
+- **REAP & Dead-Neuron Pruned MoE Support (`src/model/mistral5.cpp`, `src/mistral5/mistral5_engine.{h,cu}`)**:
+  - Generalized Mistral 5 MoE expert counts (`E in [1..512]` with independent `mtp_E`) and per-layer 128-aligned heterogeneous `exp_ff` (`1792..7168`) for lossless dead-neuron width-pruned models (e.g., `NemoChonk-Flash-422B` pruned `435.47B → 372.01B`).
+- **Verification**: Windows MSVC 17.14 + CUDA 13.5 `sm_86` (`-DVX_WERROR=ON`) 0 warnings/0 errors, `CTest` **14/14 PASS**, RTX 3060 `vx gpu-kcheck --synthetic` **0 failures**, real RTX 3060 `NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw` live Pixtral serving (`int8` / `q4` / `--no-vision`), `fitq_strip_vision.py` **11/11 PASS**, Linux x86_64 WERROR CI PASS, and Codex PR Review Gate (`gpt-6.3-astra`, `max`) **`# READY TO MERGE` (P0=0, P1=0)**.
+
+---
+
 ## [0.7.1] - 2026-12-22
 
 ### Production Completeness & Hardening: Gemma 4 SigLIP Vision & Q4 FWHT, Mistral 5 Universal Quants, Embeddings, Multi-Choice (`n=1..16`), HTTP Keep-Alive & Runtime LoRA Hot-Load (PR #48)

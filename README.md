@@ -14,7 +14,7 @@
 **AmpereXceed** is a standalone C++20/CUDA inference engine specialized for **NVIDIA Ampere (`sm_80` + `sm_86`)** — **A100 40/80 GB**, **Fully-Unlocked CMP 170HX 64/80 GB**, and **RTX 30-Series / A40 / A6000**.
 It runs **`qwen4exp`** MoE models (**Qwen3.8-Flash-Next 125.7B**, **Qwen4-35B-A3B**), **`mistral5`** (**NemoChonk-Nano-95B-A7B-Preview**), and **`gemma4`** (**Gemma 4 26B-A4B MoE**) with native **FITQ-128** & **FITQ 1.0 (`.fitq`)** + standard GGUF kernels, **DFlash / DFlash2 / DMTP / Native MTP** speculative decoding, **AVX2 / zero-copy `mmap` CPU offloading**, `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
 
-**Jump to:** [Quick Start](#quick-start) · [What's New](#whats-new-in-v071) · [Benchmarks](#verified-hardware-benchmarks) · [Optimal Multi-GPU Setup](#optimal-setup-guide-multi-gpu-tpep--dflash2--dmtp) · [Hardware Targets](#scope--hardware-targets) · [Docs](#documentation-map)
+**Jump to:** [Quick Start](#quick-start) · [What's New](#whats-new-in-v072) · [Benchmarks](#verified-hardware-benchmarks) · [Optimal Multi-GPU Setup](#optimal-setup-guide-multi-gpu-tpep--dflash2--dmtp) · [Hardware Targets](#scope--hardware-targets) · [Docs](#documentation-map)
 
 ---
 
@@ -105,20 +105,22 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ---
 
-## What's New in `v0.7.1`
+## What's New in `v0.7.2`
 
-- **Gemma 4 SigLIP Vision, Q4/K8V4 FWHT & Engine Completeness**:
-  - Added the 27-layer **Gemma 4 SigLIP Vision Encoder** (CPU + CUDA), bidirectional SWA multi-image attention spans, SSRF-safe remote `http(s)://` image fetching (DNS pre-resolution + hop-by-hop redirect validation), 256-pt normalized FWHT (`Q4` K+V & `K8V4` V), dynamic-SMEM router Top-K (`<= 8192`), multi-slot DFlash batching + snapshot/restore, GPU P2P AllReduce, `KvTier::Ram` (`--kv-ram`), `embed()`, and `sleep()`/`wake()`.
-- **Mistral 5 Universal Quants & Unified Tri-State `--kv-ram`**:
-  - Added universal GGML quant dispatch, `KvTier::Ram`, `embed()`, `sleep()`/`wake()`, and `plain_idx` prefill chunking in Mistral 5, plus Qwen 4 `GpuBackend::embed()`, DFlash2 partial-batch fixes, and a unified 4-state `KvRamPolicy` (`--kv-ram[=auto|on|off]` / `VX_KV_RAM`) preserving multi-request KV capacity across all 3 engines.
-- **OpenAI API Completeness, Runtime LoRA Hot-Load & HTTP Hardening**:
-  - Added `POST /v1/embeddings` (float/base64 + Matryoshka `dimensions`), `GET /slots`, `GET /props`, enhanced `POST /tokenize`, Prometheus TTFT/ITL histograms (`GET /metrics`), `n=1..16` multi-choice & multi-item `prompt` arrays, and runtime LoRA hot-load/hot-unload (`POST /v1/lora`, `vx ctl lora load|unload`) with quiesce barrier, sleeping-GPU wake-verify, and fault-aware multi-replica rollback.
-  - Added lazy `strict:true` under `tool_choice=auto`, composite `tools` + `response_format` union GBNF, HTTP Keep-Alive, 200 ms stream disconnect detection, 2 reserved admin threads + HTTP 503 overload guard, mid-prefill cancel, and starvation-free HoL skip.
-- **CLI & Tokenizer Ergonomics**:
-  - Added fallback pre-tokenizers & chat templates, `vx chat` Ctrl-C turn interrupt + multi-line (`/ml`, `\`), `.json` prompt loading in `vx run`/`vx prefill`, and `_c16.json` auto-concurrency in `vx bench`.
+- **Native Mistral 5 / NemoChonk Pixtral Vision (CPU + 1-Layer CUDA Streaming)**:
+  - Full 30-layer Pixtral ViT (`VisionArch::Mistral5`) with exact adjacent-pair 2D axial RoPE, `Mistral3PatchMerger`, `vision_language_adapter`, embedded FITQ 1.0 & standalone GGUF `mmproj` support, Tekken `[IMG]`/`[IMG_BREAK]`/`[IMG_END]` serving, and `0 B` persistent VRAM.
+  - Immutable ref-counted `VisionWeights` for safe concurrent `encode` + `sleep()`, FITQ companion SHA-256 verification, strict `--vision-max-tokens` grid budgets, and unified `/v1/models/swap` pre-flight `mmproj` compatibility checks across Qwen 4, Gemma 4, and Mistral 5.
+- **Vision Memory / VRAM / Disk Savings & Lossless FITQ Vision Stripper**:
+  - Default lazy FITQ loading (`VX_VISION_LAZY=1` → `0 B` RAM/VRAM for text-only), compact `--vision-quant int8` (`-52%` RAM) / `q4` (`-72%` RAM) / `fp16` (`--mode exact|lossless`), unified `--no-vision` / `VX_MMPROJ=off`, and transactional [`scripts/fitq_strip_vision.py`](scripts/fitq_strip_vision.py) (`~1.56–1.70 GB` lossless disk savings).
+- **REAP & Lossless Pruned Mistral 5 MoE Support**:
+  - Generalized `E in [1..512]` (independent `mtp_E`) and heterogeneous per-layer 128-aligned `exp_ff` (`1792..7168`) for REAP and dead-neuron width-pruned NemoChonk models.
 
 <details>
-<summary><b>Previous Release Highlights (<code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+<summary><b>Previous Release Highlights (<code>v0.7.1</code> · <code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+
+### `v0.7.1` — Production Completeness (Gemma 4 SigLIP Vision & Q4 FWHT, Mistral 5 Universal Quants, Embeddings, `n=1..16`, Runtime LoRA Hot-Load & HTTP Hardening)
+- **Gemma 4 SigLIP Vision, Q4/K8V4 FWHT & Engine Completeness**: 27-layer Gemma 4 SigLIP Vision Encoder (CPU + CUDA), bidirectional SWA multi-image attention, SSRF-safe remote `http(s)://` image fetching, 256-pt FWHT (`Q4`/`K8V4`), multi-slot DFlash + snapshot/restore, `KvTier::Ram`, `embed()`, and `sleep()`/`wake()`.
+- **Mistral 5, Qwen 4 & OpenAI/HTTP Completeness**: Mistral 5 universal GGML quants, unified 4-state `KvRamPolicy`, `POST /v1/embeddings`, `GET /slots`, `GET /props`, Prometheus histograms, `n=1..16` multi-choice, runtime LoRA hot-load/unload (`POST /v1/lora`), HTTP Keep-Alive, and fallback tokenizers/templates.
 
 ### `v0.7.0` — Native Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, Portable Linux Releases & Fast `mmap`/RQ-Cache Load
 - Full `sm_80`/`sm_86` native CUDA engine for `general.architecture == "gemma4"` (`25` SWA `hd=256, win=1024` + `5` Global `hd=512, K==V, 25% p-RoPE`, `128E/8A` MoE + parallel GeGLU FFN, 30+ GGML quants, 7 KV modes, 3-tier offload, PCIe `TP+EP`) with native `z-lab/gemma-4-26B-A4B-it-DFlash` (`B=16`) drafter, SentencePiece-BPE tokenizer, `<|channel>thought` reasoning, and `<|tool_call>` tool calling.
