@@ -4,6 +4,28 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.7.1] - 2026-12-22
+
+### Production Completeness & Hardening: Gemma 4 SigLIP Vision & Q4 FWHT, Mistral 5 Universal Quants, Embeddings, Multi-Choice (`n=1..16`), HTTP Keep-Alive & Runtime LoRA Hot-Load (PR #48)
+- **Gemma 4 Engine, DFlash & SigLIP Vision (`src/gemma4/*`, `src/vision/*`)**:
+  - Added 256-pt normalized FWHT (`g4_fwht256_inplace`) for `Q4` (K+V) and `K8V4` (V), `(K % Fmt<T>::BE)` alignment guards, bidirectional SWA multi-image attention spans (`vision_spans` / `img_bidir_end_opt`), dynamic-SMEM router Top-K (`n_exp <= 8192`), persistent `tmp_up_scratch`, multi-slot DFlash batching + `snapshot_slot()`/`restore_slot()`, `KvTier::Ram` (`--kv-ram` / `VX_KV_RAM`), GPU P2P AllReduce, `embed()`, `sleep()`/`wake()`, and mid-prefill `cancel_fn`.
+  - Implemented the 27-layer Gemma 4 SigLIP Vision Encoder (CPU + CUDA) and SSRF-safe remote `http(s)://` image fetching (`RemoteImagePolicy`, `is_ssrf_blocked_ip`, DNS pre-resolution, and hop-by-hop redirect validation).
+- **Mistral 5, Qwen 4 & Speculative Decoding (`src/mistral5/*`, `src/gpu/*`, `src/prefill/pf_engine.cuh`, `src/spec/*`, `src/core/kv_mode.h`)**:
+  - Added Mistral 5 universal GGML quant dispatch, `KvTier::Ram`, `embed()`, `sleep()`/`wake()`, and `plain_idx` prefill chunking.
+  - Fixed main DFlash2 partial-batch handling, `dsampler.h` guard, `pf_engine.cuh` chunk edge, and `SpecEngine::step_certain(..., out_hidden)` for `GpuBackend::embed()`.
+  - Unified tri-state `--kv-ram[=auto|on|off]` / `VX_KV_RAM` parsing into a 4-state `KvRamPolicy` across Qwen 4, Mistral 5, and Gemma 4, preserving multi-request KV pool capacity under `--kv-ram`.
+- **OpenAI / HTTP Server, Scheduler & Runtime LoRA (`src/serve/*`)**:
+  - Added `POST /v1/embeddings` (float + base64 + Matryoshka `dimensions` + 501 fallback), `GET /slots`, `GET /props`, enhanced `POST /tokenize` (`add_special`, `with_pieces`), and Prometheus TTFT/ITL histograms + `vx_model_info` in `GET /metrics`.
+  - Added `n = 1..16` multi-choice generation on `/v1/chat/completions` & `/v1/completions` and multi-item `prompt` arrays on `/v1/completions` (streaming & non-streaming).
+  - Added runtime LoRA hot-load/hot-unload (`POST /v1/lora` `action: load|unload`, `vx ctl lora load|unload`) with path-policy containment, scheduler quiesce barrier, sleeping-GPU wake-verify/resleep, and fault-aware multi-replica rollback.
+  - Added lazy `strict:true` under `tool_choice=auto` for Qwen 4 & Gemma 4, composite `tools` + `response_format` union GBNF, nested `object`/`array` Qwen parameter schemas, Gemma 4 `g4str` `'<'` handling, `ApiSink` stop-sequence logprobs tail trimming, and `/v1/completions` `echo: true` prompt logprobs offsets.
+  - Added HTTP Keep-Alive timeouts/max-count, 200 ms streaming disconnect detection, 2 reserved admin threads + HTTP 503 `server_busy` overload guard, mid-prefill cancel callback, starvation-free HoL skip, and first-arrival prefill chunking.
+- **CLI & Tokenizer Ergonomics (`src/cli/*`, `src/serve/tokenizer.*`, `src/serve/ollama.cpp`)**:
+  - Added fallback pre-tokenizers (`qwen2`, `default`, empty), shared fallback chat templates when GGUF omits `tokenizer.chat_template`, `vx chat` Ctrl-C turn interrupt & multi-line (`/ml`, trailing `\`), `vx run`/`vx prefill` `.json` prompt loading, `vx bench` `_c16.json` auto-concurrency, and synced `/api/version` to `0.7.1`.
+- **Verification**: Windows MSVC 17.14.45 + CUDA 13.5 (`sm_86`, `-DVX_WERROR=ON`) 65/65 targets 0 warnings/0 errors, `CTest` **14/14 PASS** (`PASS 62` + `test_v080_codex_r1_regressions`), RTX 3060 `vx gpu-kcheck --synthetic` (`0 failure(s)` across Qwen 4, Mistral 5 & Gemma 4), Linux x86_64 Host CI PASS, and Codex PR Review Gate (`gpt-6.3-astra`, `max`, 3 rounds) **`# READY TO MERGE` (P0=0, P1=0)**.
+
+---
+
 ## [0.7.0] - 2026-12-21
 
 ### Native Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, Ubuntu 22.04 Portable Releases & Docker, 8–12 GB Consumer OOB Defaults, & Fast 1×-RAM Startup (`VX_RQ_CACHE` / `VX_MMAP_OFFLOAD`) (PR #47)
