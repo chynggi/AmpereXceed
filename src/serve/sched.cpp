@@ -3033,12 +3033,18 @@ bool Scheduler::tick() {
       items[0].slot = r.slot;
       items[0].tokens.assign(r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed), r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed + chunk));
       if (!r.g.vision_spans.empty()) {
+        const size_t ch_beg = r.fed;
+        const size_t ch_end = r.fed + chunk;
         for (const auto& sp : r.g.vision_spans) {
           const size_t sp_beg = static_cast<size_t>(sp.token_offset);
           const size_t sp_end = sp_beg + static_cast<size_t>(sp.n_tokens);
-          if (sp_beg >= r.fed && sp_end <= r.fed + chunk) {
+          const size_t ov_beg = std::max(sp_beg, ch_beg);
+          const size_t ov_end = std::min(sp_end, ch_end);
+          if (ov_beg < ov_end) {
             vision::VisionSpan rel = sp;
-            rel.token_offset = static_cast<int32_t>(sp_beg - r.fed);
+            rel.token_offset = static_cast<int32_t>(ov_beg - ch_beg);
+            rel.n_tokens = static_cast<int32_t>(ov_end - ov_beg);
+            rel.embed_offset += static_cast<int32_t>(ov_beg - sp_beg);
             items[0].vision_spans.push_back(std::move(rel));
           }
         }

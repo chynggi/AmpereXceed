@@ -103,6 +103,28 @@ Gemma4PatchBatch preprocess_gemma4_image(const RgbImage& img,
                                          int pooling_kernel_size = 3,
                                          int max_soft_tokens = 280);
 
+// ---- Mistral 5 / NemoChonk Pixtral Vision Preprocessing ----
+struct PixtralPatchBatch {
+  int grid_h = 0;            // unmerged patch rows (multiple of spatial_merge_size)
+  int grid_w = 0;            // unmerged patch cols (multiple of spatial_merge_size)
+  int patch_size = 14;
+  int merge_size = 2;
+  int num_patches = 0;       // grid_h * grid_w
+  int num_merged_tokens = 0; // (grid_h / merge_size) * (grid_w / merge_size)
+  int patch_dim = 588;       // 3 * patch_size * patch_size
+  // Row-major [grid_h * grid_w, patch_dim] laid out [c][ky][kx] matching `vision_encoder.patch_conv.weight`.
+  std::vector<float> patches;
+};
+
+// Exact Pixtral / Mistral3 / NemoChonk resize + CLIP normalization + row-major [c][ky][kx] patch extraction.
+PixtralPatchBatch preprocess_pixtral_image(const RgbImage& img,
+                                           int patch_size = 14,
+                                           int spatial_merge_size = 2,
+                                           int longest_edge = 1540,
+                                           int64_t max_pixels = 0,
+                                           const float mean[3] = nullptr,
+                                           const float stdv[3] = nullptr);
+
 // Lowercase hex SHA-256 of raw image bytes (self-contained so vxhost has no dependency on vxserve).
 std::string sha256_hex_bytes(const uint8_t* data, size_t len);
 

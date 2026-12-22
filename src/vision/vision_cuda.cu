@@ -277,7 +277,73 @@ __global__ void vis_add_bias_res_kernel(float* __restrict__ dst_res,
   const int c = blockIdx.y * blockDim.x + threadIdx.x;
   if (r < N && c < H) {
     const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(H) + static_cast<size_t>(c);
-    dst_res[idx] += proj[idx] + bias[c];
+    dst_res[idx] += proj[idx] + (bias ? bias[c] : 0.0f);
+  }
+}
+
+// On-the-fly GPU dequantization kernels for compact Int8Row (-52% RAM/H2D) and Q4_0 (-72% RAM/H2D) vision weights.
+__global__ void vis_dequant_int8row_to_f16_kernel(const uint8_t* __restrict__ q,
+                                                  const float* __restrict__ s_row,
+                                                  __half* __restrict__ out_f16,
+                                                  int M, int K) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t total = static_cast<size_t>(M) * static_cast<size_t>(K);
+  if (idx >= total) return;
+  const int r = static_cast<int>(idx / static_cast<size_t>(K));
+  const float w = s_row[r] * (static_cast<float>(q[idx]) - 128.0f);
+  out_f16[idx] = __float2half_rn(w);
+}
+
+__global__ void vis_dequant_q4_0_to_f16_kernel(const uint8_t* __restrict__ q4,
+                                               __half* __restrict__ out_f16,
+                                               size_t n_blocks) {
+  const size_t blk = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (blk >= n_blocks) return;
+  const uint8_t* p = q4 + blk * 18u;
+  uint16_t d_bits = static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+  const float d = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+  __half* dst = out_f16 + blk * 32u;
+  for (int i = 0; i < 16; ++i) {
+    const uint8_t b = p[2 + i];
+    const float v0 = (static_cast<float>(b & 0x0Fu) - 8.0f) * d;
+    const float v1 = (static_cast<float>(b >> 4) - 8.0f) * d;
+    dst[i] = __float2half_rn(v0);
+    dst[16 + i] = __float2half_rn(v1);
+  }
+}
+
+// Mistral 5 Pixtral SwiGLU: in [N, 2*FF] ([w1(gate)[0..FF), w3(up)[FF..2*FF)]) -> out_f16 [N, FF]
+__global__ void vis_swiglu_to_f16_kernel(const float* __restrict__ in,
+                                         __half* __restrict__ out_f16,
+                                         int N, int FF) {
+  const int r = blockIdx.x;
+  const int c = blockIdx.y * blockDim.x + threadIdx.x;
+  if (r >= N || c >= FF) return;
+  const float g = in[static_cast<size_t>(r) * static_cast<size_t>(2 * FF) + static_cast<size_t>(c)];
+  const float u = in[static_cast<size_t>(r) * static_cast<size_t>(2 * FF) + static_cast<size_t>(FF + c)];
+  const float silu = g / (1.0f + expf(-g));
+  out_f16[static_cast<size_t>(r) * static_cast<size_t>(FF) + static_cast<size_t>(c)] = __float2half_rn(silu * u);
+}
+
+// Exact Mistral3PatchMerger F.unfold channel-major gather:
+// x [gh * gw, H] -> out_f16 [mh * mw, H * s * s] with idx = c * (s*s) + dy * s + dx.
+__global__ void vis_pixtral_unfold_to_f16_kernel(const float* __restrict__ x,
+                                                 __half* __restrict__ out_f16,
+                                                 int gh, int gw, int s, int H) {
+  const int mh_n = gh / s;
+  const int mw_n = gw / s;
+  const int tok = blockIdx.x;
+  const int c = blockIdx.y * blockDim.x + threadIdx.x;
+  if (tok >= mh_n * mw_n || c >= H) return;
+  const int mh = tok / mw_n;
+  const int mw = tok % mw_n;
+  const int s2 = s * s;
+  __half* dst = out_f16 + static_cast<size_t>(tok) * static_cast<size_t>(H * s2) + static_cast<size_t>(c * s2);
+  for (int dy = 0; dy < s; ++dy) {
+    for (int dx = 0; dx < s; ++dx) {
+      const int p = (mh * s + dy) * gw + (mw * s + dx);
+      dst[dy * s + dx] = __float2half_rn(x[static_cast<size_t>(p) * static_cast<size_t>(H) + static_cast<size_t>(c)]);
+    }
   }
 }
 
@@ -340,7 +406,7 @@ __global__ void vis_bias_gelu_to_f16_kernel(const float* __restrict__ in,
   const int c = blockIdx.y * blockDim.x + threadIdx.x;
   if (r >= N || c >= M) return;
   const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(M) + static_cast<size_t>(c);
-  const float x = in[idx] + bias[c];
+  const float x = in[idx] + (bias ? bias[c] : 0.0f);
   float y = 0.f;
   if (tanh_approx) {
     const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
@@ -351,12 +417,15 @@ __global__ void vis_bias_gelu_to_f16_kernel(const float* __restrict__ in,
   out_f16[idx] = __float2half_rn(y);
 }
 
-// Applies bias + 2D Vision RoPE in-place on contiguous QKV [N, 3*H] (Q=[0..H), K=[H..2H), V=[2H..3H)).
+// Applies optional bias + 2D Vision RoPE in-place on contiguous QKV [N, 3*H] (Q=[0..H), K=[H..2H), V=[2H..3H)).
+// interleaved_pairs=false: half-split NeoX pairs (i, i + DH/2) [Qwen4VL].
+// interleaved_pairs=true:  adjacent complex pairs (2*i, 2*i + 1) [Mistral5 / Pixtral native FITQ & GGUF].
 __global__ void vis_qkv_bias_rope_kernel(float* __restrict__ qkv,
                                          const float* __restrict__ bias,
                                          const float* __restrict__ rope_cos,
                                          const float* __restrict__ rope_sin,
-                                         int N, int H, int NH, int DH) {
+                                         int N, int H, int NH, int DH,
+                                         bool interleaved_pairs) {
   const int p = blockIdx.x;
   const int h = blockIdx.y;
   const int i = threadIdx.x;
@@ -367,17 +436,19 @@ __global__ void vis_qkv_bias_rope_kernel(float* __restrict__ qkv,
   if (i < half) {
     const float c = rope_cos[static_cast<size_t>(p) * static_cast<size_t>(half) + static_cast<size_t>(i)];
     const float s = rope_sin[static_cast<size_t>(p) * static_cast<size_t>(half) + static_cast<size_t>(i)];
-    const float q1 = row[ho + i] + bias[ho + i];
-    const float q2 = row[ho + i + half] + bias[ho + i + half];
-    row[ho + i] = q1 * c - q2 * s;
-    row[ho + i + half] = q2 * c + q1 * s;
+    const int i0 = interleaved_pairs ? (2 * i) : i;
+    const int i1 = interleaved_pairs ? (2 * i + 1) : (i + half);
+    const float q1 = row[ho + i0] + (bias ? bias[ho + i0] : 0.0f);
+    const float q2 = row[ho + i1] + (bias ? bias[ho + i1] : 0.0f);
+    row[ho + i0] = q1 * c - q2 * s;
+    row[ho + i1] = q2 * c + q1 * s;
 
-    const float k1 = row[H + ho + i] + bias[H + ho + i];
-    const float k2 = row[H + ho + i + half] + bias[H + ho + i + half];
-    row[H + ho + i] = k1 * c - k2 * s;
-    row[H + ho + i + half] = k2 * c + k1 * s;
+    const float k1 = row[H + ho + i0] + (bias ? bias[H + ho + i0] : 0.0f);
+    const float k2 = row[H + ho + i1] + (bias ? bias[H + ho + i1] : 0.0f);
+    row[H + ho + i0] = k1 * c - k2 * s;
+    row[H + ho + i1] = k2 * c + k1 * s;
   }
-  if (i < DH) {
+  if (i < DH && bias) {
     row[2 * H + ho + i] += bias[2 * H + ho + i];
   }
 }
@@ -579,28 +650,48 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
   const size_t OD = static_cast<size_t>(req.out_dim);
   const size_t PD = static_cast<size_t>(req.patch_dim);
   const bool is_g4 = (req.vision_arch == VisionArch::Gemma4);
+  const bool is_m5 = (req.vision_arch == VisionArch::Mistral5);
   const size_t rope_w = is_g4 ? static_cast<size_t>(req.d_head) : static_cast<size_t>(req.d_head / 2);
 
-  // Compact aliased scratch workspace (reused across QKV / FFN / Merger to keep VRAM < ~95 MB).
-  const size_t max_wide_f32 = is_g4
-                                  ? std::max({N * 3u * H, N * 2u * FF, NM * OD, N * PD})
-                                  : std::max({N * 3u * H, N * FF, NM * MD, NM * OD, N * PD});
-  const size_t max_in_f16 = is_g4
-                                ? std::max({N * H, N * FF, N * PD, NM * H})
-                                : std::max({N * H, N * FF, N * PD, NM * MD});
-  const size_t max_w_f16 = is_g4
-                               ? std::max({3u * H * H, 2u * FF * H, OD * H, H * PD})
-                               : std::max({3u * H * H, FF * H, MD * MD, OD * MD, H * PD});
-  const size_t max_b_f32 = is_g4
-                               ? std::max<size_t>({H, static_cast<size_t>(req.d_head), OD})
-                               : std::max({3u * H, FF, MD, OD});
+  // Compact aliased scratch workspace (reused across QKV / FFN / Merger; freed immediately after encode -> 0 B persistent VRAM).
+  const size_t max_wide_f32 = is_m5
+                                  ? std::max({N * 3u * H, N * 2u * FF, NM * OD, NM * H, N * PD})
+                                  : (is_g4
+                                         ? std::max({N * 3u * H, N * 2u * FF, NM * OD, N * PD})
+                                         : std::max({N * 3u * H, N * FF, NM * MD, NM * OD, N * PD}));
+  const size_t max_in_f16 = is_m5
+                                ? std::max({N * H, N * FF, N * PD, NM * MD, NM * OD})
+                                : (is_g4
+                                       ? std::max({N * H, N * FF, N * PD, NM * H})
+                                       : std::max({N * H, N * FF, N * PD, NM * MD}));
+  const size_t max_w_f16 = is_m5
+                               ? std::max({3u * H * H, 2u * FF * H, H * MD, OD * H, OD * OD, H * PD})
+                               : (is_g4
+                                      ? std::max({3u * H * H, 2u * FF * H, OD * H, H * PD})
+                                      : std::max({3u * H * H, FF * H, MD * MD, OD * MD, H * PD}));
+  const size_t max_b_f32 = is_m5
+                               ? std::max({3u * H, 2u * FF, OD, H})
+                               : (is_g4
+                                      ? std::max<size_t>({H, static_cast<size_t>(req.d_head), OD})
+                                      : std::max({3u * H, FF, MD, OD}));
+  const size_t max_w_q_bytes = (is_m5 && req.weight_quant == VisionWeightQuant::Int8Row)
+                                   ? max_w_f16
+                                   : ((is_m5 && req.weight_quant == VisionWeightQuant::Q4_0)
+                                          ? ((max_w_f16 + 31u) / 32u) * 18u
+                                          : 0u);
+  const size_t max_w_s_elems = (is_m5 && req.weight_quant == VisionWeightQuant::Int8Row)
+                                   ? std::max({3u * H, 2u * FF, OD, H})
+                                   : 0u;
 
-  DevBuf d_x, d_aux, d_wide_f32, d_in_f16, d_w_f16, d_b_f32, d_ln_w, d_ln_b, d_cos, d_sin;
-  if (!d_x.alloc(N * H * sizeof(float)) ||
-      !d_aux.alloc(std::max(N * H, NM * OD) * sizeof(float)) ||
+  DevBuf d_x, d_aux, d_wide_f32, d_in_f16, d_w_f16, d_w_q, d_w_s, d_b_f32, d_ln_w, d_ln_b, d_cos, d_sin;
+  const size_t x_aux_elems = std::max(N * H, NM * OD);
+  if (!d_x.alloc(x_aux_elems * sizeof(float)) ||
+      !d_aux.alloc(x_aux_elems * sizeof(float)) ||
       !d_wide_f32.alloc(max_wide_f32 * sizeof(float)) ||
       !d_in_f16.alloc(max_in_f16 * sizeof(__half)) ||
       !d_w_f16.alloc(max_w_f16 * sizeof(__half)) ||
+      !d_w_q.alloc(max_w_q_bytes) ||
+      !d_w_s.alloc(max_w_s_elems * sizeof(float)) ||
       !d_b_f32.alloc(max_b_f32 * sizeof(float)) ||
       !d_ln_w.alloc(H * sizeof(float)) ||
       !d_ln_b.alloc(H * sizeof(float)) ||
@@ -613,17 +704,46 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
     return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st) == cudaSuccess;
   };
 
+  auto load_w_to_f16 = [&](VisionWeightQuant wq, const uint16_t* w_f16, const uint8_t* w_q, const float* w_s,
+                           int M, int K, const char* tag) -> bool {
+    const size_t n_el = static_cast<size_t>(M) * static_cast<size_t>(K);
+    if (wq == VisionWeightQuant::FP16) {
+      if (!w_f16 || !h2d(d_w_f16.ptr, w_f16, n_el * sizeof(uint16_t))) {
+        return fail_msg(std::string("cudaMemcpyAsync FP16 weight failed: ") + tag);
+      }
+      return true;
+    }
+    if (wq == VisionWeightQuant::Int8Row) {
+      if (!w_q || !w_s || !h2d(d_w_q.ptr, w_q, n_el) || !h2d(d_w_s.ptr, w_s, static_cast<size_t>(M) * sizeof(float))) {
+        return fail_msg(std::string("cudaMemcpyAsync Int8Row weight failed: ") + tag);
+      }
+      vis_dequant_int8row_to_f16_kernel<<<static_cast<unsigned>((n_el + 255u) / 256u), 256, 0, st>>>(
+          d_w_q.as<uint8_t>(), d_w_s.as<float>(), d_w_f16.as<__half>(), M, K);
+      return true;
+    }
+    if (wq == VisionWeightQuant::Q4_0) {
+      const size_t n_blks = n_el / 32u;
+      if (!w_q || (n_el & 31u) != 0 || !h2d(d_w_q.ptr, w_q, n_blks * 18u)) {
+        return fail_msg(std::string("cudaMemcpyAsync Q4_0 weight failed: ") + tag);
+      }
+      vis_dequant_q4_0_to_f16_kernel<<<static_cast<unsigned>((n_blks + 255u) / 256u), 256, 0, st>>>(
+          d_w_q.as<uint8_t>(), d_w_f16.as<__half>(), n_blks);
+      return true;
+    }
+    return fail_msg("unsupported VisionWeightQuant");
+  };
+
   // Upload RoPE tables once
   if (!h2d(d_cos.ptr, req.rope_cos, N * rope_w * sizeof(float)) ||
       !h2d(d_sin.ptr, req.rope_sin, N * rope_w * sizeof(float))) {
     return fail_msg("cudaMemcpyAsync RoPE failed");
   }
 
-  // 1) Patch embedding: patches[N, PD] (FP32->FP16) @ patch_w[H, PD]^T + opt patch_b + pos_emb -> d_x[N, H]
+  // 1) Patch embedding: patches[N, PD] (FP32->FP16) @ patch_w[H, PD]^T (+ opt patch_b + opt pos_emb) -> d_x[N, H]
   if (!h2d(d_wide_f32.ptr, req.patches, N * PD * sizeof(float)) ||
       !h2d(d_w_f16.ptr, req.patch_w, H * PD * sizeof(uint16_t)) ||
       (req.patch_b && !h2d(d_b_f32.ptr, req.patch_b, H * sizeof(float))) ||
-      !h2d(d_aux.ptr, req.pos_emb, N * H * sizeof(float))) {
+      (req.pos_emb && !h2d(d_aux.ptr, req.pos_emb, N * H * sizeof(float)))) {
     return fail_msg("cudaMemcpyAsync patch_embed failed");
   }
   {
@@ -632,13 +752,153 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
         d_wide_f32.as<float>(), d_in_f16.as<__half>(), n_el);
     launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_x.as<float>(),
                 req.n_patches, req.hidden, req.patch_dim);
-    dim3 grd(static_cast<unsigned>(req.n_patches), static_cast<unsigned>((req.hidden + 255) / 256));
-    vis_add_bias_pos_kernel<<<grd, 256, 0, st>>>(
-        d_x.as<float>(), req.patch_b ? d_b_f32.as<float>() : nullptr, d_aux.as<float>(), req.n_patches, req.hidden);
+    if (req.pos_emb) {
+      dim3 grd(static_cast<unsigned>(req.n_patches), static_cast<unsigned>((req.hidden + 255) / 256));
+      vis_add_bias_pos_kernel<<<grd, 256, 0, st>>>(
+          d_x.as<float>(), req.patch_b ? d_b_f32.as<float>() : nullptr, d_aux.as<float>(), req.n_patches, req.hidden);
+    } else if (req.patch_b) {
+      dim3 grd(static_cast<unsigned>(req.n_patches), static_cast<unsigned>((req.hidden + 255) / 256));
+      vis_add_bias_kernel<<<grd, 256, 0, st>>>(d_x.as<float>(), d_b_f32.as<float>(), req.n_patches, req.hidden);
+    }
   }
 
   constexpr int kTileK = 16;
   const size_t attn_smem = static_cast<size_t>(2 * kTileK * req.d_head) * sizeof(float);
+
+  if (is_m5) {
+    // 2) Mistral 5 / NemoChonk 30L Pixtral ViT:
+    //    ln_pre (RMSNorm) -> 30x [RMSNorm + QKV + 2D Pixtral RoPE + BiDir Attn(1/sqrt(DH)) + Wo + RMSNorm + SwiGLU(w1,w3,w2)]
+    //    -> pre_mm_projector_norm (RMSNorm) -> Mistral3PatchMerger (F.unfold + merging_layer)
+    //    -> vision_language_adapter (w_in -> GELU -> w_out).
+    if (req.pre_ln_w) {
+      if (!h2d(d_ln_w.ptr, req.pre_ln_w, H * sizeof(float))) return fail_msg("cudaMemcpyAsync m5 ln_pre failed");
+      vis_rmsnorm_kernel<<<req.n_patches, 256, 0, st>>>(
+          d_x.as<float>(), d_ln_w.as<float>(), req.n_patches, req.hidden, req.ln_eps, nullptr, d_aux.as<float>());
+      std::swap(d_x.ptr, d_aux.ptr);
+    }
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(req.d_head));
+    const int rope_thr = std::min(256, ((req.d_head + 31) / 32) * 32);
+
+    for (int l = 0; l < req.n_layer; ++l) {
+      const auto& lw = req.layers[l];
+      const VisionWeightQuant lwq = lw.weight_quant;
+      if (!h2d(d_ln_w.ptr, lw.ln1_w.data(), H * sizeof(float))) return fail_msg("cudaMemcpyAsync m5 attn_norm failed");
+      vis_rmsnorm_kernel<<<req.n_patches, 256, 0, st>>>(
+          d_x.as<float>(), d_ln_w.as<float>(), req.n_patches, req.hidden, req.ln_eps, d_in_f16.as<__half>(), nullptr);
+
+      if (!load_w_to_f16(lwq, lw.qkv_w.empty() ? nullptr : lw.qkv_w.data(),
+                         lw.qkv_q.empty() ? nullptr : lw.qkv_q.data(),
+                         lw.qkv_s.empty() ? nullptr : lw.qkv_s.data(),
+                         3 * req.hidden, req.hidden, "m5 qkv")) {
+        return false;
+      }
+      launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_wide_f32.as<float>(),
+                  req.n_patches, 3 * req.hidden, req.hidden);
+      vis_qkv_bias_rope_kernel<<<dim3(static_cast<unsigned>(req.n_patches), static_cast<unsigned>(req.n_head)), rope_thr, 0, st>>>(
+          d_wide_f32.as<float>(), nullptr, d_cos.as<float>(), d_sin.as<float>(),
+          req.n_patches, req.hidden, req.n_head, req.d_head, /*interleaved_pairs=*/true);
+
+      vis_flash_attn_kernel<kTileK><<<dim3(static_cast<unsigned>((req.n_patches + 3) / 4), static_cast<unsigned>(req.n_head)), 128, attn_smem, st>>>(
+          d_wide_f32.as<float>(), d_aux.as<float>(),
+          req.n_patches, req.hidden, req.n_head, req.d_head, attn_scale);
+      vis_f32_to_f16_kernel<<<static_cast<unsigned>((N * H + 255) / 256), 256, 0, st>>>(
+          d_aux.as<float>(), d_in_f16.as<__half>(), N * H);
+
+      if (!load_w_to_f16(lwq, lw.out_w.empty() ? nullptr : lw.out_w.data(),
+                         lw.out_q.empty() ? nullptr : lw.out_q.data(),
+                         lw.out_s.empty() ? nullptr : lw.out_s.data(),
+                         req.hidden, req.hidden, "m5 wo")) {
+        return false;
+      }
+      launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_aux.as<float>(),
+                  req.n_patches, req.hidden, req.hidden);
+      vis_add_bias_res_kernel<<<dim3(static_cast<unsigned>(req.n_patches), static_cast<unsigned>((req.hidden + 255) / 256)), 256, 0, st>>>(
+          d_x.as<float>(), d_aux.as<float>(), nullptr, req.n_patches, req.hidden);
+
+      if (!h2d(d_ln_w.ptr, lw.ln2_w.data(), H * sizeof(float))) return fail_msg("cudaMemcpyAsync m5 ffn_norm failed");
+      vis_rmsnorm_kernel<<<req.n_patches, 256, 0, st>>>(
+          d_x.as<float>(), d_ln_w.as<float>(), req.n_patches, req.hidden, req.ln_eps, d_in_f16.as<__half>(), nullptr);
+
+      if (!load_w_to_f16(lwq, lw.up_w.empty() ? nullptr : lw.up_w.data(),
+                         lw.up_q.empty() ? nullptr : lw.up_q.data(),
+                         lw.up_s.empty() ? nullptr : lw.up_s.data(),
+                         2 * req.inter, req.hidden, "m5 w1_w3")) {
+        return false;
+      }
+      launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_wide_f32.as<float>(),
+                  req.n_patches, 2 * req.inter, req.hidden);
+      vis_swiglu_to_f16_kernel<<<dim3(static_cast<unsigned>(req.n_patches), static_cast<unsigned>((req.inter + 255) / 256)), 256, 0, st>>>(
+          d_wide_f32.as<float>(), d_in_f16.as<__half>(), req.n_patches, req.inter);
+
+      if (!load_w_to_f16(lwq, lw.dn_w.empty() ? nullptr : lw.dn_w.data(),
+                         lw.dn_q.empty() ? nullptr : lw.dn_q.data(),
+                         lw.dn_s.empty() ? nullptr : lw.dn_s.data(),
+                         req.hidden, req.inter, "m5 w2")) {
+        return false;
+      }
+      launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_aux.as<float>(),
+                  req.n_patches, req.hidden, req.inter);
+      vis_add_bias_res_kernel<<<dim3(static_cast<unsigned>(req.n_patches), static_cast<unsigned>((req.hidden + 255) / 256)), 256, 0, st>>>(
+          d_x.as<float>(), d_aux.as<float>(), nullptr, req.n_patches, req.hidden);
+    }
+
+    // 3) pre_mm_projector_norm (RMSNorm)
+    if (req.post_ln_w) {
+      if (!h2d(d_ln_w.ptr, req.post_ln_w, H * sizeof(float))) return fail_msg("cudaMemcpyAsync m5 pre_mm_norm failed");
+      vis_rmsnorm_kernel<<<req.n_patches, 256, 0, st>>>(
+          d_x.as<float>(), d_ln_w.as<float>(), req.n_patches, req.hidden, req.ln_eps, nullptr, d_aux.as<float>());
+      std::swap(d_x.ptr, d_aux.ptr);
+    }
+
+    // 4) Mistral3PatchMerger: F.unfold [NM, H*s*s] -> merging_layer [H, H*s*s] -> [NM, H]
+    if (req.pool_k > 1 && (req.mm_merger_w || req.mm_merger_q)) {
+      vis_pixtral_unfold_to_f16_kernel<<<dim3(static_cast<unsigned>(req.n_merged), static_cast<unsigned>((req.hidden + 255) / 256)), 256, 0, st>>>(
+          d_x.as<float>(), d_in_f16.as<__half>(), req.grid_h, req.grid_w, req.pool_k, req.hidden);
+      if (!load_w_to_f16(req.weight_quant, req.mm_merger_w, req.mm_merger_q, req.mm_merger_s,
+                         req.hidden, req.merge_dim, "m5 patch_merger")) {
+        return false;
+      }
+      launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_wide_f32.as<float>(),
+                  req.n_merged, req.hidden, req.merge_dim);
+      vis_f32_to_f16_kernel<<<static_cast<unsigned>((NM * H + 255u) / 256u), 256, 0, st>>>(
+          d_wide_f32.as<float>(), d_in_f16.as<__half>(), NM * H);
+    } else {
+      vis_f32_to_f16_kernel<<<static_cast<unsigned>((N * H + 255u) / 256u), 256, 0, st>>>(
+          d_x.as<float>(), d_in_f16.as<__half>(), N * H);
+    }
+
+    // 5) vision_language_adapter: w_in [OD, H] -> GELU(tanh or erf) -> w_out [OD, OD] -> out_embeds [NM, OD]
+    if (!load_w_to_f16(req.weight_quant, req.mm0_w, req.mm0_q, req.mm0_s, req.out_dim, req.hidden, "m5 w_in")) {
+      return false;
+    }
+    launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_wide_f32.as<float>(),
+                req.n_merged, req.out_dim, req.hidden);
+    if (req.mm0_b && !h2d(d_b_f32.ptr, req.mm0_b, OD * sizeof(float))) return fail_msg("cudaMemcpyAsync m5 w_in bias failed");
+    vis_bias_gelu_to_f16_kernel<<<dim3(static_cast<unsigned>(req.n_merged), static_cast<unsigned>((req.out_dim + 255) / 256)), 256, 0, st>>>(
+        d_wide_f32.as<float>(), req.mm0_b ? d_b_f32.as<float>() : nullptr, d_in_f16.as<__half>(),
+        req.n_merged, req.out_dim, req.use_gelu_tanh);
+
+    if (!load_w_to_f16(req.weight_quant, req.mm2_w, req.mm2_q, req.mm2_s, req.out_dim, req.out_dim, "m5 w_out")) {
+      return false;
+    }
+    launch_gemm(api, cublas_h, st, d_in_f16.as<__half>(), d_w_f16.as<__half>(), d_aux.as<float>(),
+                req.n_merged, req.out_dim, req.out_dim);
+    if (req.mm2_b) {
+      if (!h2d(d_b_f32.ptr, req.mm2_b, OD * sizeof(float))) return fail_msg("cudaMemcpyAsync m5 w_out bias failed");
+      vis_add_bias_kernel<<<dim3(static_cast<unsigned>(req.n_merged), static_cast<unsigned>((req.out_dim + 255) / 256)), 256, 0, st>>>(
+          d_aux.as<float>(), d_b_f32.as<float>(), req.n_merged, req.out_dim);
+    }
+
+    const cudaError_t launch_err = cudaGetLastError();
+    if (launch_err != cudaSuccess) {
+      return fail_msg(std::string("mistral5 vision CUDA kernel launch failed: ") + cudaGetErrorString(launch_err));
+    }
+    if (cudaMemcpyAsync(req.out_embeds, d_aux.ptr, NM * OD * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+      return fail_msg("mistral5 vision CUDA sync/D2H failed");
+    }
+    return true;
+  }
 
   if (is_g4) {
     // 2) Gemma 4 27L SigLIP Vision layers: RMSNorm + Q/K/V RMSNorm + 2D Axial RoPE + Attn(scale=1.0) + GeGLU + post-norms
@@ -759,7 +1019,7 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
       const int rope_thr = std::min(256, ((req.d_head + 31) / 32) * 32);
       vis_qkv_bias_rope_kernel<<<dim3(static_cast<unsigned>(req.n_patches), static_cast<unsigned>(req.n_head)), rope_thr, 0, st>>>(
           d_wide_f32.as<float>(), d_b_f32.as<float>(), d_cos.as<float>(), d_sin.as<float>(),
-          req.n_patches, req.hidden, req.n_head, req.d_head);
+          req.n_patches, req.hidden, req.n_head, req.d_head, /*interleaved_pairs=*/false);
     }
 
     // FlashAttention -> d_aux[N, H], convert to FP16 -> d_in_f16[N, H]
@@ -863,6 +1123,11 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
 
 void init_cuda_vision_backend() {
   register_cuda_vision_forward(&vision_cuda_forward_impl);
+}
+
+bool cuda_vision_has_device() {
+  int count = 0;
+  return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
 }
 
 }  // namespace vx::vision

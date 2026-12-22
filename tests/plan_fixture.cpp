@@ -7726,6 +7726,114 @@ int main(int argc, char** argv) {
       const auto m5_eval = evaluate(m5_in, m5_cands.front());
       check(m5_eval.fits, "PASS 58: ledger evaluate() succeeds for mistral5");
 
+      // REAP pruned expert count (E=384) + TTGAI-pruned heterogeneous per-layer expert_feed_forward_length (1792 / 4096 / 2560)
+      {
+        std::vector<SynthKv> r_kvs;
+        auto r_kstr = [&](const char* k, const char* v) { r_kvs.push_back({k, 8u, 0u, 0, 0.0f, v, {}}); };
+        auto r_u32 = [&](const char* k, uint32_t v) { r_kvs.push_back({k, 4u, 0u, static_cast<int64_t>(v), 0.0f, {}, {}}); };
+        auto r_f32 = [&](const char* k, float v) { r_kvs.push_back({k, 6u, 0u, 0, v, {}, {}}); };
+        auto r_bool = [&](const char* k, bool v) { r_kvs.push_back({k, 7u, 0u, v ? 1 : 0, 0.0f, {}, {}}); };
+        auto r_i32_arr = [&](const char* k, const std::vector<int32_t>& arr) { r_kvs.push_back({k, 9u, 5u, 0, 0.0f, {}, arr}); };
+        r_kstr("general.architecture", "mistral5");
+        r_u32("mistral5.block_count", 3);
+        r_u32("mistral5.context_length", 131072);
+        r_u32("mistral5.embedding_length", 256);
+        r_u32("mistral5.vocab_size", 512);
+        r_u32("mistral5.attention.head_count", 4);
+        r_i32_arr("mistral5.attention.head_count_kv", {0, 1, 0});
+        r_u32("mistral5.attention.key_length", 256);
+        r_u32("mistral5.attention.value_length", 256);
+        r_i32_arr("mistral5.feed_forward_length", {0, 0, 0});
+        const int effs[3] = {1792, 4096, 2560};
+        r_i32_arr("mistral5.expert_feed_forward_length", {effs[0], effs[1], effs[2]});
+        r_f32("mistral5.attention.layer_norm_rms_epsilon", 1e-5f);
+        r_f32("mistral5.attention.layer_norm_epsilon", 1e-6f);
+        r_u32("mistral5.ssm.conv_kernel", 4);
+        r_u32("mistral5.ssm.inner_size", 256);
+        r_u32("mistral5.ssm.state_size", 128);
+        r_u32("mistral5.ssm.time_step_rank", 4);
+        r_u32("mistral5.ssm.group_count", 4);
+        r_u32("mistral5.gdp.householder_count", 3);
+        r_u32("mistral5.wide_residual.stream_count", 3);
+        r_f32("mistral5.wide_residual.max_forget", 0.1f);
+        r_f32("mistral5.activation.relu_sqr_clamp", 16.0f);
+        r_u32("mistral5.attention.indexer.head_count", 2);
+        r_u32("mistral5.attention.indexer.key_length", 128);
+        r_u32("mistral5.attention.indexer.top_k", 128);
+        r_u32("mistral5.expert_count", 384);
+        r_u32("mistral5.expert_used_count", 10);
+        r_u32("mistral5.expert_shared_feed_forward_length", 4096);
+        r_f32("mistral5.expert_weights_scale", 3.16f);
+        r_bool("mistral5.expert_weights_norm", true);
+        r_u32("mistral5.expert_latent_length", 128);
+        r_bool("mistral5.expert_bias_in_logits", true);
+
+        std::vector<SynthTensor> r_ts;
+        auto add_rt = [&](const std::string& nm, uint32_t ty, std::vector<uint64_t> sh) {
+          r_ts.push_back({nm, std::move(sh), ty});
+        };
+        add_rt("token_embd.weight", 0u, {256, 4});
+        add_rt("output.weight", 0u, {256, 4});
+        add_rt("output_norm.weight", 0u, {256});
+        add_rt("wide_res_readout.weight", 0u, {3});
+        for (int l = 0; l < 3; ++l) {
+          const std::string rpfx = "blk." + std::to_string(l) + ".";
+          add_rt(rpfx + "attn_norm.weight", 0u, {8});
+          add_rt(rpfx + "attn_wide_res_read.weight", 0u, {3});
+          add_rt(rpfx + "attn_wide_res_write.weight", 0u, {3});
+          add_rt(rpfx + "attn_wide_res_retention.weight", 0u, {3, 3});
+          if (l == 1) {
+            add_rt(rpfx + "attn_q.weight", 0u, {8, 8});
+            add_rt(rpfx + "attn_k.weight", 0u, {8, 4});
+            add_rt(rpfx + "attn_v.weight", 0u, {8, 4});
+            add_rt(rpfx + "attn_output.weight", 0u, {8, 8});
+            add_rt(rpfx + "indexer.attn_q_b.weight", 0u, {8, 4});
+            add_rt(rpfx + "indexer.attn_k.weight", 0u, {8, 4});
+            add_rt(rpfx + "indexer.proj.weight", 0u, {8, 4});
+            add_rt(rpfx + "indexer.q_norm.weight", 0u, {4});
+            add_rt(rpfx + "indexer.q_norm.bias", 0u, {4});
+            add_rt(rpfx + "indexer.k_norm.weight", 0u, {4});
+            add_rt(rpfx + "indexer.k_norm.bias", 0u, {4});
+          } else {
+            add_rt(rpfx + "attn_q.weight", 0u, {8, 8});
+            add_rt(rpfx + "attn_k.weight", 0u, {8, 8});
+            add_rt(rpfx + "attn_v.weight", 0u, {8, 8});
+            add_rt(rpfx + "attn_gate.weight", 0u, {8, 8});
+            add_rt(rpfx + "ssm_out.weight", 0u, {8, 8});
+            add_rt(rpfx + "ssm_alpha.weight", 0u, {8, 4});
+            add_rt(rpfx + "ssm_beta.weight", 0u, {8, 4});
+            add_rt(rpfx + "ssm_conv1d.weight", 0u, {4, 8});
+            add_rt(rpfx + "ssm_a", 0u, {4});
+            add_rt(rpfx + "ssm_dt.bias", 0u, {4});
+            add_rt(rpfx + "ssm_norm.weight", 0u, {8});
+          }
+          add_rt(rpfx + "ffn_norm.weight", 0u, {8});
+          add_rt(rpfx + "ffn_wide_res_read.weight", 0u, {3});
+          add_rt(rpfx + "ffn_wide_res_write.weight", 0u, {3});
+          add_rt(rpfx + "ffn_wide_res_retention.weight", 0u, {3, 3});
+          add_rt(rpfx + "ffn_shortcut_wide_res_read.weight", 0u, {3});
+          add_rt(rpfx + "ffn_shortcut_norm.weight", 0u, {8});
+          add_rt(rpfx + "ffn_gate_inp.weight", 0u, {8, 384});
+          add_rt(rpfx + "exp_probs_b.bias", 0u, {384});
+          add_rt(rpfx + "ffn_routed_down.weight", 0u, {8, 4});
+          add_rt(rpfx + "ffn_routed_norm.weight", 0u, {4});
+          add_rt(rpfx + "ffn_routed_up.weight", 0u, {4, 8});
+          add_rt(rpfx + "ffn_up_exps.weight", 0u, {2, 2, 384});
+          add_rt(rpfx + "ffn_down_exps.weight", 0u, {2, 2, 384});
+          add_rt(rpfx + "ffn_up_shexp.weight", 0u, {8, 16});
+          add_rt(rpfx + "ffn_down_shexp.weight", 0u, {16, 8});
+        }
+        const fs::path reap_path = tmp_dir / "reap_pruned_m5_synth.gguf";
+        write_synth_gguf(reap_path, r_kvs, r_ts);
+        const auto rmf = vx::gguf::ModelFiles::open(reap_path);
+        const auto rmb = vx::model::bind_model(rmf);
+        check(rmb.unknown.empty() && rmb.missing.empty(),
+              "PASS 58: REAP E=384 + heterogeneous per-layer exp_ff binds cleanly with 0 missing/unknown");
+        check(rmb.hp.n_expert == 384 && rmb.hp.expert_ff == 4096 &&
+                  rmb.hp.exp_ff_lengths == std::vector<int>({1792, 4096, 2560}),
+              "PASS 58: REAP E=384 + per-layer exp_ff_lengths={1792,4096,2560} preserved and max expert_ff=4096");
+      }
+
       // VRAM budget planner (must handle mistral5 cleanly without Qwen4 DFlash2 auto-attachment or unsupported KV/RQ)
       vx::kern::Selection m5_sel;
       const auto vp = vx::plan::evaluate_model_vram_plan(mf, mb, cards, 1, 4096, m5_sel, std::nullopt, false, true, true, 8, 0);
@@ -8059,8 +8167,35 @@ int main(int argc, char** argv) {
         const auto sel_q4 = vx::serve::build_serve_selection({{"opt-in", "kv_q4"}});
         vx::plan::validate_mistral5_cli_opts({{"kv", "q4"}}, sel_q4);
         vx::plan::validate_mistral5_cli_opts({{"kv", "k32"}}, sel_def);
-        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"mmproj", "mm.gguf"}}, sel_def); },
-                      "PASS 59: validate_mistral5_cli_opts rejects active --mmproj");
+        vx::plan::validate_mistral5_cli_opts({{"mmproj", "mm.gguf"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "fp16"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "half"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "auto"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "int8"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "i4"}}, sel_def);
+        vx::plan::validate_mistral5_cli_opts({{"no-vision", "1"}}, sel_def);
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"vision-quant", "bogus"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects invalid --vision-quant");
+        // Exact & Lossless precision modes must reject lossy --vision-quant / VX_VISION_QUANT unless vision is disabled
+        const auto sel_exact = vx::serve::build_serve_selection({{"mode", "exact"}});
+        const auto sel_lossless = vx::serve::build_serve_selection({{"mode", "lossless"}});
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "fp16"}}, sel_exact);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "half"}}, sel_lossless);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "auto"}}, sel_lossless);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}, {"no-vision", "1"}}, sel_lossless);
+        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}, {"mmproj", "off"}}, sel_exact);
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}}, sel_exact); },
+                      "PASS 59: validate_mistral5_cli_opts rejects --vision-quant q4 in --mode exact");
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"vision-quant", "int8"}}, sel_lossless); },
+                      "PASS 59: validate_mistral5_cli_opts rejects --vision-quant int8 in --mode lossless");
+        {
+          ScopedEnv ev_vq("VX_VISION_QUANT", "q4");
+          expect_throws([&] { vx::plan::validate_mistral5_cli_opts({}, sel_lossless); },
+                        "PASS 59: validate_mistral5_cli_opts rejects VX_VISION_QUANT=q4 in --mode lossless");
+          vx::plan::validate_mistral5_cli_opts({{"no-vision", "1"}}, sel_lossless);
+          vx::plan::validate_mistral5_cli_opts({}, sel_def);
+        }
         vx::plan::validate_mistral5_cli_opts(
             {{"lora", "off"}, {"lang-guard", "off"}, {"lang-profile", "none"}, {"ban-mask", "0"},
              {"ko-en-penalty", "0.0"}, {"kv", "f16"}, {"mmproj", "off"}},
@@ -8178,10 +8313,13 @@ int main(int argc, char** argv) {
                       "PASS 59: mistral5 --kv bogus is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 --mode bogus is rejected");
-        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mmproj", "mmproj-F16.gguf"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 rejects explicit --mmproj file cleanly");
-        const auto c_mmoff = vx::mistral5::parse_mistral5_config({{"mmproj", "off"}}, 4, 8192, 3, nullptr, false);
-        check(c_mmoff.max_requests == 4, "PASS 59: mistral5 allows --mmproj off");
+        const auto c_mm = vx::mistral5::parse_mistral5_config(
+            {{"mmproj", "mmproj-F16.gguf"}, {"vision-quant", "q4"}}, 4, 8192, 3, nullptr, false);
+        check(c_mm.max_requests == 4, "PASS 59: mistral5 accepts explicit --mmproj and --vision-quant q4");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"vision-quant", "bogus"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 59: mistral5 rejects invalid --vision-quant");
+        const auto c_mmoff = vx::mistral5::parse_mistral5_config({{"mmproj", "off"}, {"no-vision", "1"}}, 4, 8192, 3, nullptr, false);
+        check(c_mmoff.max_requests == 4, "PASS 59: mistral5 allows --mmproj off and --no-vision");
 
         const auto c_auto = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"kv", "auto"}}, 4, 8192, 3, &label, false);
         check(c_auto.draft_depth == 3 && c_auto.kv_mode == vx::KvMode::F16 && label == "default",
