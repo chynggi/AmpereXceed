@@ -374,9 +374,11 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_M5_Q8_IMMA`** | `1` | Ampere direct `mma.m16n8k32` INT8 TC dense `Q8_0` prefill (`0`=FP16 cuBLAS / `dp4a` fallback). |
 | **`VX_M5_ROUTER_F32`** | `0` | MoE router precision (`0`=FP16 saving `91 MB/GPU`; `1`=FP32; always FP32 in strict modes). |
 | **`VX_M5_MMAP_OFFLOAD`** | `0` | Zero-copy `mmap` host expert offload (`1`=force; auto-fallback if pinned alloc fails). |
-| **`VX_M5_CPU_HYBRID`** | `auto` | Concurrent GPU + CPU AVX2 FITQ 1.0 MoE offload (`auto`=when offloading; `0`=GPU; `1`=force). |
-| **`VX_M5_CPU_THREADS`** | `auto` | CPU hybrid worker count (`auto` = physical P-cores minus 1 on `>= 6`-core CPUs). |
-| **`VX_M5_SUPER_CHUNK`** | `auto` | Layer-First super-chunk prefill capacity for offloaded FITQ 1.0 (`auto` up to `16384`; `0`=off). |
+| **`VX_M5_PIN_PCT`** | `auto` | Host RAM pinning cap `[1..90]%` for offloaded FITQ 1.0 (`auto`=82% Linux `>=128 GiB`, 72% Linux, 60% WDDM). |
+| **`VX_M5_CPU_HYBRID`** | `auto` | Concurrent GPU + CPU AVX2 / AVX-512VL+VNNI FITQ 1.0 MoE offload (`auto`; `0`=GPU; `1`=force). |
+| **`VX_M5_CPU_THREADS`** | `auto` | CPU hybrid worker count (`auto` = physical P-cores minus 1 on `>= 6`-core CPUs, up to 64). |
+| **`VX_M5_OVERLAP_SC`** | `1` | Cross-stage Shortcut-MoE prelaunch overlapping CPU-MoE/PCIe DMA with GDP/MQA (`0`=off; off in strict). |
+| **`VX_M5_SUPER_CHUNK`** | `auto` | Layer-First super-chunk prefill capacity for offloaded FITQ 1.0 (`auto` up to `16384`/`32768`; `0`=off). |
 | **`VX_M5_DRAFT_LM_Q4`** | `auto` | Draft-only group-32 Q4 shortlist `lm_head` for MTP (`auto` `vocab >= 65536`; `1`=lift; `0`=off). |
 | **`VX_M5_ADAPTIVE_DEPTH`** | `1` | Acceptance-aware adaptive MTP depth (`1`=on, `0`=fixed base depth; fixed in `reproducible`). |
 
@@ -386,10 +388,11 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
     - `VX_M5_LL8=0` with `VX_M5_P2P=0`/no P2P falls back to host-pinned FP32 AllReduce; `exact`/`reproducible` strictly stay FP32.
     - When `VX_M5_LL8=1`, non-LL8 P2P and mapped-host prefill AllReduce use FP16 in default mode and FP32 in `exact`/`reproducible`.
   - **`VX_M5_Q8_IMMA=0`**: Falls back to FP16 dequant + cuBLAS FP32-accum, or `Q8_0` `dp4a` GEMV when cuBLAS is unavailable/capturing.
-  - **`VX_M5_CPU_HYBRID`**: Keeps 0 threads/bytes on 100%-resident GPUs.
+  - **`VX_M5_PIN_PCT`**: Overrides host RAM pinning cap percentage (`[1..90]`); `auto` uses `82%` with `>= 24 GiB` headroom on `>= 128 GiB` Linux servers, `72%` on smaller Linux hosts, and `60%` on Windows WDDM.
+  - **`VX_M5_CPU_HYBRID` / `VX_M5_OVERLAP_SC`**: `VX_M5_CPU_HYBRID` keeps 0 threads/bytes on 100%-resident GPUs; `VX_M5_OVERLAP_SC=1` prelaunches router/`routed_down`/`z_d2h` before GDP/MQA on offloaded layers (disabled in `exact`/`reproducible`).
   - **`VX_M5_SUPER_CHUNK`**:
-    - `auto` caps within `min(17% of post-staging remaining expert VRAM budget, 660 MiB)`, capped leaner on `> 75%`-resident setups to protect hot expert VRAM.
-    - Uses 0 bytes on 100%-resident GPUs or in `exact`/`reproducible`.
+    - `auto` chooses VRAM budget from post-staging remaining expert VRAM (`rem_budget`): default `min(17% of rem_budget, 660 MiB)` (up to `16384` tokens); on ultra-low-residency setups (`total_need > 6 * rem_budget`, i.e. `< 16.7%` VRAM), `min(32% of rem_budget, 1280 MiB)` (up to `16384` tokens), or `min(40% of rem_budget, 2500 MiB)` (up to `32768` tokens) when `--ctx > 16384` and `rem_budget >= 5 GiB`; on high-residency setups (`> 75%` VRAM, `offload_b < total_need / 4`), additionally capped to `min(offload_b / 4, 200 MiB)` to protect hot expert VRAM.
+    - Explicit integer values `N > 0` cap at `min(N, 32768, --ctx)` within free post-margin/post-staging VRAM; `0`/`off`/`false` disables. Uses 0 bytes on 100%-resident GPUs or in `exact`/`reproducible`.
   - **`VX_M5_DRAFT_LM_Q4`**:
     - Uses per-slot isolated dynamic prompt/history tail slots (up to `2,048` global slots, sharded per rank) for MTP drafting.
     - Requires MTP sidecar + FITQ 1.0 `plain8` `lm_head` (`rot_out=1`, `D%32==0`, `D<=8192`) in non-`exact`/non-`reproducible` mode.
