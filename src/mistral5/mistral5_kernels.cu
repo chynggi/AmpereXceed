@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -2468,6 +2469,21 @@ __global__ void __launch_bounds__(256) m5_add2_kernel(
   }
 }
 
+__device__ __forceinline__ float m5_ld_f32_cv(const float* p) {
+  float v;
+  asm volatile("ld.global.cv.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+  return v;
+}
+__device__ __forceinline__ float4 m5_ld_f4_cv(const float4* p) {
+  uint4 u;
+  asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(u.x), "=r"(u.y), "=r"(u.z), "=r"(u.w)
+               : "l"(p)
+               : "memory");
+  return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+}
+
+template <bool SRC_COHERENT>
 __global__ void __launch_bounds__(256) m5_add_inplace_kernel(
     float* __restrict__ dst, const float* __restrict__ src, int64_t n) {
   if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u) {
@@ -2477,17 +2493,17 @@ __global__ void __launch_bounds__(256) m5_add_inplace_kernel(
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; i < n4;
          i += static_cast<int64_t>(gridDim.x) * 256) {
       const float4 vd = d4[i];
-      const float4 vs = __ldg(s4 + i);
+      const float4 vs = SRC_COHERENT ? m5_ld_f4_cv(s4 + i) : __ldg(s4 + i);
       d4[i] = make_float4(vd.x + vs.x, vd.y + vs.y, vd.z + vs.z, vd.w + vs.w);
     }
     for (int64_t i = (n4 << 2) + static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; i < n;
          i += static_cast<int64_t>(gridDim.x) * 256) {
-      dst[i] += __ldg(src + i);
+      dst[i] += SRC_COHERENT ? m5_ld_f32_cv(src + i) : __ldg(src + i);
     }
   } else {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; i < n;
          i += static_cast<int64_t>(gridDim.x) * 256) {
-      dst[i] += __ldg(src + i);
+      dst[i] += SRC_COHERENT ? m5_ld_f32_cv(src + i) : __ldg(src + i);
     }
   }
 }
@@ -5602,11 +5618,13 @@ __global__ void __launch_bounds__(256) m5_moe_bucket_resident_kernel(
   }
 }
 
-// Deterministic cell reducer into z_out [R, D_lat] (CUDA-Graph safe via optional d_counts[1]).
+// Deterministic cell reducer into z_out [R, D_lat] (CUDA-Graph safe via optional d_counts[1];
+// optional coherent zero-copy host_cell_out for CPU-hybrid cells [host_cell_base..eff_cells)).
 __global__ void __launch_bounds__(256) m5_moe_reduce_cells_kernel(
     const float* __restrict__ cell_out, const int* __restrict__ cell_row, int n_cells,
     const int* __restrict__ d_counts, const int* __restrict__ cell_order,
-    int R, int D_lat, float* __restrict__ z_out) {
+    int R, int D_lat, float* __restrict__ z_out,
+    const float* __restrict__ host_cell_out, int host_cell_base) {
   const int r = static_cast<int>(blockIdx.y);
   const int d = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   if (r >= R || d >= D_lat) return;
@@ -5615,7 +5633,13 @@ __global__ void __launch_bounds__(256) m5_moe_reduce_cells_kernel(
   float sum = z_out[static_cast<int64_t>(r) * D_lat + d];
   for (int k = 0; k < eff_cells; ++k) {
     const int c = cell_order ? cell_order[k] : k;
-    if (cell_row[c] == r) sum += cell_out[static_cast<int64_t>(c) * D_lat + d];
+    if (cell_row[c] == r) {
+      if (host_cell_out != nullptr && c >= host_cell_base) {
+        sum += m5_ld_f32_cv(host_cell_out + static_cast<int64_t>(c - host_cell_base) * D_lat + d);
+      } else {
+        sum += cell_out[static_cast<int64_t>(c) * D_lat + d];
+      }
+    }
   }
   z_out[static_cast<int64_t>(r) * D_lat + d] = sum;
 }
@@ -5673,6 +5697,67 @@ __device__ __forceinline__ void m5_st_u4_wt(uint4* p, uint4 v) {
                :
                : "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
                : "memory");
+}
+__device__ __forceinline__ void m5_st_u32_wt(uint32_t* p, uint32_t v) {
+  asm volatile("st.global.wt.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+// Zero-copy mapped pinned GPU->CPU router handoff (1 CTA, CUDA-Graph safe via monotonic *d_seq_counter).
+__global__ void __launch_bounds__(128) m5_publish_router_mapped_kernel(
+    const int32_t* __restrict__ d_top_ids, const float* __restrict__ d_top_w,
+    int32_t* __restrict__ dst_mapped_ids, float* __restrict__ dst_mapped_w,
+    uint32_t* __restrict__ d_seq_counter, uint32_t* __restrict__ dst_mapped_flag, int count) {
+  const int tid = static_cast<int>(threadIdx.x);
+  uint32_t* dst_ids_u = reinterpret_cast<uint32_t*>(dst_mapped_ids);
+  uint32_t* dst_w_u = reinterpret_cast<uint32_t*>(dst_mapped_w);
+  for (int i = tid; i < count; i += 128) {
+    m5_st_u32_wt(dst_ids_u + i, static_cast<uint32_t>(d_top_ids[i]));
+    m5_st_u32_wt(dst_w_u + i, __float_as_uint(d_top_w[i]));
+  }
+  __syncthreads();
+  if (tid == 0) {
+    const uint32_t next_seq = (*d_seq_counter) + 1u;
+    *d_seq_counter = next_seq;
+    __threadfence_system();
+    m5_st_u32_rel_sys(dst_mapped_flag, next_seq);
+  }
+}
+
+// Zero-copy mapped pinned GPU->CPU latent bottleneck A8 handoff (1 CTA, 16B coalesced wt stores + sys release flag).
+__global__ void __launch_bounds__(256) m5_publish_z_a8_mapped_kernel(
+    const int8_t* __restrict__ d_z_i8, const float* __restrict__ d_z_scale, const int32_t* __restrict__ d_z_sum,
+    int8_t* __restrict__ dst_mapped_i8, float* __restrict__ dst_mapped_scale, int32_t* __restrict__ dst_mapped_sum,
+    uint32_t* __restrict__ d_seq_counter, uint32_t* __restrict__ dst_mapped_flag, int R, int D_lat) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int total_b = R * D_lat;
+  if (((reinterpret_cast<uintptr_t>(d_z_i8) | reinterpret_cast<uintptr_t>(dst_mapped_i8)) & 15u) == 0u) {
+    const int n16 = total_b >> 4;
+    const uint4* src4 = reinterpret_cast<const uint4*>(d_z_i8);
+    uint4* dst4 = reinterpret_cast<uint4*>(dst_mapped_i8);
+    for (int i = tid; i < n16; i += 256) {
+      m5_st_u4_wt(dst4 + i, src4[i]);
+    }
+    for (int i = (n16 << 4) + tid; i < total_b; i += 256) {
+      dst_mapped_i8[i] = d_z_i8[i];
+    }
+  } else {
+    for (int i = tid; i < total_b; i += 256) {
+      dst_mapped_i8[i] = d_z_i8[i];
+    }
+  }
+  uint32_t* dst_sc_u = reinterpret_cast<uint32_t*>(dst_mapped_scale);
+  uint32_t* dst_su_u = reinterpret_cast<uint32_t*>(dst_mapped_sum);
+  for (int r = tid; r < R; r += 256) {
+    m5_st_u32_wt(dst_sc_u + r, __float_as_uint(d_z_scale[r]));
+    m5_st_u32_wt(dst_su_u + r, static_cast<uint32_t>(d_z_sum[r]));
+  }
+  __syncthreads();
+  if (tid == 0) {
+    const uint32_t next_seq = (*d_seq_counter) + 1u;
+    *d_seq_counter = next_seq;
+    __threadfence_system();
+    m5_st_u32_rel_sys(dst_mapped_flag, next_seq);
+  }
 }
 
 __global__ void __launch_bounds__(32) m5_bump_epoch_kernel(uint32_t* d_epoch) {
@@ -7362,11 +7447,15 @@ void launch_m5_add2(float* dst, const float* a, const float* b, const float* c_o
   m5_add2_kernel<<<g, 256, 0, s>>>(dst, a, b, c_opt, n);
 }
 
-void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s) {
+void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s, bool src_coherent) {
   if (n <= 0) return;
   const int64_t n4 = (n + 3) >> 2;
   const int g = static_cast<int>(std::min<int64_t>((n4 + 255) >> 8, 65535));
-  m5_add_inplace_kernel<<<g, 256, 0, s>>>(dst, src, n);
+  if (src_coherent) {
+    m5_add_inplace_kernel<true><<<g, 256, 0, s>>>(dst, src, n);
+  } else {
+    m5_add_inplace_kernel<false><<<g, 256, 0, s>>>(dst, src, n);
+  }
 }
 
 void launch_m5_gdp_conv_decode(const float* qkv_in, const float* conv_w, float* conv_state_pool,
@@ -7642,6 +7731,25 @@ void launch_m5_router_topk(const float* router_logits, const float* exp_bias,
       router_logits, exp_bias, R, n_exp, K_top, bias_in_logits, weights_norm, routed_scale, top_ids, top_w);
 }
 
+void launch_m5_publish_router_mapped(const int32_t* d_top_ids, const float* d_top_w,
+                                     int32_t* dst_mapped_ids, float* dst_mapped_w,
+                                     uint32_t* d_seq_counter, uint32_t* dst_mapped_flag,
+                                     int count, cudaStream_t s) {
+  if (count <= 0) return;
+  m5_publish_router_mapped_kernel<<<1, 128, 0, s>>>(
+      d_top_ids, d_top_w, dst_mapped_ids, dst_mapped_w, d_seq_counter, dst_mapped_flag, count);
+}
+
+void launch_m5_publish_z_a8_mapped(const int8_t* d_z_i8, const float* d_z_scale, const int32_t* d_z_sum,
+                                   int8_t* dst_mapped_i8, float* dst_mapped_scale, int32_t* dst_mapped_sum,
+                                   uint32_t* d_seq_counter, uint32_t* dst_mapped_flag,
+                                   int R, int D_lat, cudaStream_t s) {
+  if (R <= 0 || D_lat <= 0) return;
+  m5_publish_z_a8_mapped_kernel<<<1, 256, 0, s>>>(
+      d_z_i8, d_z_scale, d_z_sum, dst_mapped_i8, dst_mapped_scale, dst_mapped_sum,
+      d_seq_counter, dst_mapped_flag, R, D_lat);
+}
+
 void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
                                    int R, int K_top, int e0, int E_l,
                                    const uint8_t* d_up_slab, size_t up_exp_bytes,
@@ -7840,10 +7948,12 @@ void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exac
 
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,
-                                const int* d_counts, const int* cell_order) {
+                                const int* d_counts, const int* cell_order,
+                                const float* host_cell_out, int host_cell_base) {
   if ((d_counts == nullptr && n_cells <= 0) || R <= 0) return;
   const dim3 grid(static_cast<unsigned>((D_lat + 255) >> 8), static_cast<unsigned>(R));
-  m5_moe_reduce_cells_kernel<<<grid, 256, 0, s>>>(cell_out, cell_row, n_cells, d_counts, cell_order, R, D_lat, z_out);
+  m5_moe_reduce_cells_kernel<<<grid, 256, 0, s>>>(
+      cell_out, cell_row, n_cells, d_counts, cell_order, R, D_lat, z_out, host_cell_out, host_cell_base);
 }
 
 void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s) {
@@ -9803,14 +9913,18 @@ int run_synthetic_kcheck(int dev) {
       VX_CK(cudaStreamSynchronize(s));
 
       double max_diff = 0.0;
+      bool all_finite = true;
       const size_t last_off = static_cast<size_t>(T_k - 1) * Q_k * D_k;
       for (size_t i = 0; i < dk32.size(); ++i) {
+        if (!std::isfinite(pk32[last_off + i]) || !std::isfinite(dk32[i]) || !std::isfinite(pf32[last_off + i])) {
+          all_finite = false;
+        }
         max_diff = std::max(max_diff, std::fabs(static_cast<double>(pk32[last_off + i]) - static_cast<double>(pf32[last_off + i])));
         max_diff = std::max(max_diff, std::fabs(static_cast<double>(dk32[i]) - static_cast<double>(pf32[last_off + i])));
       }
       const double signal_ok = std::fabs(static_cast<double>(pk32[last_off]));
       const std::string lbl = "K32V16 FP32-K boundary precision Q" + std::to_string(Q_k) + " (prefill & decode)";
-      check_report(lbl.c_str(), (max_diff < 1e-5) && (signal_ok > 2e-3), max_diff, 0.0);
+      check_report(lbl.c_str(), all_finite && (max_diff < 1e-5) && (signal_ok > 2e-3), max_diff, 0.0);
 
       cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_sp);
       cudaFree(d_pre_f32); cudaFree(d_pre_k32); cudaFree(d_dec_k32);
@@ -9982,6 +10096,224 @@ int run_synthetic_kcheck(int dev) {
       check_report("Flash E=512 K_top=10 D_lat=1536 fused router+bucket (R=1/4)", ok_e512, ok_e512 ? 0.0 : 1.0, 0.0);
       cudaFree(dlg); cudaFree(dbi); cudaFree(dti0); cudaFree(dti1); cudaFree(dtw0); cudaFree(dtw1);
       cudaFree(dpu); cudaFree(dpd); cudaFree(dst); cudaFree(dcr); cudaFree(dcw); cudaFree(dcnt); cudaFree(dar);
+    }
+  }
+
+  // Test 12: Zero-Copy Mapped Pinned GPU<->CPU Handoff (publish_router_mapped, publish_z_a8_mapped,
+  //          coherent moe_reduce_cells host_cell_out, and coherent add_inplace across multi-iter overwrites!)
+  {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess && prop.canMapHostMemory) {
+      constexpr int kMaxR = 12, kK = 10, kMaxD = 1536;
+      int32_t *d_ids = nullptr, *h_ids = nullptr, *d_ids_m = nullptr;
+      float *d_w = nullptr, *h_w = nullptr, *d_w_m = nullptr;
+      int8_t *d_zi8 = nullptr, *h_zi8 = nullptr, *d_zi8_m = nullptr;
+      float *d_zsc = nullptr, *h_zsc = nullptr, *d_zsc_m = nullptr;
+      int32_t *d_zsu = nullptr, *h_zsu = nullptr, *d_zsu_m = nullptr;
+      uint32_t *d_rseq = nullptr, *d_zseq = nullptr, *h_rflg = nullptr, *h_zflg = nullptr;
+      uint32_t *d_rflg_m = nullptr, *d_zflg_m = nullptr;
+      VX_CK(cudaMalloc(&d_ids, kMaxR * kK * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_w, kMaxR * kK * sizeof(float)));
+      VX_CK(cudaMalloc(&d_zi8, kMaxR * kMaxD * sizeof(int8_t)));
+      VX_CK(cudaMalloc(&d_zsc, kMaxR * sizeof(float)));
+      VX_CK(cudaMalloc(&d_zsu, kMaxR * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_rseq, sizeof(uint32_t)));
+      VX_CK(cudaMalloc(&d_zseq, sizeof(uint32_t)));
+      VX_CK(cudaMemset(d_rseq, 0, sizeof(uint32_t)));
+      VX_CK(cudaMemset(d_zseq, 0, sizeof(uint32_t)));
+      const unsigned mf_flags = cudaHostAllocPortable | cudaHostAllocMapped;
+      VX_CK(cudaHostAlloc(&h_ids, kMaxR * kK * sizeof(int32_t), mf_flags));
+      VX_CK(cudaHostAlloc(&h_w, kMaxR * kK * sizeof(float), mf_flags));
+      VX_CK(cudaHostAlloc(&h_zi8, kMaxR * kMaxD * sizeof(int8_t), mf_flags));
+      VX_CK(cudaHostAlloc(&h_zsc, kMaxR * sizeof(float), mf_flags));
+      VX_CK(cudaHostAlloc(&h_zsu, kMaxR * sizeof(int32_t), mf_flags));
+      VX_CK(cudaHostAlloc(&h_rflg, 64, mf_flags));
+      VX_CK(cudaHostAlloc(&h_zflg, 64, mf_flags));
+      std::memset(h_rflg, 0, 64);
+      std::memset(h_zflg, 0, 64);
+      VX_CK(cudaHostGetDevicePointer(&d_ids_m, h_ids, 0));
+      VX_CK(cudaHostGetDevicePointer(&d_w_m, h_w, 0));
+      VX_CK(cudaHostGetDevicePointer(&d_zi8_m, h_zi8, 0));
+      VX_CK(cudaHostGetDevicePointer(&d_zsc_m, h_zsc, 0));
+      VX_CK(cudaHostGetDevicePointer(&d_zsu_m, h_zsu, 0));
+      VX_CK(cudaHostGetDevicePointer(&d_rflg_m, h_rflg, 0));
+      VX_CK(cudaHostGetDevicePointer(&d_zflg_m, h_zflg, 0));
+
+      bool pub_ok = true;
+      uint32_t seq_exp = 0;
+      uint32_t rng = 0xAA991234u;
+      for (int D_cur : {768, 1536}) {
+        for (int R_cur : {1, 4, 12}) {
+          const int cnt = R_cur * kK;
+          std::vector<int32_t> src_ids(cnt);
+          std::vector<float> src_w(cnt);
+          std::vector<int8_t> src_i8(R_cur * D_cur);
+          std::vector<float> src_sc(R_cur);
+          std::vector<int32_t> src_su(R_cur);
+          for (int i = 0; i < cnt; ++i) {
+            src_ids[i] = static_cast<int32_t>((rng = rng * 1664525u + 1013904223u) % 512u);
+            src_w[i] = lcg(rng);
+          }
+          for (int i = 0; i < R_cur * D_cur; ++i) {
+            src_i8[i] = static_cast<int8_t>(static_cast<int32_t>((rng = rng * 1664525u + 1013904223u) & 255u) - 128);
+          }
+          for (int r = 0; r < R_cur; ++r) {
+            src_sc[r] = 0.01f + 0.05f * std::fabs(lcg(rng));
+            src_su[r] = static_cast<int32_t>(r * 17 - 31);
+          }
+          VX_CK(cudaMemcpyAsync(d_ids, src_ids.data(), cnt * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+          VX_CK(cudaMemcpyAsync(d_w, src_w.data(), cnt * sizeof(float), cudaMemcpyHostToDevice, s));
+          VX_CK(cudaMemcpyAsync(d_zi8, src_i8.data(), src_i8.size(), cudaMemcpyHostToDevice, s));
+          VX_CK(cudaMemcpyAsync(d_zsc, src_sc.data(), R_cur * sizeof(float), cudaMemcpyHostToDevice, s));
+          VX_CK(cudaMemcpyAsync(d_zsu, src_su.data(), R_cur * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+          ++seq_exp;
+          launch_m5_publish_router_mapped(d_ids, d_w, d_ids_m, d_w_m, d_rseq, d_rflg_m, cnt, s);
+          launch_m5_publish_z_a8_mapped(d_zi8, d_zsc, d_zsu, d_zi8_m, d_zsc_m, d_zsu_m, d_zseq, d_zflg_m, R_cur, D_cur, s);
+          VX_CK(cudaStreamSynchronize(s));
+          if (*reinterpret_cast<const volatile uint32_t*>(h_rflg) != seq_exp ||
+              *reinterpret_cast<const volatile uint32_t*>(h_zflg) != seq_exp) {
+            pub_ok = false;
+          }
+          if (std::memcmp(h_ids, src_ids.data(), cnt * sizeof(int32_t)) != 0 ||
+              std::memcmp(h_w, src_w.data(), cnt * sizeof(float)) != 0 ||
+              std::memcmp(h_zi8, src_i8.data(), src_i8.size()) != 0 ||
+              std::memcmp(h_zsc, src_sc.data(), R_cur * sizeof(float)) != 0 ||
+              std::memcmp(h_zsu, src_su.data(), R_cur * sizeof(int32_t)) != 0) {
+            pub_ok = false;
+          }
+        }
+      }
+      check_report("Mapped pinned GPU->CPU router+z_a8 publish (R=1/4/12)", pub_ok, pub_ok ? 0.0 : 1.0, 0.0);
+
+      // Cross-stream transition regression test: copy_stream D2H -> cudaStreamWaitEvent -> compute stream mapped publish
+      // (verifies host spin-poll on h_zflg WITHOUT cudaStreamSynchronize never sees stale copy_stream overwrite!).
+      {
+        cudaStream_t copy_s = nullptr;
+        cudaEvent_t ev_d2h = nullptr;
+        VX_CK(cudaStreamCreateWithFlags(&copy_s, cudaStreamNonBlocking));
+        VX_CK(cudaEventCreateWithFlags(&ev_d2h, cudaEventDisableTiming));
+        int8_t* d_stale_i8 = nullptr;
+        float* d_stale_sc = nullptr;
+        int32_t* d_stale_su = nullptr;
+        VX_CK(cudaMalloc(&d_stale_i8, kMaxR * kMaxD * sizeof(int8_t)));
+        VX_CK(cudaMalloc(&d_stale_sc, kMaxR * sizeof(float)));
+        VX_CK(cudaMalloc(&d_stale_su, kMaxR * sizeof(int32_t)));
+        bool xstream_ok = true;
+        for (int iter = 0; iter < 8; ++iter) {
+          const int R_new = (iter & 1) ? 4 : 1;
+          const int D_cur = (iter & 2) ? 1536 : 768;
+          std::vector<int8_t> stale_i8(kMaxR * D_cur, static_cast<int8_t>(0x55 ^ iter));
+          std::vector<float> stale_sc(kMaxR, -99.0f - static_cast<float>(iter));
+          std::vector<int32_t> stale_su(kMaxR, -7777 - iter);
+          std::vector<int8_t> fresh_i8(R_new * D_cur);
+          std::vector<float> fresh_sc(R_new);
+          std::vector<int32_t> fresh_su(R_new);
+          for (int i = 0; i < R_new * D_cur; ++i) {
+            fresh_i8[i] = static_cast<int8_t>(static_cast<int32_t>((rng = rng * 1664525u + 1013904223u) & 255u) - 128);
+          }
+          for (int r = 0; r < R_new; ++r) {
+            fresh_sc[r] = 0.02f + 0.03f * static_cast<float>(r + iter);
+            fresh_su[r] = 1000 + iter * 31 + r;
+          }
+          VX_CK(cudaMemcpyAsync(d_stale_i8, stale_i8.data(), stale_i8.size(), cudaMemcpyHostToDevice, copy_s));
+          VX_CK(cudaMemcpyAsync(d_stale_sc, stale_sc.data(), stale_sc.size() * sizeof(float), cudaMemcpyHostToDevice, copy_s));
+          VX_CK(cudaMemcpyAsync(d_stale_su, stale_su.data(), stale_su.size() * sizeof(int32_t), cudaMemcpyHostToDevice, copy_s));
+          // Simulate unconsumed prefill D2H on copy_stream into the shared h_zi8/h_zsc/h_zsu buffers!
+          VX_CK(cudaMemcpyAsync(h_zi8, d_stale_i8, stale_i8.size(), cudaMemcpyDeviceToHost, copy_s));
+          VX_CK(cudaMemcpyAsync(h_zsc, d_stale_sc, stale_sc.size() * sizeof(float), cudaMemcpyDeviceToHost, copy_s));
+          VX_CK(cudaMemcpyAsync(h_zsu, d_stale_su, stale_su.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, copy_s));
+          VX_CK(cudaEventRecord(ev_d2h, copy_s));
+
+          VX_CK(cudaMemcpyAsync(d_zi8, fresh_i8.data(), fresh_i8.size(), cudaMemcpyHostToDevice, s));
+          VX_CK(cudaMemcpyAsync(d_zsc, fresh_sc.data(), R_new * sizeof(float), cudaMemcpyHostToDevice, s));
+          VX_CK(cudaMemcpyAsync(d_zsu, fresh_su.data(), R_new * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+          // Ordered handoff: compute stream waits on ev_d2h before mapped publish overwrites h_zi8/h_zsc/h_zsu!
+          VX_CK(cudaStreamWaitEvent(s, ev_d2h, 0));
+          ++seq_exp;
+          launch_m5_publish_z_a8_mapped(d_zi8, d_zsc, d_zsu, d_zi8_m, d_zsc_m, d_zsu_m, d_zseq, d_zflg_m, R_new, D_cur, s);
+          (void)cudaStreamQuery(copy_s);
+          (void)cudaStreamQuery(s);
+          const volatile uint32_t* zflg_v = h_zflg;
+          uint32_t spins = 0;
+          while (static_cast<int32_t>(*zflg_v - seq_exp) < 0) {
+            if ((++spins & 4095u) == 0u) {
+              if (cudaStreamQuery(s) == cudaSuccess) break;
+            }
+          }
+          std::atomic_thread_fence(std::memory_order_acquire);
+          if (static_cast<int32_t>(*zflg_v - seq_exp) < 0 ||
+              std::memcmp(h_zi8, fresh_i8.data(), fresh_i8.size()) != 0 ||
+              std::memcmp(h_zsc, fresh_sc.data(), R_new * sizeof(float)) != 0 ||
+              std::memcmp(h_zsu, fresh_su.data(), R_new * sizeof(int32_t)) != 0) {
+            xstream_ok = false;
+          }
+          VX_CK(cudaStreamSynchronize(copy_s));
+          VX_CK(cudaStreamSynchronize(s));
+        }
+        check_report("Cross-stream copy_stream D2H -> mapped z_a8 publish (8-iter spin)", xstream_ok, xstream_ok ? 0.0 : 1.0, 0.0);
+        cudaFree(d_stale_i8); cudaFree(d_stale_sc); cudaFree(d_stale_su);
+        cudaEventDestroy(ev_d2h);
+        cudaStreamDestroy(copy_s);
+      }
+
+      // Multi-iteration CPU->GPU coherent read test (proves zero stale L1/L2 caching on repeated mapped writes!)
+      constexpr int R_c = 4, D_c = 768, kGpuC = 3, kCpuC = 5, kTotC = kGpuC + kCpuC;
+      float *d_gpu_cells = nullptr, *d_z_out = nullptr, *h_cpu_cells = nullptr, *d_cpu_cells_m = nullptr;
+      float *h_cpu_z = nullptr, *d_cpu_z_m = nullptr;
+      int32_t *d_crow = nullptr, *d_cord = nullptr;
+      VX_CK(cudaMalloc(&d_gpu_cells, kGpuC * D_c * sizeof(float)));
+      VX_CK(cudaMalloc(&d_z_out, R_c * D_c * sizeof(float)));
+      VX_CK(cudaMalloc(&d_crow, kTotC * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_cord, kTotC * sizeof(int32_t)));
+      VX_CK(cudaHostAlloc(&h_cpu_cells, kCpuC * D_c * sizeof(float), mf_flags));
+      VX_CK(cudaHostAlloc(&h_cpu_z, R_c * D_c * sizeof(float), mf_flags));
+      VX_CK(cudaHostGetDevicePointer(&d_cpu_cells_m, h_cpu_cells, 0));
+      VX_CK(cudaHostGetDevicePointer(&d_cpu_z_m, h_cpu_z, 0));
+      const int32_t h_crow[kTotC] = {0, 1, 2, 0, 1, 2, 3, 0};
+      const int32_t h_cord[kTotC] = {3, 0, 4, 1, 5, 2, 6, 7};  // interleaved CPU/GPU ascending order!
+      VX_CK(cudaMemcpyAsync(d_crow, h_crow, sizeof(h_crow), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_cord, h_cord, sizeof(h_cord), cudaMemcpyHostToDevice, s));
+      bool coh_ok = true;
+      double max_coh = 0.0;
+      for (int iter = 0; iter < 5; ++iter) {
+        std::vector<float> gpu_c(kGpuC * D_c);
+        for (size_t i = 0; i < gpu_c.size(); ++i) gpu_c[i] = lcg(rng);
+        for (int i = 0; i < kCpuC * D_c; ++i) h_cpu_cells[i] = lcg(rng) + static_cast<float>(iter);
+        for (int i = 0; i < R_c * D_c; ++i) h_cpu_z[i] = lcg(rng) - static_cast<float>(iter);
+        VX_CK(cudaMemcpyAsync(d_gpu_cells, gpu_c.data(), gpu_c.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+        VX_CK(cudaMemsetAsync(d_z_out, 0, R_c * D_c * sizeof(float), s));
+        launch_m5_moe_reduce_cells(d_gpu_cells, d_crow, kTotC, R_c, D_c, d_z_out, s,
+                                   nullptr, d_cord, d_cpu_cells_m, kGpuC);
+        launch_m5_add_inplace(d_z_out, d_cpu_z_m, static_cast<int64_t>(R_c) * D_c, s, true);
+        std::vector<float> got(R_c * D_c);
+        VX_CK(cudaMemcpyAsync(got.data(), d_z_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaStreamSynchronize(s));
+        for (int r = 0; r < R_c; ++r) {
+          for (int d = 0; d < D_c; ++d) {
+            float ref = 0.0f;
+            for (int k = 0; k < kTotC; ++k) {
+              const int c = h_cord[k];
+              if (h_crow[c] == r) {
+                ref += (c >= kGpuC) ? h_cpu_cells[(c - kGpuC) * D_c + d] : gpu_c[c * D_c + d];
+              }
+            }
+            ref += h_cpu_z[r * D_c + d];
+            uint32_t ba = 0, bb = 0;
+            std::memcpy(&ba, &got[r * D_c + d], 4);
+            std::memcpy(&bb, &ref, 4);
+            if (ba != bb) coh_ok = false;
+            max_coh = std::max(max_coh, std::fabs(static_cast<double>(got[r * D_c + d]) - static_cast<double>(ref)));
+          }
+        }
+      }
+      check_report("Mapped CPU->GPU coherent reduce+add_inplace (5-iter bit-exact)", coh_ok, max_coh, 0.0);
+
+      cudaFree(d_ids); cudaFree(d_w); cudaFree(d_zi8); cudaFree(d_zsc); cudaFree(d_zsu);
+      cudaFree(d_rseq); cudaFree(d_zseq);
+      cudaFreeHost(h_ids); cudaFreeHost(h_w); cudaFreeHost(h_zi8); cudaFreeHost(h_zsc); cudaFreeHost(h_zsu);
+      cudaFreeHost(h_rflg); cudaFreeHost(h_zflg);
+      cudaFree(d_gpu_cells); cudaFree(d_z_out); cudaFree(d_crow); cudaFree(d_cord);
+      cudaFreeHost(h_cpu_cells); cudaFreeHost(h_cpu_z);
     }
   }
 

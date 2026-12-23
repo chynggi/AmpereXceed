@@ -99,7 +99,7 @@ void launch_m5_clamped_relu2_counted(float* h, int n_cells_max, int K, float cla
                                      const int* d_counts = nullptr);
 void launch_m5_add2(float* dst, const float* a, const float* b, const float* c_opt, int64_t n,
                     cudaStream_t s);
-void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s);
+void launch_m5_add_inplace(float* dst, const float* src, int64_t n, cudaStream_t s, bool src_coherent = false);
 
 // ---- GDP (Gated Delta Product, H_l local heads, P=3, Dk=128, Dv=64, conv_K=4) ----
 // Compact verify state-replay record per (chain, step, gdp_l, head): k_norm[3*128] + v[3*64] + dec + beta[3] = 580 floats.
@@ -180,6 +180,16 @@ void launch_m5_router_topk(const float* router_logits, const float* exp_bias,
                            bool weights_norm, float routed_scale,
                            int32_t* top_ids, float* top_w, cudaStream_t s);
 
+// Zero-copy mapped pinned GPU->CPU handoff kernels (CUDA-Graph capturable via monotonic device seq counter).
+void launch_m5_publish_router_mapped(const int32_t* d_top_ids, const float* d_top_w,
+                                     int32_t* dst_mapped_ids, float* dst_mapped_w,
+                                     uint32_t* d_seq_counter, uint32_t* dst_mapped_flag,
+                                     int count, cudaStream_t s);
+void launch_m5_publish_z_a8_mapped(const int8_t* d_z_i8, const float* d_z_scale, const int32_t* d_z_sum,
+                                   int8_t* dst_mapped_i8, float* dst_mapped_scale, int32_t* dst_mapped_sum,
+                                   uint32_t* d_seq_counter, uint32_t* dst_mapped_flag,
+                                   int R, int D_lat, cudaStream_t s);
+
 void launch_m5_moe_bucket_resident(const int32_t* top_ids, const float* top_w,
                                    int R, int K_top, int e0, int E_l,
                                    const uint8_t* d_up_slab, size_t up_exp_bytes,
@@ -231,7 +241,8 @@ void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exac
 
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,
-                                const int* d_counts = nullptr, const int* cell_order = nullptr);
+                                const int* d_counts = nullptr, const int* cell_order = nullptr,
+                                const float* host_cell_out = nullptr, int host_cell_base = 0);
 
 // ---- Multi-GPU Zero-Fence LL8 Direct-PUSH & P2P AllReduce + Row Gather/Scatter ----
 struct PeerPtrs8 {

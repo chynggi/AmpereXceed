@@ -17,6 +17,7 @@
 #include "gguf/gguf.h"
 #include "mistral5/mistral5_engine.h"
 #include "mistral5/mistral5_fitq1_cpu.h"
+#include "platform/platform.h"
 #include "serve/chat_template.h"
 #include "serve/tokenizer.h"
 
@@ -785,6 +786,7 @@ void test_fitq1_cpu_avx2_parity() {
       }
       check(max_sc_ref < 1e-3, "FITQ 1.0 CPU scalar packed_linear matches reference decoded matmul");
 
+      const auto cpu_isa_f = vx::platform::isa_flags();
       if (hw_isa != CpuIsa::Scalar) {
         std::vector<float> y_avx(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0f);
         packed_linear_a8_cpu(static_cast<uint8_t>(ct), streams.data(), s_row.data(), out_signs.data(),
@@ -795,6 +797,17 @@ void test_fitq1_cpu_avx2_parity() {
           max_avx_sc = std::max(max_avx_sc, std::fabs(static_cast<double>(y_avx[i]) - static_cast<double>(y_sc[i])));
         }
         check(max_avx_sc < 1e-4, "FITQ 1.0 CPU AVX2 packed_linear matches scalar across all 7 codes");
+      }
+      if (cpu_isa_f.avx2 && cpu_isa_f.fma && cpu_isa_f.f16c && cpu_isa_f.avxvnni) {
+        std::vector<float> y_avxv(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0f);
+        packed_linear_a8_cpu(static_cast<uint8_t>(ct), streams.data(), s_row.data(), out_signs.data(),
+                             unit, c256, rot_out, x_i8.data(), x_scale.data(), x_sum.data(),
+                             R, M, K, y_avxv.data(), CpuIsa::AvxVnni);
+        double max_avxv_sc = 0.0;
+        for (size_t i = 0; i < y_sc.size(); ++i) {
+          max_avxv_sc = std::max(max_avxv_sc, std::fabs(static_cast<double>(y_avxv[i]) - static_cast<double>(y_sc[i])));
+        }
+        check(max_avxv_sc < 1e-4, "FITQ 1.0 CPU Intel AVX-VNNI packed_linear matches scalar across all 7 codes");
       }
       if (hw_isa == CpuIsa::Avx512Vnni) {
         std::vector<float> y_vnni(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0f);
@@ -807,6 +820,8 @@ void test_fitq1_cpu_avx2_parity() {
         }
         check(max_vnni_sc < 1e-4, "FITQ 1.0 CPU AVX-512 VNNI packed_linear matches scalar across all 7 codes");
       }
+      check(std::string(cpu_isa_name(CpuIsa::AvxVnni)) == "avxvnni", "cpu_isa_name(AvxVnni)");
+      check(std::string(cpu_isa_name(CpuIsa::Avx512Vnni)) == "avx512vnni", "cpu_isa_name(Avx512Vnni)");
     }
   }
 
