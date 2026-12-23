@@ -19,7 +19,7 @@
 - **커널 · 투기 디코딩**: 네이티브 **FITQ-128** · **FITQ 1.0 (`.fitq`)** 및 표준 GGUF 커널, **DFlash / DFlash2 / DMTP / Native MTP** 투기 디코딩.
 - **오프로드 · 서빙**: **AVX2 / 제로카피 `mmap` CPU 오프로드**, `--lang-guard`, OpenAI/Anthropic/Ollama 호환 HTTP 서버.
 
-**빠른 이동:** [빠른 시작](#빠른-시작) · [v0.7.2 신기능](#v072-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [타깃 하드웨어](#주요-타깃-하드웨어) · [상세 문서](#상세-문서-안내)
+**빠른 이동:** [빠른 시작](#빠른-시작) · [v0.7.3 신기능](#v073-주요-변경-사항) · [실기 벤치마크](#실기-하드웨어-벤치마크) · [멀티 GPU 최적 조합](#gpu-구성별-최적-조합-가이드-tpep--dflash2--dmtp) · [타깃 하드웨어](#주요-타깃-하드웨어) · [상세 문서](#상세-문서-안내)
 
 ---
 
@@ -110,7 +110,20 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ---
 
-## `v0.7.2` 주요 변경 사항
+## `v0.7.3` 주요 변경 사항
+
+- **Mistral 5 Ampere `sm_86` 커널·오프로드 대개편 (Waves 1–5, PR #52)**:
+  - **Flash-422B & Nano-95B Ampere 커널**: `K <= 8192` FWHT, `Q_l = 32` MQA 256-스레드 타일링, 0-스필 `concat2`/`rot`, Gram-16L GDP 프리필, Double-FP16 TC MQA 디코드, FITQ 1.0 `cp.async` 파이프라이닝, `plain8` 32× 병합 SMEM 에필로그, SIMD `t5` 디코드, `match_any` DSA Top-K.
+  - **오프로드 · 메모리 효율화**: 바이트당 인기도(pop/byte) 기반 VRAM+RAM 패킹, `AVX-512VL+VNNI` 256-bit CPU 하이브리드 커널, Shortcut-MoE 중첩(`VX_M5_OVERLAP_SC`), 32K 1-스윕 슈퍼청크 프리필(`VX_M5_SUPER_CHUNK`), `PrefetchVirtualMemory` + 토큰 임베딩 LRU, Linux 대용량 RAM 고정 안전 가드(`VX_M5_PIN_PCT`), `K32V16` 프리필 FP32-K 정밀도 보존.
+- **Mistral 5 Wave 6 하이브리드 오프로드 & WDDM 튜닝 (PR #53)**:
+  - **Intel VEX `AVX-VNNI`(`CpuIsa::AvxVnni`) + 단일 소스 SIMD `.inl` 통합**: `AVX-512VL+VNNI`·`AVX2`와 함께 런타임 분기 `_mm256_dpbusd_avx_epi32`를 추가하고 7종 16×16 타일 디코더·VNNI 마이크로커널을 단일 소스로 중복 제거.
+  - **추가 DMA 없는 프롬프트 시드 VRAM LRU + `MissBurstBudget`**: 버스트 승격 제한이 포함된 통합 디코드/검증 LRU 플래너와 일반·슈퍼청크 프리필 공용 VRAM 사전 예열.
+  - **제로카피 Mapped Pinned GPU↔CPU 핸드오프 + Coherent Reduce + WDDM 튜닝**: `st.global.wt.u32` mapped 라우터/`z_a8` 게시, `ld.global.cv` 일관성 직접 호스트 리덕션(스필 `0 B`), WDDM 커맨드 버퍼 즉시 플러시(`flush_wddm_stream`), Windows WDDM 오프로드 시 자동 eager MTP 적용(RTX 3060 12GB 95B 8.9% VRAM 기준 `code_c1` 웜 **13.54 → 24.14–32.83 tok/s** / 콜드 **4.41 → 10.49–16.71 tok/s**, `structured_c1` 웜 **35.08 → 42.06–48.02 tok/s** / 콜드 **9.65 → 18.28–22.08 tok/s**, `vx-prefill` 4K **1,010.8 tok/s**).
+
+<details>
+<summary><b>이전 릴리스 주요 성과 (<code>v0.7.2</code> · <code>v0.7.1</code> · <code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+
+### `v0.7.2` — 네이티브 Mistral 5 Pixtral 비전, 비전 메모리·디스크 절감 & REAP/프루닝 MoE 지원
 
 - **네이티브 Mistral 5 / NemoChonk Pixtral 비전 인코더 (CPU + 1레이어 CUDA 스트리밍)**:
   - 30레이어 Pixtral ViT(`VisionArch::Mistral5`), 인접 쌍 2D 축 RoPE, `Mistral3PatchMerger`, `vision_language_adapter` 지원.
@@ -123,9 +136,6 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
   - 트랜잭션 롤백·무결성 검증 지원 [`scripts/fitq_strip_vision.py`](scripts/fitq_strip_vision.py)로 `~1.56~1.70 GB` 무손실 디스크 절감.
 - **REAP 및 무손실 프루닝 Mistral 5 MoE 지원**:
   - REAP 및 데드뉴런 프루닝 NemoChonk 모델을 위해 가변 전문가 수(`E in [1..512]`, 독립 `mtp_E`)와 레이어별 128-정렬 가변 `exp_ff`(`1792..7168`) 지원.
-
-<details>
-<summary><b>이전 릴리스 주요 성과 (<code>v0.7.1</code> · <code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
 
 ### `v0.7.1` — 프로덕션 완성도 강화 (Gemma 4 SigLIP 비전·Q4 FWHT, Mistral 5 범용 양자화, 임베딩, `n=1..16`, 런타임 LoRA 핫로드 & HTTP 하드닝)
 

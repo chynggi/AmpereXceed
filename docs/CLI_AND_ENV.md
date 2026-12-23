@@ -44,14 +44,14 @@ ctest --test-dir build-host --output-on-failure
 
 ```bash
 # Build portable AmpereXceed Docker image (default CUDA 12.9.1 + Ubuntu 22.04 + GCC 13)
-docker build -t amperexceed:v0.7.2 .
-docker run --gpus all -p 8080:8080 -v /path/to/models:/models amperexceed:v0.7.2 \
+docker build -t amperexceed:v0.7.3 .
+docker run --gpus all -p 8080:8080 -v /path/to/models:/models amperexceed:v0.7.3 \
   serve /models/model.gguf --host 0.0.0.0 --port 8080 --api-key "$VX_API_KEY"
 ```
 
 ```powershell
 # Package Windows x64 Ampere release zip + SHA256SUMS.txt (MSVC 2022 + Ninja + CUDA)
-.\scripts\package_windows_release.ps1 -Tag v0.7.2 -ArchLabel "sm86" -BuildDir D:\build-sm86
+.\scripts\package_windows_release.ps1 -Tag v0.7.3 -ArchLabel "sm86" -BuildDir D:\build-sm86
 ```
 
 ---
