@@ -4,6 +4,46 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.7.3] - 2026-12-23
+
+### English — Mistral 5 Ampere `sm_86` Waves 1–6: Flash-422B & Nano-95B Kernels, AVX-VNNI, Prompt-Seeded LRU + `MissBurstBudget`, Zero-Copy Mapped GPU↔CPU Handoff & WDDM Offload Tuning (PR #52, PR #53)
+
+- **Mistral 5 Waves 1–5 Ampere `sm_86` Kernel & Offload Overhaul (PR #52)**:
+  - **Flash-422B & Nano-95B Kernels**: Generalized `K <= 8192` FWHT, `Q_l = 32` MQA 256-thread tiling, zero-spill `concat2`/`rot`, Gram-16L GDP prefill, Double-FP16 TC MQA decode, FITQ 1.0 `cp.async` pipelining, `plain8` `cp.async` 32× coalesced SMEM epilogue, branchless SIMD `t5` decode, and `match_any` DSA Top-K.
+  - **Offload & System Efficiency**: Popularity-per-byte VRAM+RAM expert packing, `AVX-512VL+VNNI` 256-bit CPU hybrid kernels, Shortcut-MoE overlap (`VX_M5_OVERLAP_SC`), 32K single-sweep Layer-First super-chunk prefill (`VX_M5_SUPER_CHUNK`), `PrefetchVirtualMemory` + token-embedding LRU, Linux high-RAM pinning guard (`VX_M5_PIN_PCT`), `drop_cache`, and `K32V16` prefill FP32-K fidelity preservation.
+- **Mistral 5 Wave 6 Hybrid Offload, Zero-Copy Mapped Handoff & WDDM Tuning (PR #53)**:
+  - **Intel VEX `AVX-VNNI` + Single-Source `.inl` Deduplication** (`src/mistral5/mistral5_fitq1_cpu.{h,cpp}`, `*_tile.inl`, `*_vnni.inl`): Runtime-dispatched `_mm256_dpbusd_avx_epi32` (`CpuIsa::AvxVnni`) alongside `AVX-512VL+VNNI` and `AVX2`, sharing one 7-code 16×16 tile decoder and VNNI GEMM microkernel source.
+  - **Zero-Extra-DMA Prompt-Seeded VRAM LRU + Per-Layer `MissBurstBudget`** (`src/mistral5/mistral5_engine.cu`): Unified `W == 1` / `W > 1` decode/verify LRU planner (`plan_lru_decode_misses`) with `MissBurstState` promotion throttling and shared regular + super-chunk prefill VRAM seeding (`plan_prefill_lru_seed`).
+  - **Zero-Copy Mapped Pinned GPU↔CPU Handoff + Coherent Reduce + WDDM Offload Tuning** (`src/mistral5/mistral5_kernels.{cuh,cu}`, `src/mistral5/mistral5_engine.cu`):
+    - Zero-spill (`0 B` stack / `0 B` spill) `m5_publish_router_mapped_kernel` & `m5_publish_z_a8_mapped_kernel` (`st.global.wt.u32`) and coherent `ld.global.cv` direct host reduction in `m5_moe_reduce_cells_kernel` / `m5_add_inplace_kernel<true>`.
+    - Unified `publish_router_handoff` / `publish_z_a8_handoff` helpers with `RankCtx::z_d2h_pending` cross-stream event serialization (`copy_stream` → `stream`).
+    - Added `flush_wddm_stream` (`#ifdef _WIN32` `cudaStreamQuery`) after `prelaunch_shortcut_moe` and before CPU hybrid joins, and auto-disabled 1-layer MTP CUDA graphs on Windows WDDM offload (`prop.tccDriver == 0 && !all_resident`) to avoid WDDM VRAM paging (preserving Linux, TCC, 100%-resident WDDM, and explicit `VX_M5_GRAPH=1`).
+- **Benchmarks & Verification (RTX 3060 12GB WDDM, `NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw`, 8.9% VRAM)**:
+  - `sparkDash/code_c1`: warm GOLD **`13.54 → 24.14–32.83 tok/s`** (`1.78×–2.42×`), cold `rep 0` **`4.41 → 10.49–16.71 tok/s`** (`2.38×–3.79×`), cold TTFT **`5,735 → 3,268–3,510 ms`**, min TTFT **`830 → 577–599 ms`**.
+  - `sparkDash/structured_c1`: warm GOLD **`35.08 → 42.06–48.02 tok/s`** (`105.8–116.2 ms/win`), cold `rep 0` **`9.65 → 18.28–22.08 tok/s`**, cold TTFT **`3,953 → 1,845–2,252 ms`**.
+  - `sparkDash/prose_c1`: warm GOLD **`19.94 tok/s`** (`78.6 ms/win`, min TTFT `549 ms`); `vx-prefill` 4K (`en_4k.tok --ctx 4608`): **`1,010.8 tok/s`** Best-of-3 (`0` failures).
+  - Builds & Tests: Windows MSVC 17.14 + CUDA 13.5 `sm_86` (`-DVX_WERROR=ON`) 0 warnings/errors, Linux x86_64 Host CI PASS, `CTest` **14/14 PASS**, `vx gpu-kcheck --synthetic` **0 failures** (incl. Test 12 cross-stream 8-iter spin & 5-iter coherent reduce), Codex PR Review Gate (`gpt-6.3-astra`, `max`) **`# READY TO MERGE` (P0=0, P1=0)** on both PR #52 and PR #53.
+
+### 한국어 — Mistral 5 Ampere `sm_86` Waves 1–6: Flash-422B & Nano-95B 커널, AVX-VNNI, 프롬프트 시드 LRU + `MissBurstBudget`, 제로카피 Mapped GPU↔CPU 핸드오프 & WDDM 오프로드 튜닝 (PR #52, PR #53)
+
+- **Mistral 5 Waves 1–5 Ampere `sm_86` 커널·오프로드 대개편 (PR #52)**:
+  - **Flash-422B & Nano-95B 커널**: `K <= 8192` FWHT 일반화, `Q_l = 32` MQA 256-스레드 타일링, 0-스필 `concat2`/`rot`, Gram-16L GDP 프리필, Double-FP16 TC MQA 디코드, FITQ 1.0 `cp.async` 파이프라이닝, `plain8` `cp.async` 32× 병합 SMEM 에필로그, 분기 없는 SIMD `t5` 디코드, `match_any` DSA Top-K 적용.
+  - **오프로드 · 시스템 효율**: 바이트당 인기도(pop/byte) 기반 VRAM+RAM 패킹, `AVX-512VL+VNNI` 256-bit CPU 하이브리드 커널, Shortcut-MoE 중첩(`VX_M5_OVERLAP_SC`), 32K 1-스윕 Layer-First 슈퍼청크 프리필(`VX_M5_SUPER_CHUNK`), `PrefetchVirtualMemory` + 토큰 임베딩 LRU, Linux 대용량 RAM 핀 상한 가드(`VX_M5_PIN_PCT`), `drop_cache`, `K32V16` 프리필 FP32-K 정밀도 보존.
+- **Mistral 5 Wave 6 하이브리드 오프로드, 제로카피 Mapped 핸드오프 & WDDM 튜닝 (PR #53)**:
+  - **Intel VEX `AVX-VNNI` + 단일 소스 `.inl` 중복 제거** (`src/mistral5/mistral5_fitq1_cpu.{h,cpp}`, `*_tile.inl`, `*_vnni.inl`): `AVX-512VL+VNNI`·`AVX2`와 함께 런타임 분기 `_mm256_dpbusd_avx_epi32`(`CpuIsa::AvxVnni`)를 추가하고 7종 16×16 타일 디코더와 VNNI GEMM 마이크로커널을 단일 소스로 통합.
+  - **추가 DMA 없는 프롬프트 시드 VRAM LRU + 레이어별 `MissBurstBudget`** (`src/mistral5/mistral5_engine.cu`): `MissBurstState` 버스트 승격 제한을 포함한 `W == 1` / `W > 1` 공용 디코드/검증 LRU 플래너(`plan_lru_decode_misses`) 및 일반·슈퍼청크 프리필 공용 VRAM 시더(`plan_prefill_lru_seed`) 구현.
+  - **제로카피 Mapped Pinned GPU↔CPU 핸드오프 + Coherent Reduce + WDDM 오프로드 튜닝** (`src/mistral5/mistral5_kernels.{cuh,cu}`, `src/mistral5/mistral5_engine.cu`):
+    - 스필 `0 B` (`0 B` 스택 / `0 B` 스필) `m5_publish_router_mapped_kernel`·`m5_publish_z_a8_mapped_kernel`(`st.global.wt.u32`) 및 `m5_moe_reduce_cells_kernel`·`m5_add_inplace_kernel<true>`의 `ld.global.cv` 일관성 직접 호스트 리덕션 추가.
+    - 공용 `publish_router_handoff` / `publish_z_a8_handoff` 헬퍼와 `RankCtx::z_d2h_pending` 크로스-스트림 이벤트 직렬화(`copy_stream` → `stream`) 구현.
+    - `prelaunch_shortcut_moe` 직후와 CPU 하이브리드 합류 직전에 `flush_wddm_stream`(`#ifdef _WIN32` `cudaStreamQuery`)을 추가하고, Windows WDDM 오프로드(`prop.tccDriver == 0 && !all_resident`)에서 WDDM VRAM 페이징을 유발하는 1레이어 MTP CUDA 그래프를 기본 비활성화(Linux·TCC·100% 상주 WDDM·명시적 `VX_M5_GRAPH=1`은 유지).
+- **실측 벤치마크 및 검증 (RTX 3060 12GB WDDM, `NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw`, VRAM 8.9%)**:
+  - `sparkDash/code_c1`: 웜 GOLD **`13.54 → 24.14–32.83 tok/s`**(`1.78×–2.42×`), 콜드 `rep 0` **`4.41 → 10.49–16.71 tok/s`**(`2.38×–3.79×`), 콜드 TTFT **`5,735 → 3,268–3,510 ms`**, 최소 TTFT **`830 → 577–599 ms`**.
+  - `sparkDash/structured_c1`: 웜 GOLD **`35.08 → 42.06–48.02 tok/s`**(`105.8–116.2 ms/win`), 콜드 `rep 0` **`9.65 → 18.28–22.08 tok/s`**, 콜드 TTFT **`3,953 → 1,845–2,252 ms`**.
+  - `sparkDash/prose_c1`: 웜 GOLD **`19.94 tok/s`**(`78.6 ms/win`, 최소 TTFT `549 ms`); `vx-prefill` 4K (`en_4k.tok --ctx 4608`): **`1,010.8 tok/s`** Best-of-3(오류 `0`건).
+  - 빌드 및 테스트: Windows MSVC 17.14 + CUDA 13.5 `sm_86`(`-DVX_WERROR=ON`) 경고/오류 0건, Linux x86_64 Host CI PASS, `CTest` **14/14 PASS**, `vx gpu-kcheck --synthetic` **0 failures**(Test 12 크로스-스트림 8회 스핀·5회 일관성 리덕션 포함), PR #52·PR #53 모두 Codex PR Review Gate(`gpt-6.3-astra`, `max`) **`# READY TO MERGE` (P0=0, P1=0)** 통과.
+
+---
+
 ## [0.7.2] - 2026-12-22
 
 ### Native Mistral 5 / NemoChonk Pixtral Vision, Vision Memory/Disk Savings (`Int8Row`/`Q4_0`/Lazy/Stripper) & REAP / Pruned MoE Support (PR #49)

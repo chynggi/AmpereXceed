@@ -28,6 +28,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(_MSC_VER)
+#include <immintrin.h>
+#endif
+
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "fitq/fitq_file.h"
@@ -56,6 +60,60 @@ inline double ms_since(std::chrono::steady_clock::time_point t0) {
 
 inline float host_sigmoid(float x) {
   return 1.0f / (1.0f + std::exp(-x));
+}
+
+inline void m5_cpu_pause() {
+#if defined(_MSC_VER)
+  _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  asm volatile("yield");
+#else
+  std::this_thread::yield();
+#endif
+}
+
+// Low-latency host poll on a GPU-published monotonic uint32 sequence counter in cacheable mapped pinned RAM.
+// Flushes Windows WDDM command submission immediately and guards against async CUDA errors / deadlocks.
+inline void wait_mapped_flag(const volatile uint32_t* h_flag, uint32_t expected, cudaStream_t s) {
+  auto reached = [&]() -> bool {
+    const uint32_t cur = *h_flag;
+    return static_cast<int32_t>(cur - expected) >= 0;
+  };
+  if (reached()) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return;
+  }
+  cudaError_t q = cudaStreamQuery(s);
+  if (q != cudaSuccess && q != cudaErrorNotReady) VX_CK(q);
+  uint32_t spins = 0;
+  while (!reached()) {
+    if ((++spins & 4095u) == 0u) {
+      q = cudaStreamQuery(s);
+      if (q != cudaSuccess && q != cudaErrorNotReady) VX_CK(q);
+      if (q == cudaSuccess) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (reached()) return;
+        fail("mistral5: mapped handoff flag stalled (expected={}, got={})", expected,
+             static_cast<uint32_t>(*h_flag));
+      }
+    }
+    if (spins < 16384u) m5_cpu_pause();
+    else std::this_thread::yield();
+  }
+  std::atomic_thread_fence(std::memory_order_acquire);
+}
+
+// Flush Windows WDDM user-mode command buffer immediately before host waits or concurrent CPU work
+// (zero-cost no-op on Linux).
+inline void flush_wddm_stream(cudaStream_t s) {
+#ifdef _WIN32
+  cudaError_t q = cudaStreamQuery(s);
+  if (q != cudaSuccess && q != cudaErrorNotReady) VX_CK(q);
+#else
+  (void)s;
+#endif
 }
 
 template <typename Fn>
@@ -535,6 +593,24 @@ struct MoeLayerWeights {
   uint64_t lru_clock = 0;
   uint64_t verify_step = 0;
   std::vector<uint64_t> verify_miss_tick;  // [E_l]: last verify_step where le had a 1-off draft miss
+  struct MissBurstState {
+    float fast_ema = 0.0f;
+    float slow_ema = 0.0f;
+    bool seeded = false;
+    void observe(float misses) {
+      if (!seeded) {
+        fast_ema = misses;
+        slow_ema = misses;
+        seeded = true;
+      } else {
+        fast_ema = 0.35f * misses + 0.65f * fast_ema;
+        slow_ema = 0.08f * misses + 0.92f * slow_ema;
+      }
+    }
+    bool in_burst() const {
+      return seeded && fast_ema > std::max(3.0f, slow_ema * 1.45f);
+    }
+  } miss_burst;
   std::vector<size_t> h_off_up;      // [E_l]: byte offset in h_up_slab, or SIZE_MAX if not stored in h_up_slab
   std::vector<size_t> h_off_dn;      // [E_l]: byte offset in h_down_slab, or SIZE_MAX if not stored in h_down_slab
 
@@ -560,7 +636,7 @@ struct MoeLayerWeights {
   }
   const uint8_t* host_up(int le) const {
     if (!h_up_slab) return nullptr;
-    if (lru_enabled) {
+    if (!h_off_up.empty()) {
       const size_t off = h_off_up[static_cast<size_t>(le)];
       return (off != std::numeric_limits<size_t>::max()) ? (h_up_slab + off) : nullptr;
     }
@@ -570,7 +646,7 @@ struct MoeLayerWeights {
   }
   const uint8_t* host_down(int le) const {
     if (!h_down_slab) return nullptr;
-    if (lru_enabled) {
+    if (!h_off_dn.empty()) {
       const size_t off = h_off_dn[static_cast<size_t>(le)];
       return (off != std::numeric_limits<size_t>::max()) ? (h_down_slab + off) : nullptr;
     }
@@ -880,6 +956,10 @@ struct RankCtx {
   float* d_exp_cell_out = nullptr;    // [det_cells_cap, D_lat]
   int32_t* d_exp_all_cell_row = nullptr;  // [det_cells_cap]
   int32_t* d_exp_cell_order = nullptr;    // [det_cells_cap]
+  static constexpr int kOrderedMetaSlots = 4;
+  int32_t* h_exp_all_cell_row[kOrderedMetaSlots] = {};  // pinned ring-buffer for zero-stall ordered reduce H2D
+  int32_t* h_exp_cell_order[kOrderedMetaSlots] = {};
+  int ordered_meta_slot = 0;
   int max_cells_cap = 0;
   int det_cells_cap = 0;
   uint64_t* d_exp_ptrs_up = nullptr;
@@ -968,6 +1048,27 @@ struct RankCtx {
   int32_t* h_cpu_z_sum = nullptr;   // [max(buf_rows, super_rows_cap)]
   float* h_cpu_z_out = nullptr;     // [max(buf_rows, super_rows_cap), D_lat]
   float* h_cpu_cell_out = nullptr;  // [det_cells_cap, D_lat] for lock-free ascending-le GPU+CPU reduction
+
+  // Zero-copy cacheable mapped pinned GPU<->CPU handoff state (NO WriteCombined so CPU reads stay cached!)
+  bool can_map_host = false;
+  bool mapped_handoff_ok = false;
+  bool mapped_z_handoff_ok = false;
+  bool z_d2h_pending = false;
+  int32_t* d_top_ids_mapped = nullptr;
+  float* d_top_w_mapped = nullptr;
+  uint32_t* h_router_flag = nullptr;
+  uint32_t* d_router_flag = nullptr;
+  uint32_t* d_router_seq = nullptr;
+  uint32_t router_seq_expected = 0;
+  uint32_t* h_z_flag = nullptr;
+  uint32_t* d_z_flag = nullptr;
+  uint32_t* d_z_seq = nullptr;
+  uint32_t z_seq_expected = 0;
+  int8_t* d_cpu_z_i8_mapped = nullptr;
+  float* d_cpu_z_scale_mapped = nullptr;
+  int32_t* d_cpu_z_sum_mapped = nullptr;
+  float* d_cpu_z_out_mapped = nullptr;
+  float* d_cpu_cell_out_mapped = nullptr;
 };
 
 struct SlotMeta {
@@ -1034,6 +1135,16 @@ struct GraphEntry {
   bool used_draft_lm[kMaxWorld] = {};
 };
 
+struct ScPrelaunchState {
+  bool active = false;
+  bool router_mapped = false;
+  uint32_t router_seq = 0;
+  std::vector<uint8_t> hyb;
+  std::vector<uint8_t> t0;
+  std::vector<uint8_t> z_mapped;
+  std::vector<uint32_t> z_seq;
+};
+
 }  // namespace
 
 struct Mistral5Engine::Impl {
@@ -1097,6 +1208,7 @@ struct Mistral5Engine::Impl {
   bool all_resident = false;
   int super_chunk_cap = 0;
   bool cpu_hybrid_enabled = false;
+  bool overlap_sc_enabled = true;
   std::unique_ptr<fitq1_cpu::Fitq1CpuPool> cpu_pool;
   double dec1_cpu_frac = 0.78;
   double decv_cpu_frac = 0.78;
@@ -1823,13 +1935,24 @@ struct Mistral5Engine::Impl {
       }
     }
 
+    bool any_mmap_offload = false;
     for (int r = 0; r < W; ++r) {
       uint64_t rank_exp = 0, rank_res = 0;
-      bool rank_off = false;
-      load_rank_experts(ranks[static_cast<size_t>(r)], planned_super, rank_exp, rank_res, rank_off);
+      bool rank_off = false, rank_mmap = false;
+      load_rank_experts(ranks[static_cast<size_t>(r)], planned_super, rank_exp, rank_res, rank_off, rank_mmap);
       total_exp_bytes_all += rank_exp;
       total_res_bytes_all += rank_res;
       if (rank_off || rank_res < rank_exp) any_offload = true;
+      if (rank_mmap) any_mmap_offload = true;
+    }
+    // Evict duplicate OS page-cache pages after pinned host slabs are populated (prevents 192-256 GB host RAM
+    // double-residency OOM on 422B FITQ models!) and switch mmap offload from sequential readahead to random!
+    if (mf->is_fitq() && mf->fitq()) {
+      const auto& ff = *mf->fitq();
+      ff.mapped_file().drop_cache(!any_mmap_offload);
+      if (any_mmap_offload) {
+        ff.mapped_file().advise_random();
+      }
     }
 
     all_resident = !any_offload;
@@ -1865,7 +1988,13 @@ struct Mistral5Engine::Impl {
       }
     }
     {
-      // Enable hybrid GPU + CPU AVX2 FITQ 1.0 MoE offload ONLY when offloading is active in non-deterministic mode!
+      overlap_sc_enabled = true;
+      if (const char* ov = std::getenv("VX_M5_OVERLAP_SC"); ov && *ov) {
+        std::string s(ov);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "0" || s == "off" || s == "false") overlap_sc_enabled = false;
+      }
+      // Enable hybrid GPU + CPU AVX2 / AVX-512 VNNI FITQ 1.0 MoE offload ONLY when offloading is active in non-deterministic mode!
       // Zero threads and zero pinned host scratch are allocated on 100%-resident GPUs or exact/reproducible modes.
       const char* hyb_env = std::getenv("VX_M5_CPU_HYBRID");
       bool want_hyb = true;
@@ -1880,7 +2009,7 @@ struct Mistral5Engine::Impl {
           (mf->is_fitq() || (mtp_mf && mtp_mf->is_fitq())) && want_hyb) {
         const auto isa = fitq1_cpu::select_cpu_isa();
         const int n_thr = fitq1_cpu::default_cpu_threads();
-        if (force_hyb || (isa == fitq1_cpu::CpuIsa::Avx2 && n_thr >= 2)) {
+        if (force_hyb || (isa != fitq1_cpu::CpuIsa::Scalar && n_thr >= 2)) {
           cpu_pool = std::make_unique<fitq1_cpu::Fitq1CpuPool>(n_thr, isa);
           cpu_hybrid_enabled = true;
           dec1_cpu_frac = (n_thr >= 12) ? 0.84 : (n_thr >= 6 ? 0.65 : 0.40);
@@ -1892,31 +2021,61 @@ struct Mistral5Engine::Impl {
             RankCtx& Rk = ranks[static_cast<size_t>(r)];
             const int cpu_rows = std::max(Rk.buf_rows, Rk.super_rows_cap);
             VX_CK(cudaSetDevice(Rk.dev));
-            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_cpu_z_i8, static_cast<size_t>(cpu_rows) * static_cast<size_t>(D_lat),
-                                      cudaHostAllocPortable));
-            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_cpu_z_scale, static_cast<size_t>(cpu_rows) * sizeof(float),
-                                      cudaHostAllocPortable));
-            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_cpu_z_sum, static_cast<size_t>(cpu_rows) * sizeof(int32_t),
-                                      cudaHostAllocPortable));
+            const unsigned hflags = cudaHostAllocPortable | (Rk.can_map_host ? cudaHostAllocMapped : 0u);
+            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_cpu_z_i8, static_cast<size_t>(cpu_rows) * static_cast<size_t>(D_lat), hflags));
+            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_cpu_z_scale, static_cast<size_t>(cpu_rows) * sizeof(float), hflags));
+            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_cpu_z_sum, static_cast<size_t>(cpu_rows) * sizeof(int32_t), hflags));
             VX_CK_ALLOC(cudaHostAlloc(&Rk.h_cpu_z_out,
                                       static_cast<size_t>(cpu_rows) * static_cast<size_t>(D_lat) * sizeof(float),
-                                      cudaHostAllocPortable));
+                                      hflags));
             VX_CK_ALLOC(cudaHostAlloc(&Rk.h_cpu_cell_out,
                                       static_cast<size_t>(Rk.det_cells_cap) * static_cast<size_t>(D_lat) * sizeof(float),
-                                      cudaHostAllocPortable));
+                                      hflags));
+            if (Rk.can_map_host) {
+              void *p_i8 = nullptr, *p_sc = nullptr, *p_su = nullptr, *p_zo = nullptr, *p_co = nullptr;
+              if (cudaHostGetDevicePointer(&p_i8, Rk.h_cpu_z_i8, 0) == cudaSuccess &&
+                  cudaHostGetDevicePointer(&p_sc, Rk.h_cpu_z_scale, 0) == cudaSuccess &&
+                  cudaHostGetDevicePointer(&p_su, Rk.h_cpu_z_sum, 0) == cudaSuccess &&
+                  cudaHostGetDevicePointer(&p_zo, Rk.h_cpu_z_out, 0) == cudaSuccess &&
+                  cudaHostGetDevicePointer(&p_co, Rk.h_cpu_cell_out, 0) == cudaSuccess) {
+                Rk.d_cpu_z_i8_mapped = static_cast<int8_t*>(p_i8);
+                Rk.d_cpu_z_scale_mapped = static_cast<float*>(p_sc);
+                Rk.d_cpu_z_sum_mapped = static_cast<int32_t*>(p_su);
+                Rk.d_cpu_z_out_mapped = static_cast<float*>(p_zo);
+                Rk.d_cpu_cell_out_mapped = static_cast<float*>(p_co);
+                Rk.mapped_z_handoff_ok = Rk.mapped_handoff_ok;
+              } else {
+                (void)cudaGetLastError();
+              }
+            }
           }
         }
       }
     }
+    bool any_wddm = false;
+#ifdef _WIN32
+    for (int r = 0; r < W; ++r) {
+      cudaDeviceProp prop{};
+      if (cudaGetDeviceProperties(&prop, ranks[static_cast<size_t>(r)].dev) == cudaSuccess && prop.tccDriver == 0) {
+        any_wddm = true;
+      }
+    }
+#endif
     const char* graph_env = std::getenv("VX_M5_GRAPH");
     const bool graph_want = !(graph_env && *graph_env && std::atoi(graph_env) == 0);
+    const bool graph_force = (graph_env && *graph_env && std::atoi(graph_env) > 0);
     graphs_enabled = graph_want && all_resident && !trace_on && !prof_on && !cfg.exact_mode && (W == 1 || ll8_enabled);
     bool mtp_all_res = (mtp_mf != nullptr);
     for (int r = 0; r < W && mtp_all_res; ++r) {
       const auto& mm = ranks[static_cast<size_t>(r)].mtp.moe;
       if (mm.n_res < mm.E_l) mtp_all_res = false;
     }
-    mtp_graphs_enabled = graph_want && mtp_all_res && !trace_on && !prof_on && !cfg.exact_mode && (W == 1 || ll8_enabled);
+    // On Windows WDDM when offloading (!all_resident), CUDA Graph instantiation for the 1-layer MTP
+    // sidecar triggers WDDM VRAM paging and graph<->eager context stalls (+5s cold TTFT, ~2x slower cold
+    // decode); keep eager MTP by default on WDDM offload unless explicitly forced via VX_M5_GRAPH=1.
+    const bool mtp_graph_ok = (!any_wddm || all_resident || graph_force);
+    mtp_graphs_enabled = graph_want && mtp_graph_ok && mtp_all_res && !trace_on && !prof_on && !cfg.exact_mode &&
+                         (W == 1 || ll8_enabled);
     if (prof_on) {
       VX_CK(cudaSetDevice(ranks[0].dev));
       VX_CK(cudaEventCreate(&prof_e0));
@@ -2327,6 +2486,27 @@ struct Mistral5Engine::Impl {
     if (Rk.h_cpu_z_sum) { cudaFreeHost(Rk.h_cpu_z_sum); Rk.h_cpu_z_sum = nullptr; }
     if (Rk.h_cpu_z_out) { cudaFreeHost(Rk.h_cpu_z_out); Rk.h_cpu_z_out = nullptr; }
     if (Rk.h_cpu_cell_out) { cudaFreeHost(Rk.h_cpu_cell_out); Rk.h_cpu_cell_out = nullptr; }
+    if (Rk.h_router_flag) { cudaFreeHost(Rk.h_router_flag); Rk.h_router_flag = nullptr; }
+    if (Rk.h_z_flag) { cudaFreeHost(Rk.h_z_flag); Rk.h_z_flag = nullptr; }
+    free_dev(reinterpret_cast<void*&>(Rk.d_router_seq));
+    free_dev(reinterpret_cast<void*&>(Rk.d_z_seq));
+    Rk.d_top_ids_mapped = nullptr;
+    Rk.d_top_w_mapped = nullptr;
+    Rk.d_router_flag = nullptr;
+    Rk.d_z_flag = nullptr;
+    Rk.d_cpu_z_i8_mapped = nullptr;
+    Rk.d_cpu_z_scale_mapped = nullptr;
+    Rk.d_cpu_z_sum_mapped = nullptr;
+    Rk.d_cpu_z_out_mapped = nullptr;
+    Rk.d_cpu_cell_out_mapped = nullptr;
+    Rk.can_map_host = false;
+    Rk.mapped_handoff_ok = false;
+    Rk.mapped_z_handoff_ok = false;
+    Rk.z_d2h_pending = false;
+    for (int os = 0; os < RankCtx::kOrderedMetaSlots; ++os) {
+      if (Rk.h_exp_all_cell_row[os]) { cudaFreeHost(Rk.h_exp_all_cell_row[os]); Rk.h_exp_all_cell_row[os] = nullptr; }
+      if (Rk.h_exp_cell_order[os]) { cudaFreeHost(Rk.h_exp_cell_order[os]); Rk.h_exp_cell_order[os] = nullptr; }
+    }
     for (int p = 0; p < 2; ++p) {
       if (Rk.ar_ready[p]) { cudaEventDestroy(Rk.ar_ready[p]); Rk.ar_ready[p] = nullptr; }
       if (Rk.ar_done[p]) { cudaEventDestroy(Rk.ar_done[p]); Rk.ar_done[p] = nullptr; }
@@ -3650,8 +3830,10 @@ struct Mistral5Engine::Impl {
       }
       VX_CK_ALLOC(cudaHostAlloc(&Rk.h_ar_buf, ar_elems * sizeof(float), cudaHostAllocPortable));
     }
-    const int max_k_q8 = std::max({D, D_lat, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, 2 * D});
-    VX_CK_ALLOC(cudaMalloc(&Rk.d_q8_x, static_cast<size_t>(br) * static_cast<size_t>((max_k_q8 + 31) / 32) * 36));
+    if (!mf->is_fitq() || mtp_mf) {
+      const int max_k_q8 = std::max({D, D_lat, Rk.F_l, Rk.SF_l, Rk.Q_l * 256, Rk.H_l * 64, 2 * D});
+      VX_CK_ALLOC(cudaMalloc(&Rk.d_q8_x, static_cast<size_t>(br) * static_cast<size_t>((max_k_q8 + 31) / 32) * 36));
+    }
 
     // MoE grouped FITQ-128 / FITQ 1.0 / standard GGUF scratch (lean cell_tmp lets FITQ 1.0 use 4096-cell batches!).
     const int cap_limit = low_vram ? (mf->is_fitq() ? 4096 : 2560) : ((br > 1024 && W >= 4) ? 20480 : 10240);
@@ -3661,10 +3843,10 @@ struct Mistral5Engine::Impl {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_z_xq, static_cast<size_t>(br) * (D_lat >> 7) * sizeof(kern::FitqAct128)));
       VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_hq, static_cast<size_t>(Rk.max_cells_cap) * (max_exp_ff >> 7) * sizeof(kern::FitqAct128)));
     }
-    if (cfg.exact_mode || (mf->is_fitq() && D_lat > 4096)) {
+    if (cfg.exact_mode || (mf->is_fitq() && D_lat > 8192)) {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_z_rot_f32, static_cast<size_t>(br) * D_lat * sizeof(float)));
     }
-    if (cfg.exact_mode || (mf->is_fitq() && max_exp_ff > 4096)) {
+    if (cfg.exact_mode || (mf->is_fitq() && max_exp_ff > 8192)) {
       VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_h_rot, static_cast<size_t>(Rk.max_cells_cap) * max_exp_ff * sizeof(float)));
     }
     if (mf->is_fitq()) {
@@ -3672,7 +3854,7 @@ struct Mistral5Engine::Impl {
       VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_i8, static_cast<size_t>(br) * static_cast<size_t>(max_k_fitq1)));
       VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_scale, static_cast<size_t>(br) * sizeof(float)));
       VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_sum, static_cast<size_t>(br) * sizeof(int32_t)));
-      if (cfg.exact_mode || max_k_fitq1 > 4096) {
+      if (cfg.exact_mode || max_k_fitq1 > 8192) {
         VX_CK_ALLOC(cudaMalloc(&Rk.fitq1_act.x_rot_f32,
                                static_cast<size_t>(br) * static_cast<size_t>(max_k_fitq1) * sizeof(float)));
       }
@@ -3706,6 +3888,12 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_cell_out, static_cast<size_t>(Rk.det_cells_cap) * D_lat * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_all_cell_row, static_cast<size_t>(Rk.det_cells_cap) * sizeof(int32_t)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_cell_order, static_cast<size_t>(Rk.det_cells_cap) * sizeof(int32_t)));
+    for (int os = 0; os < RankCtx::kOrderedMetaSlots; ++os) {
+      VX_CK_ALLOC(cudaHostAlloc(&Rk.h_exp_all_cell_row[os],
+                                static_cast<size_t>(Rk.det_cells_cap) * sizeof(int32_t), cudaHostAllocPortable));
+      VX_CK_ALLOC(cudaHostAlloc(&Rk.h_exp_cell_order[os],
+                                static_cast<size_t>(Rk.det_cells_cap) * sizeof(int32_t), cudaHostAllocPortable));
+    }
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_ptrs_up, static_cast<size_t>(max_E) * sizeof(uint64_t)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_ptrs_down, static_cast<size_t>(max_E) * sizeof(uint64_t)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_exp_starts, static_cast<size_t>(max_E + 1) * sizeof(int32_t)));
@@ -3737,8 +3925,42 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_topk_cnt, static_cast<size_t>(kLl8MaxRows) * sizeof(int32_t)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_trace7, 7 * sizeof(float)));
 
-    VX_CK_ALLOC(cudaHostAlloc(&Rk.h_top_ids, static_cast<size_t>(br) * K_top * sizeof(int32_t), cudaHostAllocPortable));
-    VX_CK_ALLOC(cudaHostAlloc(&Rk.h_top_w, static_cast<size_t>(br) * K_top * sizeof(float), cudaHostAllocPortable));
+    cudaDeviceProp map_prop{};
+    Rk.can_map_host =
+        (cudaGetDeviceProperties(&map_prop, Rk.dev) == cudaSuccess && map_prop.canMapHostMemory != 0);
+    const unsigned top_hflags = cudaHostAllocPortable | (Rk.can_map_host ? cudaHostAllocMapped : 0u);
+    VX_CK_ALLOC(cudaHostAlloc(&Rk.h_top_ids, static_cast<size_t>(br) * K_top * sizeof(int32_t), top_hflags));
+    VX_CK_ALLOC(cudaHostAlloc(&Rk.h_top_w, static_cast<size_t>(br) * K_top * sizeof(float), top_hflags));
+    if (Rk.can_map_host) {
+      void *p_ids = nullptr, *p_w = nullptr, *p_rf = nullptr, *p_zf = nullptr;
+      if (cudaHostAlloc(&Rk.h_router_flag, 64, top_hflags) == cudaSuccess &&
+          cudaHostAlloc(&Rk.h_z_flag, 64, top_hflags) == cudaSuccess &&
+          cudaMalloc(&Rk.d_router_seq, sizeof(uint32_t)) == cudaSuccess &&
+          cudaMalloc(&Rk.d_z_seq, sizeof(uint32_t)) == cudaSuccess &&
+          cudaMemset(Rk.d_router_seq, 0, sizeof(uint32_t)) == cudaSuccess &&
+          cudaMemset(Rk.d_z_seq, 0, sizeof(uint32_t)) == cudaSuccess &&
+          cudaHostGetDevicePointer(&p_ids, Rk.h_top_ids, 0) == cudaSuccess &&
+          cudaHostGetDevicePointer(&p_w, Rk.h_top_w, 0) == cudaSuccess &&
+          cudaHostGetDevicePointer(&p_rf, Rk.h_router_flag, 0) == cudaSuccess &&
+          cudaHostGetDevicePointer(&p_zf, Rk.h_z_flag, 0) == cudaSuccess) {
+        std::memset(Rk.h_router_flag, 0, 64);
+        std::memset(Rk.h_z_flag, 0, 64);
+        Rk.d_top_ids_mapped = static_cast<int32_t*>(p_ids);
+        Rk.d_top_w_mapped = static_cast<float*>(p_w);
+        Rk.d_router_flag = static_cast<uint32_t*>(p_rf);
+        Rk.d_z_flag = static_cast<uint32_t*>(p_zf);
+        Rk.router_seq_expected = 0;
+        Rk.z_seq_expected = 0;
+        Rk.mapped_handoff_ok = true;
+      } else {
+        (void)cudaGetLastError();
+        if (Rk.h_router_flag) { cudaFreeHost(Rk.h_router_flag); Rk.h_router_flag = nullptr; }
+        if (Rk.h_z_flag) { cudaFreeHost(Rk.h_z_flag); Rk.h_z_flag = nullptr; }
+        free_dev(reinterpret_cast<void*&>(Rk.d_router_seq));
+        free_dev(reinterpret_cast<void*&>(Rk.d_z_seq));
+        Rk.mapped_handoff_ok = false;
+      }
+    }
     VX_CK_ALLOC(cudaHostAlloc(&Rk.h_argmax_val, static_cast<size_t>(br) * sizeof(float), cudaHostAllocPortable));
     VX_CK_ALLOC(cudaHostAlloc(&Rk.h_argmax_idx, static_cast<size_t>(br) * sizeof(int32_t), cudaHostAllocPortable));
     VX_CK_ALLOC(cudaHostAlloc(&Rk.h_topk_vals, static_cast<size_t>(kLl8MaxRows) * kMaxGpuTopK * sizeof(float), cudaHostAllocPortable));
@@ -3868,9 +4090,21 @@ struct Mistral5Engine::Impl {
     uint64_t stream_row_b = 0, row_b = 0;
     compute_super_chunk_row_bytes(stream_row_b, row_b);
     const uint64_t existing_stream_b = static_cast<uint64_t>(br) * stream_row_b;
+    uint64_t auto_cap = std::min<uint64_t>((rem_budget * 17ULL) / 100ULL, 660ULL << 20);
+    int auto_hard_max = 16384;
+    if (env_super < 0 && total_need > rem_budget * 6ULL) {
+      // Ultra-low-residency offload (<16% VRAM, e.g. Flash-422B on 24 GB): cutting 16K..32K prefill down
+      // to 1 sweep saves ~170 GB of PCIe weight re-streaming per sweep while costing <1% residency!
+      if (cfg.max_context > 16384 && rem_budget >= (5ULL << 30)) {
+        auto_cap = std::min<uint64_t>((rem_budget * 40ULL) / 100ULL, 2500ULL << 20);
+        auto_hard_max = 32768;
+      } else {
+        auto_cap = std::min<uint64_t>((rem_budget * 32ULL) / 100ULL, 1280ULL << 20);
+      }
+    }
     uint64_t avail_cap = (env_super > 0)
                              ? ((vram_free > margin_b + stage_b) ? (vram_free - margin_b - stage_b) : 0ULL)
-                             : std::min<uint64_t>((rem_budget * 17ULL) / 100ULL, 660ULL << 20);
+                             : auto_cap;
     if (env_super < 0 && total_need > rem_budget) {
       const uint64_t offload_b = total_need - rem_budget;
       // On high-residency (>75% VRAM) setups (e.g. 2x3090 at 93-98% VRAM), keep super-chunk lean so
@@ -3879,7 +4113,7 @@ struct Mistral5Engine::Impl {
         avail_cap = std::min<uint64_t>(avail_cap, std::min<uint64_t>(offload_b / 4ULL, 200ULL << 20));
       }
     }
-    const int hard_max = std::min(cfg.max_context, (env_super > 0) ? std::min(env_super, 32768) : 16384);
+    const int hard_max = std::min(cfg.max_context, (env_super > 0) ? std::min(env_super, 32768) : auto_hard_max);
     int cand = static_cast<int>(std::min<uint64_t>(
         static_cast<uint64_t>(hard_max), (avail_cap + existing_stream_b) / std::max<uint64_t>(1ULL, row_b)));
     cand = (cand / cfg.prefill_chunk) * cfg.prefill_chunk;
@@ -3887,7 +4121,8 @@ struct Mistral5Engine::Impl {
   }
 
   void load_rank_experts(RankCtx& Rk, int target_super_cap,
-                         uint64_t& out_total_bytes, uint64_t& out_res_bytes, bool& out_any_offload) {
+                         uint64_t& out_total_bytes, uint64_t& out_res_bytes,
+                         bool& out_any_offload, bool& out_use_mmap_offload) {
     VX_CK(cudaSetDevice(Rk.dev));
     struct MoeRef {
       const gguf::ModelFiles* src_mf;
@@ -3908,6 +4143,7 @@ struct Mistral5Engine::Impl {
     out_total_bytes = 0;
     out_res_bytes = 0;
     out_any_offload = false;
+    out_use_mmap_offload = false;
     if (refs.empty()) return;
 
     size_t max_up_b = 0, max_dn_b = 0;
@@ -3972,12 +4208,24 @@ struct Mistral5Engine::Impl {
           Rk.d_super_z_out = new_zout;
           Rk.super_rows_cap = cand;
           if (Rk.rank == 0) {
+            Rk.d_top_ids_mapped = nullptr;
+            Rk.d_top_w_mapped = nullptr;
             if (Rk.h_top_ids) { cudaFreeHost(Rk.h_top_ids); Rk.h_top_ids = nullptr; }
             if (Rk.h_top_w) { cudaFreeHost(Rk.h_top_w); Rk.h_top_w = nullptr; }
-            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_top_ids, static_cast<size_t>(cand) * K_top * sizeof(int32_t),
-                                      cudaHostAllocPortable));
-            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_top_w, static_cast<size_t>(cand) * K_top * sizeof(float),
-                                      cudaHostAllocPortable));
+            const unsigned top_hflags = cudaHostAllocPortable | (Rk.can_map_host ? cudaHostAllocMapped : 0u);
+            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_top_ids, static_cast<size_t>(cand) * K_top * sizeof(int32_t), top_hflags));
+            VX_CK_ALLOC(cudaHostAlloc(&Rk.h_top_w, static_cast<size_t>(cand) * K_top * sizeof(float), top_hflags));
+            if (Rk.can_map_host) {
+              void *p_ids = nullptr, *p_w = nullptr;
+              if (cudaHostGetDevicePointer(&p_ids, Rk.h_top_ids, 0) == cudaSuccess &&
+                  cudaHostGetDevicePointer(&p_w, Rk.h_top_w, 0) == cudaSuccess) {
+                Rk.d_top_ids_mapped = static_cast<int32_t*>(p_ids);
+                Rk.d_top_w_mapped = static_cast<float*>(p_w);
+              } else {
+                (void)cudaGetLastError();
+                Rk.mapped_handoff_ok = false;
+              }
+            }
           }
           budget = (budget > net_b) ? (budget - net_b) : 0ULL;
         } else {
@@ -3990,9 +4238,56 @@ struct Mistral5Engine::Impl {
       }
     }
 
-    // Distribute VRAM expert budget: prioritize 100% VRAM residency for the single MTP layer first (when it fits
-    // within 75% of budget), then distribute remaining VRAM evenly across trunk MoE layers.
+    // Pre-load optional fitq_stats.json popularity counts BEFORE VRAM slot budgeting so pruned heterogeneous layers
+    // (e.g., Flash-422B exp_ff=1792..7168) and skewed layers allocate VRAM slots by popularity-per-byte!
     const int n_refs = static_cast<int>(refs.size());
+    std::vector<uint64_t> fitq1_pop;
+    bool any_fitq1_ref = false;
+    for (int i = 0; i < n_refs; ++i) {
+      if (refs[static_cast<size_t>(i)].m->is_fitq1) { any_fitq1_ref = true; break; }
+    }
+    if (need_offload && any_fitq1_ref && mf->is_fitq() && mf->fitq()) {
+      const auto& ff = *mf->fitq();
+      ff.verify_used_source_file("fitq_stats.json");
+      fitq1_pop = parse_fitq1_expert_popularity(
+          ff.folder() / "fitq_stats.json", ff.names().layers, ff.names().experts, hp.n_layer, E);
+    }
+
+    // Build per-layer hot-first expert ordering and normalized layer probability sums before VRAM & RAM budgeting.
+    std::vector<std::vector<int>> ref_order(static_cast<size_t>(n_refs));
+    std::vector<double> layer_pop_sum(static_cast<size_t>(n_refs), 0.0);
+    if (need_offload) {
+      for (int i = 0; i < n_refs; ++i) {
+        const auto& rf = refs[static_cast<size_t>(i)];
+        const MoeLayerWeights& m = *rf.m;
+        if (!m.is_fitq1) continue;
+        auto& ord = ref_order[static_cast<size_t>(i)];
+        ord.resize(static_cast<size_t>(m.E_l));
+        std::iota(ord.begin(), ord.end(), 0);
+        if (!fitq1_pop.empty() && rf.layer_idx >= 0 && rf.layer_idx < hp.n_layer) {
+          const uint64_t* lpop = fitq1_pop.data() + static_cast<size_t>(rf.layer_idx) * static_cast<size_t>(E);
+          double lsum = 0.0;
+          for (int le = 0; le < m.E_l; ++le) lsum += static_cast<double>(lpop[static_cast<size_t>(m.e0 + le)]);
+          layer_pop_sum[static_cast<size_t>(i)] = lsum;
+          std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
+            return lpop[static_cast<size_t>(m.e0 + a)] > lpop[static_cast<size_t>(m.e0 + b)];
+          });
+        }
+      }
+    }
+    auto expert_norm_prob = [&](int ref_i, int le) -> double {
+      const auto& rf = refs[static_cast<size_t>(ref_i)];
+      const MoeLayerWeights& m = *rf.m;
+      const double lsum = layer_pop_sum[static_cast<size_t>(ref_i)];
+      if (lsum > 0.0 && !fitq1_pop.empty() && rf.layer_idx >= 0 && rf.layer_idx < hp.n_layer) {
+        const uint64_t* lpop = fitq1_pop.data() + static_cast<size_t>(rf.layer_idx) * static_cast<size_t>(E);
+        return static_cast<double>(lpop[static_cast<size_t>(m.e0 + le)]) / lsum;
+      }
+      return 1.0 / static_cast<double>(std::max(1, m.E_l));
+    };
+
+    // Distribute VRAM expert budget: prioritize 100% VRAM residency for the single MTP layer first (when it fits
+    // within 75% of budget), then greedily pack highest (normalized_popularity / slot_stride_bytes) slots across layers!
     std::vector<int> res_per_ref(static_cast<size_t>(n_refs), 0);
     if (!need_offload) {
       for (int i = 0; i < n_refs; ++i) res_per_ref[static_cast<size_t>(i)] = refs[static_cast<size_t>(i)].m->E_l;
@@ -4007,43 +4302,36 @@ struct Mistral5Engine::Impl {
           rem -= mtp_need;
         }
       }
-      bool added = true;
-      while (added) {
-        added = false;
+      while (true) {
+        int best_i = -1;
+        double best_score = -1.0;
+        int best_cur = std::numeric_limits<int>::max();
         for (int i = 0; i < n_refs; ++i) {
           const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
           const int cur = res_per_ref[static_cast<size_t>(i)];
           if (cur >= m.E_l) continue;
           // Use uniform slot stride (up_exp_bytes + down_exp_bytes) for dynamic LRU swap safety!
           const uint64_t need = m.up_exp_bytes + m.down_exp_bytes;
-          if (need <= rem) {
-            rem -= need;
-            res_per_ref[static_cast<size_t>(i)] = cur + 1;
-            added = true;
+          if (need == 0 || need > rem) continue;
+          const int le = (m.is_fitq1 && !ref_order[static_cast<size_t>(i)].empty())
+                             ? ref_order[static_cast<size_t>(i)][static_cast<size_t>(cur)]
+                             : cur;
+          const double score = expert_norm_prob(i, le) / static_cast<double>(need);
+          if (best_i < 0 || score > best_score * (1.0 + 1e-12) ||
+              (std::fabs(score - best_score) <= best_score * 1e-12 && cur < best_cur)) {
+            best_i = i;
+            best_score = score;
+            best_cur = cur;
           }
         }
+        if (best_i < 0) break;
+        const MoeLayerWeights& bm = *refs[static_cast<size_t>(best_i)].m;
+        rem -= (bm.up_exp_bytes + bm.down_exp_bytes);
+        res_per_ref[static_cast<size_t>(best_i)] += 1;
       }
     }
 
-    // Load optional fitq_stats.json popularity counts once when any FITQ 1.0 MoE layer is partially resident.
-    std::vector<uint64_t> fitq1_pop;
     bool has_partial_fitq1 = false;
-    for (int i = 0; i < n_refs; ++i) {
-      const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
-      if (m.is_fitq1 && res_per_ref[static_cast<size_t>(i)] < m.E_l) {
-        has_partial_fitq1 = true;
-        break;
-      }
-    }
-    if (has_partial_fitq1 && mf->is_fitq() && mf->fitq()) {
-      const auto& ff = *mf->fitq();
-      ff.verify_used_source_file("fitq_stats.json");
-      fitq1_pop = parse_fitq1_expert_popularity(
-          ff.folder() / "fitq_stats.json", ff.names().layers, ff.names().experts, hp.n_layer, E);
-    }
-
-    // Build per-layer hot-first expert ordering for partially resident FITQ 1.0 layers (hottest in VRAM slots 0..n_res-1!)
-    std::vector<std::vector<int>> ref_order(static_cast<size_t>(n_refs));
     uint64_t total_offload_bytes = 0;
     uint64_t total_lru_res_bytes = 0;
     for (int i = 0; i < n_refs; ++i) {
@@ -4051,16 +4339,9 @@ struct Mistral5Engine::Impl {
       const MoeLayerWeights& m = *rf.m;
       const int n_res_i = res_per_ref[static_cast<size_t>(i)];
       if (n_res_i < m.E_l) out_any_offload = true;
-      if (m.is_fitq1 && n_res_i > 0 && n_res_i < m.E_l) {
-        auto& ord = ref_order[static_cast<size_t>(i)];
-        ord.resize(static_cast<size_t>(m.E_l));
-        std::iota(ord.begin(), ord.end(), 0);
-        if (!fitq1_pop.empty() && rf.layer_idx >= 0 && rf.layer_idx < hp.n_layer) {
-          const uint64_t* lpop = fitq1_pop.data() + static_cast<size_t>(rf.layer_idx) * static_cast<size_t>(E);
-          std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) {
-            return lpop[static_cast<size_t>(m.e0 + a)] > lpop[static_cast<size_t>(m.e0 + b)];
-          });
-        }
+      if (m.is_fitq1 && n_res_i < m.E_l) {
+        has_partial_fitq1 = true;
+        const auto& ord = ref_order[static_cast<size_t>(i)];
         for (int k = 0; k < n_res_i; ++k) {
           const size_t ule = static_cast<size_t>(ord[static_cast<size_t>(k)]);
           total_lru_res_bytes += m.fitq1_up_meta[ule].blob_bytes + m.fitq1_dn_meta[ule].blob_bytes;
@@ -4070,14 +4351,7 @@ struct Mistral5Engine::Impl {
           total_offload_bytes += m.fitq1_up_meta[ule].blob_bytes + m.fitq1_dn_meta[ule].blob_bytes;
         }
       } else if (n_res_i < m.E_l) {
-        if (m.is_fitq1) {
-          for (int le = n_res_i; le < m.E_l; ++le) {
-            total_offload_bytes += m.fitq1_up_meta[static_cast<size_t>(le)].blob_bytes +
-                                   m.fitq1_dn_meta[static_cast<size_t>(le)].blob_bytes;
-          }
-        } else {
-          total_offload_bytes += static_cast<uint64_t>(m.E_l - n_res_i) * (m.up_exp_bytes + m.down_exp_bytes);
-        }
+        total_offload_bytes += static_cast<uint64_t>(m.E_l - n_res_i) * (m.up_exp_bytes + m.down_exp_bytes);
       }
     }
 
@@ -4222,43 +4496,63 @@ struct Mistral5Engine::Impl {
     const auto mi = platform::memory_info();
     uint64_t avail_ram = mi.available;
     if (mi.commit_avail > 0) avail_ram = std::min(avail_ram, mi.commit_avail);
-    constexpr uint64_t kHeadroom = 10ULL << 30;
+#ifdef _WIN32
+    // Windows WDDM enforces NonPagedPool / commit limits on cudaHostAlloc (~60-65% safe cap).
+    uint64_t pin_headroom = 10ULL << 30;
+    uint64_t pin_pct = 60ULL;
+    uint64_t part_headroom = 12ULL << 30;
+    uint64_t part_pct = 65ULL;
+#else
+    // Linux servers with >= 128 GiB RAM (e.g. 256 GB host + 194 GB Flash-422B 4.25bpw) can pin up to 82%
+    // with >= 24 GiB headroom once periodic drop_cache() prevents file page-cache double-residency!
+    const bool large_linux_ram = (avail_ram >= (128ULL << 30));
+    uint64_t pin_headroom = large_linux_ram ? (24ULL << 30) : (10ULL << 30);
+    uint64_t pin_pct = large_linux_ram ? 82ULL : 72ULL;
+    uint64_t part_headroom = large_linux_ram ? (24ULL << 30) : (12ULL << 30);
+    uint64_t part_pct = large_linux_ram ? 80ULL : 70ULL;
+#endif
+    if (const char* ps = std::getenv("VX_M5_PIN_PCT"); ps && *ps) {
+      const int v = std::atoi(ps);
+      if (v >= 1 && v <= 90) {
+        pin_pct = static_cast<uint64_t>(v);
+        part_pct = static_cast<uint64_t>(v);
+      }
+    }
     const uint64_t pinned_budget =
-        (avail_ram > kHeadroom) ? std::min<uint64_t>((avail_ram * uint64_t{6}) / uint64_t{10}, avail_ram - kHeadroom)
-                                : 0ULL;
+        (avail_ram > pin_headroom)
+            ? std::min<uint64_t>((avail_ram * pin_pct) / uint64_t{100}, avail_ram - pin_headroom)
+            : 0ULL;
 
     const char* mmap_env = std::getenv("VX_M5_MMAP_OFFLOAD");
-    const bool mmap_env_set = (mmap_env && *mmap_env);
-    bool use_mmap_offload = false;
-    if (mmap_env_set) {
-      use_mmap_offload = (std::atoi(mmap_env) != 0);
-    } else if (total_offload_bytes > 0) {
+    const bool force_mmap = (mmap_env && *mmap_env && std::atoi(mmap_env) != 0);
+    bool use_mmap_offload = force_mmap;
+    if (!force_mmap && total_offload_bytes > 0) {
       const uint64_t world_offload = total_offload_bytes * static_cast<uint64_t>(W);
       if (world_offload > pinned_budget) {
         use_mmap_offload = true;
       }
     }
+    out_use_mmap_offload = use_mmap_offload;
     const bool pin_all_fitq1_lru =
         !use_mmap_offload && has_partial_fitq1 && total_lru_res_bytes > 0 &&
         ((total_offload_bytes + total_lru_res_bytes) * static_cast<uint64_t>(W) <= pinned_budget);
 
-    // Partial Pinned Host RAM Tier for large FITQ 1.0 models (e.g., 4.0bpw 50GB on 64GB RAM):
-    // Measured AFTER VRAM allocation so WDDM backing is already accounted for; leaves >= 12 GiB free RAM
+    // Partial Pinned Host RAM Tier for large FITQ 1.0 models (includes BOTH n_res > 0 AND n_res == 0 layers!):
+    // Measured AFTER VRAM allocation so WDDM backing is already accounted for; leaves headroom
     // for OS + unpinned mmap page cache to prevent SSD page-fault thrashing.
     std::vector<int> fitq1_pin_end(static_cast<size_t>(n_refs), 0);
     bool partial_pin_from_zero = false;
     for (int i = 0; i < n_refs; ++i) {
       const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
       const int n_res_i = res_per_ref[static_cast<size_t>(i)];
-      if (m.is_fitq1 && n_res_i > 0 && n_res_i < m.E_l) {
+      if (m.is_fitq1 && n_res_i < m.E_l) {
         fitq1_pin_end[static_cast<size_t>(i)] = use_mmap_offload ? n_res_i : m.E_l;
       }
     }
-    if (use_mmap_offload && !mmap_env_set && has_partial_fitq1) {
-      constexpr uint64_t kPartialHeadroom = 12ULL << 30;
+    if (use_mmap_offload && !force_mmap && has_partial_fitq1) {
       const uint64_t partial_budget =
-          (avail_ram > kPartialHeadroom)
-              ? std::min<uint64_t>((avail_ram * uint64_t{65}) / uint64_t{100}, avail_ram - kPartialHeadroom)
+          (avail_ram > part_headroom)
+              ? std::min<uint64_t>((avail_ram * part_pct) / uint64_t{100}, avail_ram - part_headroom)
               : 0ULL;
       uint64_t pin_rem = partial_budget / static_cast<uint64_t>(std::max(1, W));
       // Mirror initial-VRAM top-hot experts too only when >= 10 GiB still remains for offloaded experts
@@ -4267,27 +4561,46 @@ struct Mistral5Engine::Impl {
         partial_pin_from_zero = true;
         pin_rem -= total_lru_res_bytes;
       }
-      bool added_pin = (pin_rem > 0);
-      while (added_pin) {
-        added_pin = false;
+      // Greedily pin highest (normalized_popularity / blob_bytes) offloaded experts across ALL layers (incl. n_res==0!).
+      while (pin_rem > 0) {
+        int best_i = -1;
+        double best_score = -1.0;
+        int best_k = std::numeric_limits<int>::max();
+        uint64_t best_need = 0;
         for (int i = 0; i < n_refs; ++i) {
           const MoeLayerWeights& m = *refs[static_cast<size_t>(i)].m;
           const int n_res_i = res_per_ref[static_cast<size_t>(i)];
-          if (!m.is_fitq1 || n_res_i <= 0 || n_res_i >= m.E_l) continue;
+          if (!m.is_fitq1 || n_res_i >= m.E_l) continue;
           const int k = fitq1_pin_end[static_cast<size_t>(i)];
           if (k >= m.E_l) continue;
-          const size_t ule = static_cast<size_t>(ref_order[static_cast<size_t>(i)][static_cast<size_t>(k)]);
+          const int le = ref_order[static_cast<size_t>(i)][static_cast<size_t>(k)];
+          const size_t ule = static_cast<size_t>(le);
           const uint64_t need = m.fitq1_up_meta[ule].blob_bytes + m.fitq1_dn_meta[ule].blob_bytes;
-          if (need <= pin_rem) {
-            pin_rem -= need;
-            fitq1_pin_end[static_cast<size_t>(i)] = k + 1;
-            added_pin = true;
+          if (need == 0 || need > pin_rem) continue;
+          const double score = expert_norm_prob(i, le) / static_cast<double>(need);
+          if (best_i < 0 || score > best_score * (1.0 + 1e-12) ||
+              (std::fabs(score - best_score) <= best_score * 1e-12 && k < best_k)) {
+            best_i = i;
+            best_score = score;
+            best_k = k;
+            best_need = need;
           }
         }
+        if (best_i < 0) break;
+        pin_rem -= best_need;
+        fitq1_pin_end[static_cast<size_t>(best_i)] += 1;
       }
     }
 
     // Pass 2: Allocate and populate pinned host slabs for offloaded experts within post-VRAM RAM budget.
+    // On Linux, flush OS file page cache before and every 16 GiB pinned so large models (e.g. 194 GB on 256 GB
+    // cgroup v2 containers) never hit double-residency OOM while allocating cudaHostAlloc slabs.
+#ifndef _WIN32
+    if (has_partial_fitq1 && total_offload_bytes > (32ULL << 30) && mf && mf->is_fitq()) {
+      mf->fitq()->mapped_file().drop_cache(!use_mmap_offload);
+    }
+    uint64_t pinned_since_drop = 0;
+#endif
     for (int i = 0; i < n_refs; ++i) {
       const auto& rf = refs[static_cast<size_t>(i)];
       MoeLayerWeights& m = *rf.m;
@@ -4296,74 +4609,54 @@ struct Mistral5Engine::Impl {
 
       if (m.is_fitq1) {
         const auto& ff = *rf.src_mf->fitq();
-        if (m.n_res > 0) {
-          const auto& ord = ref_order[static_cast<size_t>(i)];
-          bool pinned_ok = false;
-          const int pin_end = fitq1_pin_end[static_cast<size_t>(i)];
-          if (pin_end > m.n_res) {
-            auto try_pin_range = [&](int k0, int k1) -> bool {
-              m.h_off_up.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
-              m.h_off_dn.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
-              size_t h_ub = 0, h_db = 0;
-              for (int k = k0; k < k1; ++k) {
-                const size_t ule = static_cast<size_t>(ord[static_cast<size_t>(k)]);
-                m.h_off_up[ule] = h_ub;
-                m.h_off_dn[ule] = h_db;
-                h_ub += m.fitq1_up_meta[ule].blob_bytes;
-                h_db += m.fitq1_dn_meta[ule].blob_bytes;
-              }
-              const cudaError_t e1 = cudaHostAlloc(&m.h_up_slab, h_ub, cudaHostAllocPortable);
-              const cudaError_t e2 = (e1 == cudaSuccess) ? cudaHostAlloc(&m.h_down_slab, h_db, cudaHostAllocPortable) : e1;
-              if (e1 == cudaSuccess && e2 == cudaSuccess) {
-                pack_fitq1_indexed(ff, m, ord, k0, k1, false, m.h_up_slab, m.h_down_slab);
-                m.h_pinned = true;
-                m.h_owned = true;
-                return true;
-              }
-              (void)cudaGetLastError();
-              if (m.h_up_slab) { cudaFreeHost(m.h_up_slab); m.h_up_slab = nullptr; }
-              if (m.h_down_slab) { cudaFreeHost(m.h_down_slab); m.h_down_slab = nullptr; }
-              return false;
-            };
-            const bool want_pin_zero =
-                (pin_all_fitq1_lru && pin_end == m.E_l) || (use_mmap_offload && partial_pin_from_zero);
-            if (want_pin_zero) pinned_ok = try_pin_range(0, pin_end);
-            if (!pinned_ok) pinned_ok = try_pin_range(m.n_res, pin_end);
-          }
-          if (!pinned_ok) {
+        const auto& ord = ref_order[static_cast<size_t>(i)];
+        bool pinned_ok = false;
+        size_t layer_pinned_b = 0;
+        const int pin_end = fitq1_pin_end[static_cast<size_t>(i)];
+        if (pin_end > m.n_res) {
+          auto try_pin_range = [&](int k0, int k1) -> bool {
             m.h_off_up.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
             m.h_off_dn.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
-            m.h_up_slab = nullptr;
-            m.h_down_slab = nullptr;
-            m.h_pinned = false;
-            m.h_owned = false;
-          }
-          continue;
-        }
-
-        size_t ub = 0, db = 0;
-        for (int le = m.n_res; le < m.E_l; ++le) {
-          m.fitq1_up_meta[static_cast<size_t>(le)].slab_off = ub;
-          m.fitq1_dn_meta[static_cast<size_t>(le)].slab_off = db;
-          ub += m.fitq1_up_meta[static_cast<size_t>(le)].blob_bytes;
-          db += m.fitq1_dn_meta[static_cast<size_t>(le)].blob_bytes;
-        }
-        bool pinned_ok = false;
-        if (!use_mmap_offload) {
-          const cudaError_t e1 = cudaHostAlloc(&m.h_up_slab, ub, cudaHostAllocPortable);
-          const cudaError_t e2 = (e1 == cudaSuccess) ? cudaHostAlloc(&m.h_down_slab, db, cudaHostAllocPortable) : e1;
-          if (e1 == cudaSuccess && e2 == cudaSuccess) {
-            pack_fitq1_range(ff, m, m.n_res, m.E_l, m.h_up_slab, m.h_down_slab);
-            m.h_pinned = true;
-            m.h_owned = true;
-            pinned_ok = true;
-          } else {
+            size_t h_ub = 0, h_db = 0;
+            for (int k = k0; k < k1; ++k) {
+              const size_t ule = static_cast<size_t>(ord[static_cast<size_t>(k)]);
+              m.h_off_up[ule] = h_ub;
+              m.h_off_dn[ule] = h_db;
+              h_ub += m.fitq1_up_meta[ule].blob_bytes;
+              h_db += m.fitq1_dn_meta[ule].blob_bytes;
+            }
+            const cudaError_t e1 = cudaHostAlloc(&m.h_up_slab, h_ub, cudaHostAllocPortable);
+            const cudaError_t e2 = (e1 == cudaSuccess) ? cudaHostAlloc(&m.h_down_slab, h_db, cudaHostAllocPortable) : e1;
+            if (e1 == cudaSuccess && e2 == cudaSuccess) {
+              pack_fitq1_indexed(ff, m, ord, k0, k1, false, m.h_up_slab, m.h_down_slab);
+              m.h_pinned = true;
+              m.h_owned = true;
+              layer_pinned_b = h_ub + h_db;
+              return true;
+            }
             (void)cudaGetLastError();
             if (m.h_up_slab) { cudaFreeHost(m.h_up_slab); m.h_up_slab = nullptr; }
             if (m.h_down_slab) { cudaFreeHost(m.h_down_slab); m.h_down_slab = nullptr; }
-          }
+            return false;
+          };
+          const bool want_pin_zero =
+              (m.n_res == 0) || (pin_all_fitq1_lru && pin_end == m.E_l) || (use_mmap_offload && partial_pin_from_zero);
+          if (want_pin_zero) pinned_ok = try_pin_range(0, pin_end);
+          if (!pinned_ok && m.n_res > 0) pinned_ok = try_pin_range(m.n_res, pin_end);
         }
-        if (!pinned_ok) {
+        if (pinned_ok) {
+#ifndef _WIN32
+          pinned_since_drop += layer_pinned_b;
+          if (pinned_since_drop >= (16ULL << 30)) {
+            ff.mapped_file().drop_cache(!use_mmap_offload);
+            pinned_since_drop = 0;
+          }
+#else
+          (void)layer_pinned_b;
+#endif
+        } else {
+          m.h_off_up.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
+          m.h_off_dn.assign(static_cast<size_t>(m.E_l), std::numeric_limits<size_t>::max());
           m.h_up_slab = nullptr;
           m.h_down_slab = nullptr;
           m.h_pinned = false;
@@ -5150,13 +5443,307 @@ struct Mistral5Engine::Impl {
     Rk.moe_timing_pending = false;
   }
 
+  // ---- Shared Decode/Verify LRU Admission Planner with Per-Layer MissBurstBudget ----
+  void plan_lru_decode_misses(MoeLayerWeights& m, int R, const std::vector<int>& act_les,
+                              const std::vector<int32_t>& e_cnt, const std::vector<int32_t>& e_off,
+                              const std::vector<int32_t>& all_row,
+                              std::vector<uint8_t>& pinned, std::vector<int>& hit_les,
+                              std::vector<int>& miss_les, std::vector<int>& promote_les,
+                              std::vector<int>& stage_les) const {
+    if (R > 1) ++m.verify_step;
+    pinned.assign(static_cast<size_t>(m.n_res), 0u);
+    int n_pinned = 0;
+    hit_les.clear();
+    miss_les.clear();
+    hit_les.reserve(act_les.size());
+    miss_les.reserve(act_les.size());
+    for (int le : act_les) {
+      const int32_t s = m.slot_of_exp[static_cast<size_t>(le)];
+      if (s >= 0) {
+        pinned[static_cast<size_t>(s)] = 1u;
+        ++n_pinned;
+        m.slot_lru[static_cast<size_t>(s)] = ++m.lru_clock;
+        hit_les.push_back(le);
+      } else {
+        miss_les.push_back(le);
+      }
+    }
+    m.miss_burst.observe(static_cast<float>(miss_les.size()));
+    const int max_promote = std::max(0, m.n_res - n_pinned);
+    const int steady_cap = std::clamp(m.n_res / 8, 2, 8);
+    const int burst_cap = std::clamp(m.n_res / 2, 8, 24);
+    const int promote_budget = std::min(max_promote, m.miss_burst.in_burst() ? burst_cap : steady_cap);
+
+    struct AdmitCand {
+      int le;
+      int cnt;
+      bool has_row0;
+      bool recently_seen;
+      bool is_pinned;
+    };
+    std::vector<AdmitCand> cands;
+    cands.reserve(miss_les.size());
+    promote_les.clear();
+    stage_les.clear();
+    stage_les.reserve(miss_les.size());
+    for (int le : miss_les) {
+      const int ge = m.e0 + le;
+      const int cnt = e_cnt[static_cast<size_t>(ge)];
+      const bool has_row0 = (all_row[static_cast<size_t>(e_off[static_cast<size_t>(ge)])] == 0);
+      const uint64_t prev = m.verify_miss_tick[static_cast<size_t>(le)];
+      const bool recently_seen = (prev != 0ULL && (m.verify_step - prev) <= 4ULL);
+      const bool should_promote = (R == 1) || has_row0 || (cnt >= 2) || recently_seen;
+      if (should_promote) {
+        cands.push_back({le, cnt, has_row0, recently_seen, m.host_up(le) != nullptr});
+      } else {
+        if (R > 1) m.verify_miss_tick[static_cast<size_t>(le)] = m.verify_step;
+        stage_les.push_back(le);
+      }
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const AdmitCand& a, const AdmitCand& b) {
+      const bool ma = (a.cnt >= 2), mb = (b.cnt >= 2);
+      if (ma != mb) return ma > mb;
+      if (a.has_row0 != b.has_row0) return a.has_row0 > b.has_row0;
+      if (a.cnt != b.cnt) return a.cnt > b.cnt;
+      if (a.recently_seen != b.recently_seen) return a.recently_seen > b.recently_seen;
+      return a.is_pinned > b.is_pinned;
+    });
+    const int take = std::min(promote_budget, static_cast<int>(cands.size()));
+    promote_les.reserve(static_cast<size_t>(take));
+    for (int i = 0; i < take; ++i) {
+      const int le = cands[static_cast<size_t>(i)].le;
+      m.verify_miss_tick[static_cast<size_t>(le)] = 0ULL;
+      promote_les.push_back(le);
+    }
+    for (int i = take; i < static_cast<int>(cands.size()); ++i) {
+      const int le = cands[static_cast<size_t>(i)].le;
+      if (R > 1) m.verify_miss_tick[static_cast<size_t>(le)] = m.verify_step;
+      stage_les.push_back(le);
+    }
+  }
+
+  // ---- Zero-Extra-DMA Prompt-Seeded VRAM LRU Cache Planner (used by BOTH regular & super-chunk prefill!) ----
+  // Updates LRU timestamps on resident hits and redirects up to seed_cap hottest GPU-streamed offloaded experts
+  // directly into evicted cold VRAM slots during the existing prefill sweep (ZERO extra PCIe bytes!).
+  void plan_prefill_lru_seed(MoeLayerWeights& m, int n_tokens,
+                             const std::vector<int>& res_les,
+                             const std::vector<int>& gpu_off_les,
+                             const std::vector<int32_t>& e_cnt,
+                             std::vector<int>& out_victims,
+                             bool& out_has_promotes) const {
+    out_victims.assign(gpu_off_les.size(), -1);
+    out_has_promotes = false;
+    if (!m.lru_enabled || m.n_res <= 0) return;
+
+    std::vector<uint8_t> pinned(static_cast<size_t>(m.n_res), 0u);
+    int n_pinned = 0;
+    std::vector<std::pair<int, int>> hit_slots;
+    hit_slots.reserve(res_les.size());
+    for (int le : res_les) {
+      const int32_t s = m.slot_of_exp[static_cast<size_t>(le)];
+      if (s >= 0 && s < m.n_res && !pinned[static_cast<size_t>(s)]) {
+        pinned[static_cast<size_t>(s)] = 1u;
+        ++n_pinned;
+        hit_slots.push_back({e_cnt[static_cast<size_t>(m.e0 + le)], s});
+      }
+    }
+    // Touch resident prompt hits in ascending token-count order so hottest prompt hits get the newest LRU ticks.
+    std::stable_sort(hit_slots.begin(), hit_slots.end(),
+                     [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.first < b.first; });
+    for (const auto& [cnt, s] : hit_slots) {
+      (void)cnt;
+      m.slot_lru[static_cast<size_t>(s)] = ++m.lru_clock;
+    }
+
+    const int unpinned = std::max(0, m.n_res - n_pinned);
+    const int seed_cap = std::min(unpinned, (n_tokens >= 1024) ? ((3 * m.n_res) / 4) : std::max(8, m.n_res / 2));
+    if (seed_cap <= 0 || gpu_off_les.empty()) return;
+
+    const int min_cnt = (n_tokens >= 256) ? 2 : 1;
+    std::vector<std::pair<int, size_t>> cands;
+    cands.reserve(gpu_off_les.size());
+    for (size_t i = 0; i < gpu_off_les.size(); ++i) {
+      const int cnt = e_cnt[static_cast<size_t>(m.e0 + gpu_off_les[i])];
+      if (cnt >= min_cnt) cands.push_back({cnt, i});
+    }
+    if (cands.empty()) return;
+    std::stable_sort(cands.begin(), cands.end(),
+                     [](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
+                       return a.first > b.first;
+                     });
+    const int take = std::min(seed_cap, static_cast<int>(cands.size()));
+    cands.resize(static_cast<size_t>(take));
+    // Assign LRU ticks in ascending count order so the #1 hottest prompt expert survives longest into decode!
+    std::reverse(cands.begin(), cands.end());
+    for (const auto& [cnt, idx] : cands) {
+      (void)cnt;
+      int victim = -1;
+      uint64_t best_t = std::numeric_limits<uint64_t>::max();
+      for (int s = 0; s < m.n_res; ++s) {
+        if (!pinned[static_cast<size_t>(s)] && m.slot_lru[static_cast<size_t>(s)] < best_t) {
+          best_t = m.slot_lru[static_cast<size_t>(s)];
+          victim = s;
+        }
+      }
+      if (victim < 0) break;
+      const int le = gpu_off_les[idx];
+      const int32_t old_le = m.exp_of_slot[static_cast<size_t>(victim)];
+      if (old_le >= 0) m.slot_of_exp[static_cast<size_t>(old_le)] = -1;
+      m.exp_of_slot[static_cast<size_t>(victim)] = le;
+      m.slot_of_exp[static_cast<size_t>(le)] = victim;
+      m.slot_lru[static_cast<size_t>(victim)] = ++m.lru_clock;
+      pinned[static_cast<size_t>(victim)] = 1u;
+      out_victims[idx] = victim;
+      out_has_promotes = true;
+    }
+  }
+
+  // ---- Shortcut-MoE Cross-Stage Prelaunch (overlaps router/z_d2h/CPU-MoE/PCIe-DMA with GDP/MQA!) ----
+  bool can_prelaunch_sc_moe(int layer_idx) const {
+    if (!overlap_sc_enabled || det_mode() || trace_on || layer_idx < 0 || layer_idx >= hp.n_layer) return false;
+    // Skip prelaunch on 100%-resident layers so they stay on the zero-sync GPU-side resident fast path.
+    for (int r = 0; r < W; ++r) {
+      const RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+      if (m.n_res < m.E_l || K_top > Rk.max_cells_cap) return true;
+    }
+    return false;
+  }
+
+  // Shared router + z_a8 handoff helpers (single source of truth for prelaunch_shortcut_moe & run_latent_moe).
+  // Enforces strict cross-stream ordering whenever switching from copy_stream D2H -> stream mapped publish!
+  void publish_router_handoff(RankCtx& R0, int R, bool& out_mapped, uint32_t& out_seq) {
+    if (R <= kMaxVerifyChain && R0.mapped_handoff_ok) {
+      kern::launch_m5_publish_router_mapped(
+          R0.d_top_ids, R0.d_top_w, R0.d_top_ids_mapped, R0.d_top_w_mapped,
+          R0.d_router_seq, R0.d_router_flag, R * K_top, R0.stream);
+      out_mapped = true;
+      out_seq = ++R0.router_seq_expected;
+    } else {
+      VX_CK(cudaMemcpyAsync(R0.h_top_ids, R0.d_top_ids, static_cast<size_t>(R) * K_top * sizeof(int32_t),
+                            cudaMemcpyDeviceToHost, R0.stream));
+      VX_CK(cudaMemcpyAsync(R0.h_top_w, R0.d_top_w, static_cast<size_t>(R) * K_top * sizeof(float),
+                            cudaMemcpyDeviceToHost, R0.stream));
+      VX_CK(cudaEventRecord(R0.router_done, R0.stream));
+      out_mapped = false;
+      out_seq = 0u;
+    }
+  }
+
+  void publish_z_a8_handoff(RankCtx& Rk, int r, int R, bool use_hyb, bool early_t0_ok, bool record_z_rot_if_not_mapped,
+                            uint8_t& out_mapped, uint32_t& out_seq, uint8_t& out_t0) {
+    const bool use_z_mapped = use_hyb && (R <= kMaxVerifyChain) && Rk.mapped_z_handoff_ok;
+    if (use_z_mapped) {
+      if (Rk.z_d2h_pending) {
+        VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.z_d2h_done, 0));
+        Rk.z_d2h_pending = false;
+      }
+      kern::launch_m5_publish_z_a8_mapped(
+          Rk.d_fitq1_z_i8, Rk.d_fitq1_z_scale, Rk.d_fitq1_z_sum,
+          Rk.d_cpu_z_i8_mapped, Rk.d_cpu_z_scale_mapped, Rk.d_cpu_z_sum_mapped,
+          Rk.d_z_seq, Rk.d_z_flag, R, D_lat, Rk.stream);
+      out_mapped = 1u;
+      out_seq = ++Rk.z_seq_expected;
+      if (record_z_rot_if_not_mapped && r > 0) VX_CK(cudaEventRecord(Rk.z_rot_done, Rk.stream));
+      if (early_t0_ok && !Rk.moe_timing_pending) {
+        VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
+        out_t0 = 1u;
+      }
+    } else {
+      if (record_z_rot_if_not_mapped || use_hyb) VX_CK(cudaEventRecord(Rk.z_rot_done, Rk.stream));
+      if (use_hyb) {
+        if (early_t0_ok && !Rk.moe_timing_pending) {
+          VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
+          out_t0 = 1u;
+        }
+        VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.z_rot_done, 0));
+        VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_i8, Rk.d_fitq1_z_i8, static_cast<size_t>(R) * static_cast<size_t>(D_lat),
+                              cudaMemcpyDeviceToHost, Rk.copy_stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_scale, Rk.d_fitq1_z_scale, static_cast<size_t>(R) * sizeof(float),
+                              cudaMemcpyDeviceToHost, Rk.copy_stream));
+        VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_sum, Rk.d_fitq1_z_sum, static_cast<size_t>(R) * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, Rk.copy_stream));
+        VX_CK(cudaEventRecord(Rk.z_d2h_done, Rk.copy_stream));
+        Rk.z_d2h_pending = true;
+      }
+    }
+  }
+
+  void prelaunch_shortcut_moe(int R, int layer_idx, ScPrelaunchState& out) {
+    out.active = true;
+    out.router_mapped = false;
+    out.router_seq = 0;
+    out.hyb.assign(static_cast<size_t>(W), 0u);
+    out.t0.assign(static_cast<size_t>(W), 0u);
+    out.z_mapped.assign(static_cast<size_t>(W), 0u);
+    out.z_seq.assign(static_cast<size_t>(W), 0u);
+    const bool det_reduce = cfg.exact_mode || cfg.reproducible;
+    const int layer_E = ranks[0].layers[static_cast<size_t>(layer_idx)].moe.n_expert;
+    {
+      RankCtx& R0 = ranks[0];
+      VX_CK(cudaSetDevice(R0.dev));
+      const MoeLayerWeights& m0 = R0.layers[static_cast<size_t>(layer_idx)].moe;
+      run_linear_mat(R0, m0.gate_inp, R0.d_x_sc, R0.d_router_logits, R, layer_E, D, D, layer_E, false, det_reduce, false, false);
+      kern::launch_m5_router_topk(R0.d_router_logits, m0.exp_bias, R, layer_E, K_top,
+                                  bias_in_logits, weights_norm, routed_scale,
+                                  R0.d_top_ids, R0.d_top_w, R0.stream);
+      publish_router_handoff(R0, R, out.router_mapped, out.router_seq);
+    }
+
+    const bool step_cpu_hybrid = cpu_hybrid_enabled && !cfg.exact_mode && !det_reduce;
+    const bool early_t0_ok = (W == 1 || p2p_all) && !prof_on;
+    for (int r = 0; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(Rk.dev));
+      const MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
+      const bool use_hyb = step_cpu_hybrid && m.is_fitq1 && (m.n_res < m.E_l);
+      out.hyb[static_cast<size_t>(r)] = use_hyb ? 1u : 0u;
+      if (use_hyb) consume_moe_timing(Rk);
+
+      run_linear_mat(Rk, m.routed_down, Rk.d_x_sc, Rk.d_z_in, R, D_lat, D, D, D_lat, false, det_reduce);
+      if (m.is_fitq1) {
+        if (cfg.exact_mode) {
+          fitq1::launch_m5_fitq1_rot_f32(Rk.d_z_in, m.fitq1_up_sign_in, R, D_lat, m.fitq1_up_rot_in,
+                                         false, 0.0f, Rk.d_z_rot_f32, Rk.stream);
+        } else {
+          fitq1::launch_m5_fitq1_rot_a8(Rk.d_z_in, m.fitq1_up_sign_in, R, D_lat, m.fitq1_up_rot_in,
+                                        false, 0.0f, Rk.d_fitq1_z_i8, Rk.d_fitq1_z_scale, Rk.d_fitq1_z_sum,
+                                        Rk.d_z_rot_f32, Rk.stream);
+        }
+      } else if (quant::fitq::is_fitq(static_cast<int>(m.ftype_up))) {
+        if (cfg.exact_mode) {
+          kern::launch_m5_moe_fitq_rot_f32(Rk.d_z_in, Rk.d_z_rot_f32, R, D_lat, false, 0.0f, Rk.stream);
+        } else {
+          kern::launch_m5_moe_fitq_quant_act(Rk.d_z_in, Rk.d_z_xq, R, D_lat, Rk.stream);
+        }
+      } else if (std_moe_uses_q8_act(m.ftype_up) && !cfg.exact_mode) {
+        kern::launch_m5_moe_q8_quant_act(Rk.d_z_in, Rk.d_z_xq, R, D_lat, false, 0.0f, Rk.stream);
+      }
+
+      publish_z_a8_handoff(Rk, r, R, use_hyb, early_t0_ok, /*record_z_rot_if_not_mapped=*/true,
+                           out.z_mapped[static_cast<size_t>(r)], out.z_seq[static_cast<size_t>(r)],
+                           out.t0[static_cast<size_t>(r)]);
+    }
+    if (out.router_mapped) {
+      for (int r = 0; r < W; ++r) {
+        if (r == 0 || out.z_mapped[static_cast<size_t>(r)]) {
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
+          VX_CK(cudaSetDevice(Rk.dev));
+          flush_wddm_stream(Rk.stream);
+        }
+      }
+    }
+  }
+
   // ---- Shared Latent Shortcut MoE (used by both trunk MoE layers and MTP blk.0!) ----
   // Produces d_u_routed [R, D] and u_shared at d_ar_buf + R * D_lat [R, D] on all ranks.
-  void run_latent_moe(int R, int layer_idx, bool is_mtp) {
+  void run_latent_moe(int R, int layer_idx, bool is_mtp,
+                      const ScPrelaunchState* sc_pre = nullptr) {
+    const bool sc_prelaunched = (sc_pre != nullptr && sc_pre->active);
     const bool det_reduce = cfg.exact_mode || cfg.reproducible;
     // Fast Path: 100% GPU-side resident MoE (ZERO host sync, ZERO heap allocs, ZERO H2D copies!)
-    bool layer_all_res = true;
-    for (int r = 0; r < W; ++r) {
+    bool layer_all_res = !sc_prelaunched;
+    for (int r = 0; layer_all_res && r < W; ++r) {
       const RankCtx& Rk = ranks[static_cast<size_t>(r)];
       const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
       const bool fits_cells = det_reduce ? (K_top <= Rk.det_cells_cap) : (K_top <= Rk.max_cells_cap);
@@ -5186,9 +5773,11 @@ struct Mistral5Engine::Impl {
     }
 
     // S3 Offload / Overflow Host-Orchestrated Fallback Path:
-    // Step 1: Router on rank 0
+    // Step 1: Router on rank 0 (skipped if already launched before GDP/MQA via prelaunch_shortcut_moe!)
     const int layer_E = (is_mtp ? ranks[0].mtp.moe : ranks[0].layers[static_cast<size_t>(layer_idx)].moe).n_expert;
-    {
+    bool router_mapped = sc_prelaunched ? sc_pre->router_mapped : false;
+    uint32_t router_seq = sc_prelaunched ? sc_pre->router_seq : 0u;
+    if (!sc_prelaunched) {
       RankCtx& R0 = ranks[0];
       VX_CK(cudaSetDevice(R0.dev));
       const MoeLayerWeights& m0 = is_mtp ? R0.mtp.moe : R0.layers[static_cast<size_t>(layer_idx)].moe;
@@ -5196,52 +5785,55 @@ struct Mistral5Engine::Impl {
       kern::launch_m5_router_topk(R0.d_router_logits, m0.exp_bias, R, layer_E, K_top,
                                   bias_in_logits, weights_norm, routed_scale,
                                   R0.d_top_ids, R0.d_top_w, R0.stream);
-      VX_CK(cudaMemcpyAsync(R0.h_top_ids, R0.d_top_ids, static_cast<size_t>(R) * K_top * sizeof(int32_t),
-                            cudaMemcpyDeviceToHost, R0.stream));
-      VX_CK(cudaMemcpyAsync(R0.h_top_w, R0.d_top_w, static_cast<size_t>(R) * K_top * sizeof(float),
-                            cudaMemcpyDeviceToHost, R0.stream));
-      VX_CK(cudaEventRecord(R0.router_done, R0.stream));
+      publish_router_handoff(R0, R, router_mapped, router_seq);
     }
 
-    // Step 2: While router D2H completes on rank 0, enqueue shared expert + routed_down + z_in quant on ALL ranks!
-    // When FITQ 1.0 CPU hybrid offload is active, run routed_down + rot_a8 FIRST and launch async D2H of
-    // (z_i8, z_scale, z_sum) on copy_stream BEFORE Shared Expert so CPU workers overlap 100% with Shared Expert too!
+    // Step 2: While router D2H completes on rank 0, enqueue shared expert (+ routed_down/z_in quant if not prelaunched)!
     const bool step_cpu_hybrid = cpu_hybrid_enabled && !cfg.exact_mode && !det_reduce;
     std::vector<uint8_t> rank_cpu_hybrid_arr(static_cast<size_t>(W), 0u);
     std::vector<uint8_t> rank_t0_rec(static_cast<size_t>(W), 0u);
+    std::vector<uint8_t> rank_z_mapped(static_cast<size_t>(W), 0u);
+    std::vector<uint32_t> rank_z_seq(static_cast<size_t>(W), 0u);
     const size_t z_out_bytes = static_cast<size_t>(R) * D_lat * sizeof(float);
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
       const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
-      const bool use_hyb = step_cpu_hybrid && m.is_fitq1 && (m.n_res < m.E_l);
+      const bool use_hyb = sc_prelaunched
+                               ? (sc_pre->hyb[static_cast<size_t>(r)] != 0u)
+                               : (step_cpu_hybrid && m.is_fitq1 && (m.n_res < m.E_l));
       rank_cpu_hybrid_arr[static_cast<size_t>(r)] = use_hyb ? 1u : 0u;
+      if (sc_prelaunched) {
+        rank_t0_rec[static_cast<size_t>(r)] = sc_pre->t0[static_cast<size_t>(r)];
+        rank_z_mapped[static_cast<size_t>(r)] = sc_pre->z_mapped[static_cast<size_t>(r)];
+        rank_z_seq[static_cast<size_t>(r)] = sc_pre->z_seq[static_cast<size_t>(r)];
+      }
 
       // Consume completed timing from previous hybrid MoE layer (zero extra sync!)
-      if (use_hyb) consume_moe_timing(Rk);
+      if (!sc_prelaunched && use_hyb) consume_moe_timing(Rk);
 
       // Zero z_out_partial at d_ar_buf[0 .. R*D_lat)
       VX_CK(cudaMemsetAsync(Rk.d_ar_buf, 0, z_out_bytes, Rk.stream));
 
+      if (sc_prelaunched) {
+        if (use_hyb && !rank_t0_rec[static_cast<size_t>(r)] && !Rk.moe_timing_pending) {
+          VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
+          rank_t0_rec[static_cast<size_t>(r)] = 1u;
+        }
+        run_clamped_mlp(Rk, m.sh_up, m.sh_down, Rk.d_x_ffn, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
+                        R, Rk.SF_l, det_reduce);
+        continue;
+      }
+
       if (use_hyb) {
-        // Latent bottleneck projection z_in [R, 768] + A8 rotation FIRST -> async D2H to CPU workers!
+        // Latent bottleneck projection z_in [R, D_lat] + A8 rotation FIRST -> zero-copy mapped / async D2H to CPU workers!
         run_linear_mat(Rk, m.routed_down, Rk.d_x_sc, Rk.d_z_in, R, D_lat, D, D, D_lat, false, det_reduce);
         fitq1::launch_m5_fitq1_rot_a8(Rk.d_z_in, m.fitq1_up_sign_in, R, D_lat, m.fitq1_up_rot_in,
                                       false, 0.0f, Rk.d_fitq1_z_i8, Rk.d_fitq1_z_scale, Rk.d_fitq1_z_sum,
                                       Rk.d_z_rot_f32, Rk.stream);
-        VX_CK(cudaEventRecord(Rk.z_rot_done, Rk.stream));
-        if (!Rk.moe_timing_pending) {
-          VX_CK(cudaEventRecord(Rk.moe_t0, Rk.stream));
-          rank_t0_rec[static_cast<size_t>(r)] = 1u;
-        }
-        VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.z_rot_done, 0));
-        VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_i8, Rk.d_fitq1_z_i8, static_cast<size_t>(R) * static_cast<size_t>(D_lat),
-                              cudaMemcpyDeviceToHost, Rk.copy_stream));
-        VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_scale, Rk.d_fitq1_z_scale, static_cast<size_t>(R) * sizeof(float),
-                              cudaMemcpyDeviceToHost, Rk.copy_stream));
-        VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_sum, Rk.d_fitq1_z_sum, static_cast<size_t>(R) * sizeof(int32_t),
-                              cudaMemcpyDeviceToHost, Rk.copy_stream));
-        VX_CK(cudaEventRecord(Rk.z_d2h_done, Rk.copy_stream));
+        publish_z_a8_handoff(Rk, r, R, /*use_hyb=*/true, /*early_t0_ok=*/true, /*record_z_rot_if_not_mapped=*/false,
+                             rank_z_mapped[static_cast<size_t>(r)], rank_z_seq[static_cast<size_t>(r)],
+                             rank_t0_rec[static_cast<size_t>(r)]);
 
         // Shared expert overlaps 100% with z_i8 D2H + CPU worker execution!
         run_clamped_mlp(Rk, m.sh_up, m.sh_down, Rk.d_x_ffn, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
@@ -5253,7 +5845,7 @@ struct Mistral5Engine::Impl {
       run_clamped_mlp(Rk, m.sh_up, m.sh_down, Rk.d_x_ffn, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
                       R, Rk.SF_l, det_reduce);
 
-      // Latent bottleneck projection z_in [R, 768] + quantize/rotate once for all active routed experts
+      // Latent bottleneck projection z_in [R, D_lat] + quantize/rotate once for all active routed experts
       run_linear_mat(Rk, m.routed_down, Rk.d_x_sc, Rk.d_z_in, R, D_lat, D, D, D_lat, false, det_reduce);
       if (m.is_fitq1) {
         if (cfg.exact_mode) {
@@ -5275,9 +5867,13 @@ struct Mistral5Engine::Impl {
       }
     }
 
-    // Sync ONLY router_done event so miss DMA on copy_stream overlaps 100% with shared expert + routed_down on stream!
+    // Sync ONLY router handoff (zero-copy mapped spin when R <= kMaxVerifyChain, event sync on prefill!)
     VX_CK(cudaSetDevice(ranks[0].dev));
-    VX_CK(cudaEventSynchronize(ranks[0].router_done));
+    if (router_mapped) {
+      wait_mapped_flag(ranks[0].h_router_flag, router_seq, ranks[0].stream);
+    } else {
+      VX_CK(cudaEventSynchronize(ranks[0].router_done));
+    }
     const int32_t* top_ids = ranks[0].h_top_ids;
     const float* top_w = ranks[0].h_top_w;
     st.expert_cells += static_cast<uint64_t>(R) * K_top;
@@ -5521,11 +6117,13 @@ struct Mistral5Engine::Impl {
         struct ParOrderedCollector {
           bool enabled = false;
           int storage_off = 0;
+          int host_cell_base = -1;
           std::vector<int32_t> le_cell_base;
           std::vector<int32_t> all_crow_storage;
           void init(bool en, int E_l, int total_cells) {
             enabled = en;
             storage_off = 0;
+            host_cell_base = -1;
             if (enabled) {
               le_cell_base.assign(static_cast<size_t>(E_l), -1);
               all_crow_storage.reserve(static_cast<size_t>(total_cells));
@@ -5666,42 +6264,10 @@ struct Mistral5Engine::Impl {
           dr.rec_t0 = (rank_t0_rec[static_cast<size_t>(r)] != 0u);
           dr.ordered.init(cell_reduce_r && total_layer_cells > 0, m.E_l, total_layer_cells);
 
-          if (R > 1) ++m.verify_step;
-          std::vector<uint8_t> pinned(static_cast<size_t>(m.n_res), 0u);
-          int n_pinned = 0;
-          std::vector<int> hit_les, miss_les;
-          hit_les.reserve(act_les.size());
-          miss_les.reserve(act_les.size());
-          for (int le : act_les) {
-            const int32_t s = m.slot_of_exp[static_cast<size_t>(le)];
-            if (s >= 0) {
-              pinned[static_cast<size_t>(s)] = 1u;
-              ++n_pinned;
-              m.slot_lru[static_cast<size_t>(s)] = ++m.lru_clock;
-              hit_les.push_back(le);
-            } else {
-              miss_les.push_back(le);
-            }
-          }
-          const int max_promote = std::max(0, m.n_res - n_pinned);
-          std::vector<int> promote_les, stage_les;
-          for (int le : miss_les) {
-            const int ge = m.e0 + le;
-            const int cnt = e_cnt[static_cast<size_t>(ge)];
-            const bool has_row0 = (all_row[static_cast<size_t>(e_off[static_cast<size_t>(ge)])] == 0);
-            bool should_promote = (R == 1) || has_row0 || (cnt >= 2);
-            if (!should_promote) {
-              const uint64_t prev = m.verify_miss_tick[static_cast<size_t>(le)];
-              if (prev != 0ULL && (m.verify_step - prev) <= 4ULL) should_promote = true;
-            }
-            if (should_promote && static_cast<int>(promote_les.size()) < max_promote) {
-              m.verify_miss_tick[static_cast<size_t>(le)] = 0ULL;
-              promote_les.push_back(le);
-            } else {
-              if (R > 1) m.verify_miss_tick[static_cast<size_t>(le)] = m.verify_step;
-              stage_les.push_back(le);
-            }
-          }
+          std::vector<uint8_t> pinned;
+          std::vector<int> hit_les, miss_les, promote_les, stage_les;
+          plan_lru_decode_misses(m, R, act_les, e_cnt, e_off, all_row,
+                                 pinned, hit_les, miss_les, promote_les, stage_les);
           const bool gpu_direct_small = (m.n_res * 5 >= m.E_l * 4) && (static_cast<int>(miss_les.size()) <= 4);
           if (gpu_direct_small) {
             dr.rec_t0 = false;
@@ -5770,10 +6336,16 @@ struct Mistral5Engine::Impl {
           dr.chunk_sz = std::min(std::max(1, Rk.stage_slots_per_buf), 4);
           st.expert_misses += static_cast<uint64_t>(dr.n_miss);
           if (!promote_les.empty()) {
-            // Ensure prior chunks/layers on Rk.stream finish reading evicted resident VRAM slots before copy_stream overwrites them
-            // (still overlaps 100% with this layer's pinned hit_les enqueued below).
-            VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
-            VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+            // Ensure prior layers on Rk.stream finish reading evicted resident VRAM slots before copy_stream overwrites them.
+            // On r == 0 when router_mapped, h_router_flag already guarantees prior MoE GEMMs completed before publish_router_mapped!
+            if (r == 0 && router_mapped) {
+              // Prior reads on R0.stream already completed before h_router_flag was observed!
+            } else if (sc_prelaunched) {
+              VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.z_rot_done, 0));
+            } else {
+              VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
+              VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+            }
           }
           if (dr.n_miss > 0) {
             dr.cur_cb = enqueue_par_miss(r, 0, std::min(dr.chunk_sz, dr.n_miss), 0);
@@ -5825,7 +6397,12 @@ struct Mistral5Engine::Impl {
           }
           st.expert_misses += static_cast<uint64_t>(dr.cpu_les.size());
           VX_CK(cudaSetDevice(Rk.dev));
-          VX_CK(cudaEventSynchronize(Rk.z_d2h_done));
+          if (rank_z_mapped[static_cast<size_t>(r)] != 0u) {
+            wait_mapped_flag(Rk.h_z_flag, rank_z_seq[static_cast<size_t>(r)], Rk.stream);
+          } else {
+            VX_CK(cudaEventSynchronize(Rk.z_d2h_done));
+            Rk.z_d2h_pending = false;
+          }
           fitq1_cpu::BatchJob cjob{};
           cjob.experts = dr.cpu_descs.data();
           cjob.n_experts = static_cast<int>(dr.cpu_descs.size());
@@ -5880,14 +6457,19 @@ struct Mistral5Engine::Impl {
           if (!any_more) break;
         }
 
-        // Phase 3: Record GPU timing, join CPU batches, and launch ordered cell reduction on ALL ranks!
+        // Phase 3: Record GPU timing, flush WDDM streams, join CPU batches, and launch ordered cell reduction on ALL ranks!
         const int t_bkt = (R == 1) ? 0 : 1;
         for (int r = 0; r < W; ++r) {
           ParRankState& dr = drs[static_cast<size_t>(r)];
+          RankCtx& Rk = ranks[static_cast<size_t>(r)];
           if (dr.rec_t0 && (!dr.cpu_les.empty() || dr.n_miss > 0)) {
-            RankCtx& Rk = ranks[static_cast<size_t>(r)];
             VX_CK(cudaSetDevice(Rk.dev));
             VX_CK(cudaEventRecord(Rk.moe_t1, Rk.stream));
+          }
+          if (active_cpu_rank >= 0) {
+            VX_CK(cudaSetDevice(Rk.dev));
+            flush_wddm_stream(Rk.copy_stream);
+            flush_wddm_stream(Rk.stream);
           }
         }
         while (active_cpu_rank >= 0) {
@@ -5902,11 +6484,18 @@ struct Mistral5Engine::Impl {
             Rk.moe_timing_cpu_ms = t_cpu_ms;
           }
           if (dr.ordered.enabled) {
-            float* dst_p = dr.ordered.record_batch(dr.cpu_les, dr.cpu_st, dr.cpu_row, Rk.d_exp_cell_out, D_lat);
-            const size_t cpu_cell_bytes = dr.cpu_row.size() * static_cast<size_t>(D_lat) * sizeof(float);
-            VX_CK(cudaMemcpyAsync(dst_p, Rk.h_cpu_cell_out, cpu_cell_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
-            VX_CK(cudaEventRecord(Rk.cpu_z_h2d_done, Rk.copy_stream));
-            VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.cpu_z_h2d_done, 0));
+            if (Rk.d_cpu_cell_out_mapped != nullptr) {
+              dr.ordered.host_cell_base = dr.ordered.storage_off;
+              (void)dr.ordered.record_batch(dr.cpu_les, dr.cpu_st, dr.cpu_row, Rk.d_exp_cell_out, D_lat);
+            } else {
+              float* dst_p = dr.ordered.record_batch(dr.cpu_les, dr.cpu_st, dr.cpu_row, Rk.d_exp_cell_out, D_lat);
+              const size_t cpu_cell_bytes = dr.cpu_row.size() * static_cast<size_t>(D_lat) * sizeof(float);
+              VX_CK(cudaMemcpyAsync(dst_p, Rk.h_cpu_cell_out, cpu_cell_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
+              VX_CK(cudaEventRecord(Rk.cpu_z_h2d_done, Rk.copy_stream));
+              VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.cpu_z_h2d_done, 0));
+            }
+          } else if (R <= kMaxVerifyChain && Rk.d_cpu_z_out_mapped != nullptr) {
+            kern::launch_m5_add_inplace(Rk.d_ar_buf, Rk.d_cpu_z_out_mapped, static_cast<int64_t>(R) * D_lat, Rk.stream, true);
           } else {
             VX_CK(cudaMemcpyAsync(Rk.d_z_norm, Rk.h_cpu_z_out, z_out_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
             VX_CK(cudaEventRecord(Rk.cpu_z_h2d_done, Rk.copy_stream));
@@ -5940,14 +6529,20 @@ struct Mistral5Engine::Impl {
               const int cnt = e_cnt[static_cast<size_t>(m.e0 + le)];
               for (int i = 0; i < cnt; ++i) cell_order.push_back(base + i);
             }
-            VX_CK(cudaMemcpyAsync(Rk.d_exp_all_cell_row, dr.ordered.all_crow_storage.data(),
-                                  static_cast<size_t>(dr.ordered.storage_off) * sizeof(int32_t),
+            const int os = Rk.ordered_meta_slot;
+            Rk.ordered_meta_slot = (os + 1) % RankCtx::kOrderedMetaSlots;
+            const size_t ord_bytes = static_cast<size_t>(dr.ordered.storage_off) * sizeof(int32_t);
+            std::memcpy(Rk.h_exp_all_cell_row[os], dr.ordered.all_crow_storage.data(), ord_bytes);
+            std::memcpy(Rk.h_exp_cell_order[os], cell_order.data(), ord_bytes);
+            VX_CK(cudaMemcpyAsync(Rk.d_exp_all_cell_row, Rk.h_exp_all_cell_row[os], ord_bytes,
                                   cudaMemcpyHostToDevice, Rk.stream));
-            VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_order, cell_order.data(),
-                                  static_cast<size_t>(dr.ordered.storage_off) * sizeof(int32_t),
+            VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_order, Rk.h_exp_cell_order[os], ord_bytes,
                                   cudaMemcpyHostToDevice, Rk.stream));
+            const float* host_cptr = (dr.ordered.host_cell_base >= 0) ? Rk.d_cpu_cell_out_mapped : nullptr;
+            const int host_cbase = (dr.ordered.host_cell_base >= 0) ? dr.ordered.host_cell_base : 0;
             kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_all_cell_row, dr.ordered.storage_off, R, D_lat,
-                                             Rk.d_ar_buf, Rk.stream, nullptr, Rk.d_exp_cell_order);
+                                             Rk.d_ar_buf, Rk.stream, nullptr, Rk.d_exp_cell_order,
+                                             host_cptr, host_cbase);
           }
         }
       }
@@ -5979,6 +6574,7 @@ struct Mistral5Engine::Impl {
         struct OrderedCellCollector {
           bool enabled = false;
           int storage_off = 0;
+          int host_cell_base = -1;
           std::vector<int32_t> le_cell_base;
           std::vector<int32_t> all_crow_storage;
 
@@ -6019,14 +6615,20 @@ struct Mistral5Engine::Impl {
             const int cnt = e_cnt[static_cast<size_t>(m.e0 + le)];
             for (int i = 0; i < cnt; ++i) cell_order.push_back(base + i);
           }
-          VX_CK(cudaMemcpyAsync(Rk.d_exp_all_cell_row, oc.all_crow_storage.data(),
-                                static_cast<size_t>(oc.storage_off) * sizeof(int32_t),
+          const int os = Rk.ordered_meta_slot;
+          Rk.ordered_meta_slot = (os + 1) % RankCtx::kOrderedMetaSlots;
+          const size_t ord_bytes = static_cast<size_t>(oc.storage_off) * sizeof(int32_t);
+          std::memcpy(Rk.h_exp_all_cell_row[os], oc.all_crow_storage.data(), ord_bytes);
+          std::memcpy(Rk.h_exp_cell_order[os], cell_order.data(), ord_bytes);
+          VX_CK(cudaMemcpyAsync(Rk.d_exp_all_cell_row, Rk.h_exp_all_cell_row[os], ord_bytes,
                                 cudaMemcpyHostToDevice, Rk.stream));
-          VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_order, cell_order.data(),
-                                static_cast<size_t>(oc.storage_off) * sizeof(int32_t),
+          VX_CK(cudaMemcpyAsync(Rk.d_exp_cell_order, Rk.h_exp_cell_order[os], ord_bytes,
                                 cudaMemcpyHostToDevice, Rk.stream));
+          const float* host_cptr = (oc.host_cell_base >= 0) ? Rk.d_cpu_cell_out_mapped : nullptr;
+          const int host_cbase = (oc.host_cell_base >= 0) ? oc.host_cell_base : 0;
           kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_all_cell_row, oc.storage_off, R, D_lat,
-                                           Rk.d_ar_buf, Rk.stream, nullptr, Rk.d_exp_cell_order);
+                                           Rk.d_ar_buf, Rk.stream, nullptr, Rk.d_exp_cell_order,
+                                           host_cptr, host_cbase);
         };
 
         // Shared RAII CPU AVX2 hybrid batch submission & join helper (identical cell_out/z_out handling across
@@ -6071,7 +6673,12 @@ struct Mistral5Engine::Impl {
             cb.st.push_back(static_cast<int32_t>(cb.row.size()));
           }
           st.expert_misses += static_cast<uint64_t>(cb.les.size());
-          VX_CK(cudaEventSynchronize(Rk.z_d2h_done));
+          if (rank_z_mapped[static_cast<size_t>(r)] != 0u) {
+            wait_mapped_flag(Rk.h_z_flag, rank_z_seq[static_cast<size_t>(r)], Rk.stream);
+          } else {
+            VX_CK(cudaEventSynchronize(Rk.z_d2h_done));
+            Rk.z_d2h_pending = false;
+          }
           fitq1_cpu::BatchJob cjob{};
           cjob.experts = cb.descs.data();
           cjob.n_experts = static_cast<int>(cb.descs.size());
@@ -6101,6 +6708,8 @@ struct Mistral5Engine::Impl {
                                   bool gpu_had_misses) {
           if (cb.guard.active) {
             if (rec_t0) VX_CK(cudaEventRecord(Rk.moe_t1, Rk.stream));
+            flush_wddm_stream(Rk.copy_stream);
+            flush_wddm_stream(Rk.stream);
             const double t_cpu_ms = cb.guard.wait();
             if (rec_t0) {
               Rk.moe_timing_pending = true;
@@ -6108,11 +6717,18 @@ struct Mistral5Engine::Impl {
               Rk.moe_timing_cpu_ms = t_cpu_ms;
             }
             if (oc.enabled) {
-              float* dst_p = oc.record_batch(cb.les, cb.st, cb.row, Rk.d_exp_cell_out, D_lat);
-              const size_t cpu_cell_bytes = cb.row.size() * static_cast<size_t>(D_lat) * sizeof(float);
-              VX_CK(cudaMemcpyAsync(dst_p, Rk.h_cpu_cell_out, cpu_cell_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
-              VX_CK(cudaEventRecord(Rk.cpu_z_h2d_done, Rk.copy_stream));
-              VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.cpu_z_h2d_done, 0));
+              if (Rk.d_cpu_cell_out_mapped != nullptr) {
+                oc.host_cell_base = oc.storage_off;
+                (void)oc.record_batch(cb.les, cb.st, cb.row, Rk.d_exp_cell_out, D_lat);
+              } else {
+                float* dst_p = oc.record_batch(cb.les, cb.st, cb.row, Rk.d_exp_cell_out, D_lat);
+                const size_t cpu_cell_bytes = cb.row.size() * static_cast<size_t>(D_lat) * sizeof(float);
+                VX_CK(cudaMemcpyAsync(dst_p, Rk.h_cpu_cell_out, cpu_cell_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
+                VX_CK(cudaEventRecord(Rk.cpu_z_h2d_done, Rk.copy_stream));
+                VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.cpu_z_h2d_done, 0));
+              }
+            } else if (R <= kMaxVerifyChain && Rk.d_cpu_z_out_mapped != nullptr) {
+              kern::launch_m5_add_inplace(Rk.d_ar_buf, Rk.d_cpu_z_out_mapped, static_cast<int64_t>(R) * D_lat, Rk.stream, true);
             } else {
               VX_CK(cudaMemcpyAsync(Rk.d_z_norm, Rk.h_cpu_z_out, z_out_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
               VX_CK(cudaEventRecord(Rk.cpu_z_h2d_done, Rk.copy_stream));
@@ -6135,46 +6751,10 @@ struct Mistral5Engine::Impl {
         //   promote/stream on GPU while CPU AVX2 workers execute the remaining misses directly from host RAM!
         // - Deterministic mode (det_reduce): pure GPU strict ascending-le ordered reduction -> bit_diffs=0!
         if (R <= kMaxVerifyChain && m.lru_enabled) {
-          if (R > 1) ++m.verify_step;
-          std::vector<uint8_t> pinned(static_cast<size_t>(m.n_res), 0u);
-          int n_pinned = 0;
-          std::vector<int> hit_les;
-          std::vector<int> miss_les;
-          hit_les.reserve(act_les.size());
-          miss_les.reserve(act_les.size());
-          for (int le : act_les) {
-            const int32_t s = m.slot_of_exp[static_cast<size_t>(le)];
-            if (s >= 0) {
-              pinned[static_cast<size_t>(s)] = 1u;
-              ++n_pinned;
-              m.slot_lru[static_cast<size_t>(s)] = ++m.lru_clock;
-              hit_les.push_back(le);
-            } else {
-              miss_les.push_back(le);
-            }
-          }
-          const int max_promote = std::max(0, m.n_res - n_pinned);
-          std::vector<int> promote_les;
-          std::vector<int> stage_les;
-          for (int le : miss_les) {
-            const int ge = m.e0 + le;
-            const int cnt = e_cnt[static_cast<size_t>(ge)];
-            const bool has_row0 = (all_row[static_cast<size_t>(e_off[static_cast<size_t>(ge)])] == 0);
-            bool should_promote = (R == 1) || has_row0 || (cnt >= 2);
-            if (!should_promote) {
-              const uint64_t prev = m.verify_miss_tick[static_cast<size_t>(le)];
-              if (prev != 0ULL && (m.verify_step - prev) <= 4ULL) {
-                should_promote = true;
-              }
-            }
-            if (should_promote && static_cast<int>(promote_les.size()) < max_promote) {
-              m.verify_miss_tick[static_cast<size_t>(le)] = 0ULL;
-              promote_les.push_back(le);
-            } else {
-              if (R > 1) m.verify_miss_tick[static_cast<size_t>(le)] = m.verify_step;
-              stage_les.push_back(le);
-            }
-          }
+          std::vector<uint8_t> pinned;
+          std::vector<int> hit_les, miss_les, promote_les, stage_les;
+          plan_lru_decode_misses(m, R, act_les, e_cnt, e_off, all_row,
+                                 pinned, hit_les, miss_les, promote_les, stage_les);
 
           const int cap = std::max(1, Rk.stage_slots_per_buf);
 
@@ -6343,10 +6923,16 @@ struct Mistral5Engine::Impl {
               return cb;
             };
 
-            // 1. Kick off Chunk 0 DMA on copy_stream IMMEDIATELY (overlaps with shared expert + hit_les compute!)
+            // 1. Kick off Chunk 0 DMA on copy_stream IMMEDIATELY (overlaps with GDP/MQA + shared expert + hit_les compute!)
             if (!promote_les.empty()) {
-              VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
-              VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+              if (r == 0 && router_mapped) {
+                // Prior reads on R0.stream already completed before h_router_flag was observed!
+              } else if (sc_prelaunched) {
+                VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.z_rot_done, 0));
+              } else {
+                VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
+                VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+              }
             }
             ChunkBatch cur_cb;
             if (n_miss > 0) {
@@ -6415,8 +7001,14 @@ struct Mistral5Engine::Impl {
             st.expert_misses += static_cast<uint64_t>(promote_les.size() + (single_batch ? stage_les.size() : 0u));
             VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.stage_free[0], 0));
             if (!promote_les.empty()) {
-              VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
-              VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+              if (r == 0 && router_mapped) {
+                // Prior reads on R0.stream already completed before h_router_flag was observed!
+              } else if (sc_prelaunched) {
+                VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.z_rot_done, 0));
+              } else {
+                VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
+                VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+              }
             }
             int bounce_buf = 0;
             int bounce_used = 0;
@@ -6654,6 +7246,14 @@ struct Mistral5Engine::Impl {
           gpu_off_les = std::move(off_les);
         }
 
+        // Zero-Extra-DMA Prompt-Seeded VRAM LRU (regular prefill R > kMaxVerifyChain, non-det):
+        // Redirects up to seed_cap hottest GPU-streamed prompt experts directly into cold VRAM slots during the sweep!
+        std::vector<int> gpu_off_victim;
+        bool has_seed_promotes = false;
+        if (m.lru_enabled && !det_reduce && R > kMaxVerifyChain) {
+          plan_prefill_lru_seed(m, R, res_les, gpu_off_les, e_cnt, gpu_off_victim, has_seed_promotes);
+        }
+
         // 1. Submit CPU offloaded experts IMMEDIATELY (overlaps with Shared Expert + resident hits + GPU offloaded!)
         CpuHybridBatch cpu_batch(cpu_pool.get());
         submit_cpu_batch(cpu_batch, std::move(cpu_off_les), ordered.enabled);
@@ -6663,6 +7263,7 @@ struct Mistral5Engine::Impl {
           std::vector<int32_t> st, crow;
           std::vector<float> cw;
           std::vector<int> les;
+          bool uses_d_stage = false;
         };
         const int cap = std::max(1, Rk.stage_slots_per_buf);
         const int n_off = static_cast<int>(gpu_off_les.size());
@@ -6674,30 +7275,77 @@ struct Mistral5Engine::Impl {
           sb.les.reserve(static_cast<size_t>(ob));
           sb.st.reserve(static_cast<size_t>(ob + 1));
           sb.st.push_back(0);
-          VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.stage_free[buf_idx], 0));
+          for (int k = 0; k < ob; ++k) {
+            const size_t gi = static_cast<size_t>(o0 + k);
+            if (gi >= gpu_off_victim.size() || gpu_off_victim[gi] < 0) {
+              sb.uses_d_stage = true;
+              break;
+            }
+          }
+          if (sb.uses_d_stage) {
+            VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.stage_free[buf_idx], 0));
+          }
           bool synced_bounce = false;
+          std::vector<int> unp_ks;
+          uint64_t unp_bytes = 0;
           for (int k = 0; k < ob; ++k) {
             const int le = gpu_off_les[static_cast<size_t>(o0 + k)];
+            if (!m.host_up(le) || !m.host_down(le)) {
+              const size_t ule = static_cast<size_t>(le);
+              unp_ks.push_back(k);
+              unp_bytes += static_cast<uint64_t>(m.fitq1_up_meta[ule].blob_bytes + m.fitq1_dn_meta[ule].blob_bytes);
+            }
+          }
+          const bool par_pack = (unp_ks.size() >= 2 && unp_bytes >= (4ULL << 20));
+          if (par_pack) {
+            VX_CK(cudaEventSynchronize(Rk.copy_done[buf_idx]));
+            synced_bounce = true;
+            const int n_unp = static_cast<int>(unp_ks.size());
+            const int pack_nt = std::min(4, n_unp);
+            run_parallel_range(pack_nt, 0, n_unp, [&](int a, int b) {
+              for (int idx = a; idx < b; ++idx) {
+                const int k = unp_ks[static_cast<size_t>(idx)];
+                const int le = gpu_off_les[static_cast<size_t>(o0 + k)];
+                const size_t ule = static_cast<size_t>(le);
+                uint8_t* hu = Rk.h_stage_up[buf_idx] + static_cast<size_t>(k) * m.up_exp_bytes;
+                uint8_t* hd = Rk.h_stage_down[buf_idx] + static_cast<size_t>(k) * m.down_exp_bytes;
+                pack_fitq1_expert_blob(ff, *m.fitq1_up_recs[ule], nullptr, m.fitq1_up_meta[ule], hu);
+                pack_fitq1_expert_blob(ff, *m.fitq1_dn_recs[ule], m.fitq1_dn_srecs[ule], m.fitq1_dn_meta[ule], hd);
+              }
+            });
+          }
+          int stage_k = 0;
+          for (int k = 0; k < ob; ++k) {
+            const size_t gi = static_cast<size_t>(o0 + k);
+            const int le = gpu_off_les[gi];
+            const int victim = (gi < gpu_off_victim.size()) ? gpu_off_victim[gi] : -1;
             const size_t ule = static_cast<size_t>(le);
             const auto& mu = m.fitq1_up_meta[ule];
             const auto& md = m.fitq1_dn_meta[ule];
             st.expert_miss_bytes += static_cast<uint64_t>(mu.blob_bytes + md.blob_bytes);
-            uint8_t* du = Rk.d_stage_up[buf_idx] + static_cast<size_t>(k) * m.up_exp_bytes;
-            uint8_t* dd = Rk.d_stage_down[buf_idx] + static_cast<size_t>(k) * m.down_exp_bytes;
+            uint8_t* du = (victim >= 0)
+                              ? (m.d_up_slab + static_cast<size_t>(victim) * m.up_exp_bytes)
+                              : (Rk.d_stage_up[buf_idx] + static_cast<size_t>(stage_k) * m.up_exp_bytes);
+            uint8_t* dd = (victim >= 0)
+                              ? (m.d_down_slab + static_cast<size_t>(victim) * m.down_exp_bytes)
+                              : (Rk.d_stage_down[buf_idx] + static_cast<size_t>(stage_k) * m.down_exp_bytes);
+            if (victim < 0) ++stage_k;
             const uint8_t* hu_src = m.host_up(le);
             const uint8_t* hd_src = m.host_down(le);
             if (hu_src && hd_src) {
               VX_CK(cudaMemcpyAsync(du, hu_src, mu.blob_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
               VX_CK(cudaMemcpyAsync(dd, hd_src, md.blob_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
             } else {
-              if (!synced_bounce) {
-                VX_CK(cudaEventSynchronize(Rk.copy_done[buf_idx]));
-                synced_bounce = true;
-              }
               uint8_t* hu = Rk.h_stage_up[buf_idx] + static_cast<size_t>(k) * m.up_exp_bytes;
               uint8_t* hd = Rk.h_stage_down[buf_idx] + static_cast<size_t>(k) * m.down_exp_bytes;
-              pack_fitq1_expert_blob(ff, *m.fitq1_up_recs[ule], nullptr, mu, hu);
-              pack_fitq1_expert_blob(ff, *m.fitq1_dn_recs[ule], m.fitq1_dn_srecs[ule], md, hd);
+              if (!par_pack) {
+                if (!synced_bounce) {
+                  VX_CK(cudaEventSynchronize(Rk.copy_done[buf_idx]));
+                  synced_bounce = true;
+                }
+                pack_fitq1_expert_blob(ff, *m.fitq1_up_recs[ule], nullptr, mu, hu);
+                pack_fitq1_expert_blob(ff, *m.fitq1_dn_recs[ule], m.fitq1_dn_srecs[ule], md, hd);
+              }
               VX_CK(cudaMemcpyAsync(du, hu, mu.blob_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
               VX_CK(cudaMemcpyAsync(dd, hd, md.blob_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
             }
@@ -6718,6 +7366,14 @@ struct Mistral5Engine::Impl {
         };
 
         // 2. Kick off Chunk 0 GPU DMA immediately (overlaps with Shared Expert + resident hits!)
+        if (has_seed_promotes) {
+          if (sc_prelaunched) {
+            VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.z_rot_done, 0));
+          } else {
+            VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
+            VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+          }
+        }
         PfStageBatch cur_sb;
         if (n_off > 0) {
           st.expert_misses += static_cast<uint64_t>(n_off);
@@ -6740,7 +7396,9 @@ struct Mistral5Engine::Impl {
           float* dst_p = ordered.record_batch(cur_sb.les, cur_sb.st, cur_sb.crow, Rk.d_exp_cell_out, D_lat);
           exec_fitq1_exp_batch(Rk, m, cur_sb.up, cur_sb.dn, cur_sb.st, cur_sb.crow, cur_sb.cw,
                                static_cast<int>(cur_sb.up.size()), static_cast<int>(cur_sb.crow.size()), dst_p);
-          VX_CK(cudaEventRecord(Rk.stage_free[buf_idx], Rk.stream));
+          if (cur_sb.uses_d_stage) {
+            VX_CK(cudaEventRecord(Rk.stage_free[buf_idx], Rk.stream));
+          }
           const int next_o0 = o0 + eff_cap;
           PfStageBatch next_sb;
           if (next_o0 < n_off) {
@@ -6827,6 +7485,17 @@ struct Mistral5Engine::Impl {
           VX_CK(cudaEventRecord(Rk.stage_free[buf_idx], Rk.stream));
           buf_idx ^= 1;
         }
+      }
+    }
+
+    // Drain any unconsumed copy_stream z_a8 D2H onto Rk.stream (zero host sync) so a subsequent
+    // R <= kMaxVerifyChain mapped publish on Rk.stream can never race with an all-VRAM-hit prefill D2H.
+    for (int r = 0; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
+      if (Rk.z_d2h_pending) {
+        VX_CK(cudaSetDevice(Rk.dev));
+        VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.z_d2h_done, 0));
+        Rk.z_d2h_pending = false;
       }
     }
 
@@ -6952,6 +7621,7 @@ struct Mistral5Engine::Impl {
       std::vector<fitq1::Fitq1ExpertDesc> up, dn;
       std::vector<int32_t> st, crow;
       std::vector<float> cw;
+      bool uses_d_stage = false;
     };
     struct SuperRankState {
       bool rec_t0 = false;
@@ -6961,6 +7631,7 @@ struct Mistral5Engine::Impl {
       int buf_idx = 0;
       int dn_rot_in = 0;
       std::vector<int> gpu_off_les;
+      std::vector<int> gpu_off_victim;
       std::vector<int> cpu_off_les;
       std::vector<fitq1_cpu::HostExpertDesc> cpu_descs;
       std::vector<int32_t> cpu_st;
@@ -6989,35 +7660,83 @@ struct Mistral5Engine::Impl {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       MoeLayerWeights& m = Rk.layers[static_cast<size_t>(layer_idx)].moe;
       const auto& gpu_off_les = rs[static_cast<size_t>(r)].gpu_off_les;
+      const auto& gpu_off_victim = rs[static_cast<size_t>(r)].gpu_off_victim;
       SuperStageBatch sb;
       sb.up.reserve(static_cast<size_t>(ob));
       sb.dn.reserve(static_cast<size_t>(ob));
       sb.st.reserve(static_cast<size_t>(ob + 1));
       sb.st.push_back(0);
-      VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.stage_free[buf_idx], 0));
+      for (int k = 0; k < ob; ++k) {
+        const size_t gi = static_cast<size_t>(o0 + k);
+        if (gi >= gpu_off_victim.size() || gpu_off_victim[gi] < 0) {
+          sb.uses_d_stage = true;
+          break;
+        }
+      }
+      if (sb.uses_d_stage) {
+        VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.stage_free[buf_idx], 0));
+      }
       bool synced_bounce = false;
+      std::vector<int> unp_ks;
+      uint64_t unp_bytes = 0;
       for (int k = 0; k < ob; ++k) {
         const int le = gpu_off_les[static_cast<size_t>(o0 + k)];
+        if (!m.host_up(le) || !m.host_down(le)) {
+          const size_t ule = static_cast<size_t>(le);
+          unp_ks.push_back(k);
+          unp_bytes += static_cast<uint64_t>(m.fitq1_up_meta[ule].blob_bytes + m.fitq1_dn_meta[ule].blob_bytes);
+        }
+      }
+      const bool par_pack = (unp_ks.size() >= 2 && unp_bytes >= (4ULL << 20));
+      if (par_pack) {
+        VX_CK(cudaEventSynchronize(Rk.copy_done[buf_idx]));
+        synced_bounce = true;
+        const int n_unp = static_cast<int>(unp_ks.size());
+        const int pack_nt = std::min(4, n_unp);
+        run_parallel_range(pack_nt, 0, n_unp, [&](int a, int b) {
+          for (int idx = a; idx < b; ++idx) {
+            const int k = unp_ks[static_cast<size_t>(idx)];
+            const int le = gpu_off_les[static_cast<size_t>(o0 + k)];
+            const size_t ule = static_cast<size_t>(le);
+            uint8_t* hu = Rk.h_stage_up[buf_idx] + static_cast<size_t>(k) * m.up_exp_bytes;
+            uint8_t* hd = Rk.h_stage_down[buf_idx] + static_cast<size_t>(k) * m.down_exp_bytes;
+            pack_fitq1_expert_blob(ff, *m.fitq1_up_recs[ule], nullptr, m.fitq1_up_meta[ule], hu);
+            pack_fitq1_expert_blob(ff, *m.fitq1_dn_recs[ule], m.fitq1_dn_srecs[ule], m.fitq1_dn_meta[ule], hd);
+          }
+        });
+      }
+      int stage_k = 0;
+      for (int k = 0; k < ob; ++k) {
+        const size_t gi = static_cast<size_t>(o0 + k);
+        const int le = gpu_off_les[gi];
+        const int victim = (gi < gpu_off_victim.size()) ? gpu_off_victim[gi] : -1;
         const size_t ule = static_cast<size_t>(le);
         const auto& mu = m.fitq1_up_meta[ule];
         const auto& md = m.fitq1_dn_meta[ule];
         st.expert_miss_bytes += static_cast<uint64_t>(mu.blob_bytes + md.blob_bytes);
-        uint8_t* du = Rk.d_stage_up[buf_idx] + static_cast<size_t>(k) * m.up_exp_bytes;
-        uint8_t* dd = Rk.d_stage_down[buf_idx] + static_cast<size_t>(k) * m.down_exp_bytes;
+        uint8_t* du = (victim >= 0)
+                          ? (m.d_up_slab + static_cast<size_t>(victim) * m.up_exp_bytes)
+                          : (Rk.d_stage_up[buf_idx] + static_cast<size_t>(stage_k) * m.up_exp_bytes);
+        uint8_t* dd = (victim >= 0)
+                          ? (m.d_down_slab + static_cast<size_t>(victim) * m.down_exp_bytes)
+                          : (Rk.d_stage_down[buf_idx] + static_cast<size_t>(stage_k) * m.down_exp_bytes);
+        if (victim < 0) ++stage_k;
         const uint8_t* hu_src = m.host_up(le);
         const uint8_t* hd_src = m.host_down(le);
         if (hu_src && hd_src) {
           VX_CK(cudaMemcpyAsync(du, hu_src, mu.blob_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
           VX_CK(cudaMemcpyAsync(dd, hd_src, md.blob_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
         } else {
-          if (!synced_bounce) {
-            VX_CK(cudaEventSynchronize(Rk.copy_done[buf_idx]));
-            synced_bounce = true;
-          }
           uint8_t* hu = Rk.h_stage_up[buf_idx] + static_cast<size_t>(k) * m.up_exp_bytes;
           uint8_t* hd = Rk.h_stage_down[buf_idx] + static_cast<size_t>(k) * m.down_exp_bytes;
-          pack_fitq1_expert_blob(ff, *m.fitq1_up_recs[ule], nullptr, mu, hu);
-          pack_fitq1_expert_blob(ff, *m.fitq1_dn_recs[ule], m.fitq1_dn_srecs[ule], md, hd);
+          if (!par_pack) {
+            if (!synced_bounce) {
+              VX_CK(cudaEventSynchronize(Rk.copy_done[buf_idx]));
+              synced_bounce = true;
+            }
+            pack_fitq1_expert_blob(ff, *m.fitq1_up_recs[ule], nullptr, mu, hu);
+            pack_fitq1_expert_blob(ff, *m.fitq1_dn_recs[ule], m.fitq1_dn_srecs[ule], md, hd);
+          }
           VX_CK(cudaMemcpyAsync(du, hu, mu.blob_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
           VX_CK(cudaMemcpyAsync(dd, hd, md.blob_bytes, cudaMemcpyHostToDevice, Rk.copy_stream));
         }
@@ -7055,6 +7774,7 @@ struct Mistral5Engine::Impl {
       std::vector<fitq1::Fitq1ExpertDesc> res_up, res_dn;
       std::vector<int32_t> res_st{0}, res_row;
       std::vector<float> res_w;
+      std::vector<int> res_les;
       std::vector<int> off_les;
       off_les.reserve(static_cast<size_t>(m.E_l));
 
@@ -7066,6 +7786,7 @@ struct Mistral5Engine::Impl {
           const size_t ule = static_cast<size_t>(le);
           res_up.push_back(make_fitq1_exp_desc(m.fitq1_up_meta[ule], du, m.fitq1_up_sign_in));
           res_dn.push_back(make_fitq1_exp_desc(m.fitq1_dn_meta[ule], m.dev_down(le), nullptr));
+          res_les.push_back(le);
           const int b = e_off[static_cast<size_t>(ge)];
           for (int i = 0; i < cnt; ++i) {
             res_row.push_back(all_row[static_cast<size_t>(b + i)]);
@@ -7104,6 +7825,16 @@ struct Mistral5Engine::Impl {
         srs.gpu_off_les = std::move(off_les);
       }
 
+      // Zero-Extra-DMA Prompt-Seeded VRAM LRU during Layer-First Super-Chunk prefill sweep!
+      bool has_seed_promotes = false;
+      if (m.lru_enabled && !det_mode()) {
+        plan_prefill_lru_seed(m, S, res_les, srs.gpu_off_les, e_cnt, srs.gpu_off_victim, has_seed_promotes);
+        if (has_seed_promotes) {
+          VX_CK(cudaEventRecord(Rk.lru_compute_done, Rk.stream));
+          VX_CK(cudaStreamWaitEvent(Rk.copy_stream, Rk.lru_compute_done, 0));
+        }
+      }
+
       srs.n_off = static_cast<int>(srs.gpu_off_les.size());
       if (srs.n_off > 0) {
         st.expert_misses += static_cast<uint64_t>(srs.n_off);
@@ -7139,6 +7870,7 @@ struct Mistral5Engine::Impl {
       st.expert_misses += static_cast<uint64_t>(srs.cpu_off_les.size());
       VX_CK(cudaSetDevice(Rk.dev));
       VX_CK(cudaEventSynchronize(Rk.z_d2h_done));
+      Rk.z_d2h_pending = false;
       fitq1_cpu::BatchJob cjob{};
       cjob.experts = srs.cpu_descs.data();
       cjob.n_experts = static_cast<int>(srs.cpu_descs.size());
@@ -7177,7 +7909,9 @@ struct Mistral5Engine::Impl {
         VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.copy_done[srs.buf_idx], 0));
         exec_super_batch(Rk, srs.dn_rot_in, srs.cur_sb.up, srs.cur_sb.dn, srs.cur_sb.st, srs.cur_sb.crow, srs.cur_sb.cw,
                          static_cast<int>(srs.cur_sb.up.size()), static_cast<int>(srs.cur_sb.crow.size()));
-        VX_CK(cudaEventRecord(Rk.stage_free[srs.buf_idx], Rk.stream));
+        if (srs.cur_sb.uses_d_stage) {
+          VX_CK(cudaEventRecord(Rk.stage_free[srs.buf_idx], Rk.stream));
+        }
         const int next_o0 = srs.cur_o0 + srs.cap;
         SuperStageBatch next_sb;
         if (next_o0 < srs.n_off) {
@@ -7228,12 +7962,17 @@ struct Mistral5Engine::Impl {
       }
     }
     for (int r = 0; r < W; ++r) {
+      RankCtx& Rk = ranks[static_cast<size_t>(r)];
       SuperRankState& srs = rs[static_cast<size_t>(r)];
       if (srs.rec_t0 && srs.cpu_off_les.empty() && srs.n_off > 0) {
-        RankCtx& Rk = ranks[static_cast<size_t>(r)];
         Rk.moe_timing_pending = true;
         Rk.moe_timing_bucket = t_bucket;
         Rk.moe_timing_cpu_ms = 0.0;
+      }
+      if (Rk.z_d2h_pending) {
+        VX_CK(cudaSetDevice(Rk.dev));
+        VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.z_d2h_done, 0));
+        Rk.z_d2h_pending = false;
       }
     }
 
@@ -7732,6 +8471,14 @@ struct Mistral5Engine::Impl {
       }
       next_attn_ready = false;
 
+      // 1.5 Shortcut-MoE Prelaunch: d_x_sc is already ready BEFORE GDP/MQA!
+      // Launching router + routed_down + rot_a8 + z_d2h here overlaps CPU-Hybrid MoE AND PCIe miss DMA
+      // with the entire GDP/MQA mixer + WideResWriteRead + Shared Expert!
+      ScPrelaunchState sc_pre{};
+      if (fk == model::FfnKind::MoE && can_prelaunch_sc_moe(l)) {
+        prelaunch_shortcut_moe(R, l, sc_pre);
+      }
+
       // 2. Mixer (GDP or Sparse MQA+DSA)
       const bool det = det_mode();
       if (is_gdp) {
@@ -7875,7 +8622,7 @@ struct Mistral5Engine::Impl {
           else final_ready = true;
         }
       } else if (fk == model::FfnKind::MoE) {
-        run_latent_moe(R, l, false);
+        run_latent_moe(R, l, false, sc_pre.active ? &sc_pre : nullptr);
         bool ffn_cvec_active = false;
         for (int r = 0; r < W; ++r) {
           RankCtx& Rk = ranks[static_cast<size_t>(r)];
@@ -8143,7 +8890,8 @@ struct Mistral5Engine::Impl {
                                     cudaMemcpyDeviceToHost, Rk.copy_stream));
               VX_CK(cudaMemcpyAsync(Rk.h_cpu_z_sum + m0, zsu_dst, static_cast<size_t>(mb) * sizeof(int32_t),
                                     cudaMemcpyDeviceToHost, Rk.copy_stream));
-              if (is_last_mc) VX_CK(cudaEventRecord(Rk.z_d2h_done, Rk.copy_stream));
+              VX_CK(cudaEventRecord(Rk.z_d2h_done, Rk.copy_stream));
+              Rk.z_d2h_pending = true;
             }
             if (prof_on && r == 0) prof_end(prof.moe_exp);
           }

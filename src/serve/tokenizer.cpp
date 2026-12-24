@@ -18,6 +18,8 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <queue>
 
 #include <nlohmann/json.hpp>
@@ -550,6 +552,31 @@ struct Tokenizer::Impl {
   const uint8_t* cls = class_table();
 
   static constexpr size_t kScanMax = 64;  // words up to this many bytes use the scan, longer ones the heap (Strata HEAP_MIN)
+  static constexpr size_t kSegLruMinBytes = 64;
+  static constexpr size_t kSegLruMaxEntryBytes = 16384;
+  static constexpr size_t kSegLruMaxEntries = 256;
+  static constexpr size_t kSegLruMaxTotalBytes = 2u << 20;  // 2 MiB cap
+
+  struct SegLruEntry {
+    uint64_t hash = 0;
+    bool prepend_space = false;
+    std::string text;
+    std::vector<int32_t> tokens;
+    size_t mem_bytes = 0;
+  };
+  mutable std::mutex seg_lru_mu;
+  mutable std::list<SegLruEntry> seg_lru_list;
+  mutable std::unordered_map<uint64_t, std::list<SegLruEntry>::iterator> seg_lru_map;
+  mutable size_t seg_lru_bytes = 0;
+
+  static uint64_t seg_hash(std::string_view s, bool prepend_space) noexcept {
+    uint64_t h = prepend_space ? 0xCBF29CE484222325ULL : 0x84222325CBF29CE4ULL;
+    for (unsigned char c : s) {
+      h ^= static_cast<uint64_t>(c);
+      h *= 0x100000001B3ULL;
+    }
+    return h;
+  }
 
   int32_t find(std::string_view s) const {
     const auto it = ids.find(s);
@@ -888,12 +915,53 @@ struct Tokenizer::Impl {
 
   void encode_plain(std::string_view text, std::vector<int32_t>& out, Scratch& s, bool at_start = false) const {
     if (text.empty()) return;
-    if (is_spm) {
-      encode_spm_plain(text, at_start && v.add_space_prefix, out);
-      return;
+    const bool prepend = is_spm && at_start && v.add_space_prefix;
+    const bool cacheable = (text.size() >= kSegLruMinBytes && text.size() <= kSegLruMaxEntryBytes);
+    uint64_t h = 0;
+    if (cacheable) {
+      h = seg_hash(text, prepend);
+      std::lock_guard<std::mutex> lk(seg_lru_mu);
+      const auto it = seg_lru_map.find(h);
+      if (it != seg_lru_map.end() && it->second->prepend_space == prepend && it->second->text == text) {
+        if (it->second != seg_lru_list.begin()) {
+          seg_lru_list.splice(seg_lru_list.begin(), seg_lru_list, it->second);
+        }
+        out.insert(out.end(), it->second->tokens.begin(), it->second->tokens.end());
+        return;
+      }
     }
-    const auto* p = reinterpret_cast<const unsigned char*>(text.data());
-    split_text(text, cls, pre, s, [&](size_t a, size_t b) { bpe(p + a, b - a, out, s); });
+    const size_t out_before = out.size();
+    if (is_spm) {
+      encode_spm_plain(text, prepend, out);
+    } else {
+      const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+      split_text(text, cls, pre, s, [&](size_t a, size_t b) { bpe(p + a, b - a, out, s); });
+    }
+    if (cacheable) {
+      SegLruEntry entry;
+      entry.hash = h;
+      entry.prepend_space = prepend;
+      entry.text.assign(text.data(), text.size());
+      entry.tokens.assign(out.begin() + static_cast<std::ptrdiff_t>(out_before), out.end());
+      entry.mem_bytes = entry.text.size() + entry.tokens.size() * sizeof(int32_t) + sizeof(SegLruEntry);
+      std::lock_guard<std::mutex> lk(seg_lru_mu);
+      const auto prev = seg_lru_map.find(h);
+      if (prev != seg_lru_map.end()) {
+        seg_lru_bytes -= prev->second->mem_bytes;
+        seg_lru_list.erase(prev->second);
+        seg_lru_map.erase(prev);
+      }
+      while (!seg_lru_list.empty() &&
+             (seg_lru_list.size() >= kSegLruMaxEntries || seg_lru_bytes + entry.mem_bytes > kSegLruMaxTotalBytes)) {
+        const auto back_it = std::prev(seg_lru_list.end());
+        seg_lru_bytes -= back_it->mem_bytes;
+        seg_lru_map.erase(back_it->hash);
+        seg_lru_list.erase(back_it);
+      }
+      seg_lru_bytes += entry.mem_bytes;
+      seg_lru_list.push_front(std::move(entry));
+      seg_lru_map[h] = seg_lru_list.begin();
+    }
   }
 };
 

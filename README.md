@@ -1,7 +1,7 @@
 # AmpereXceed
 
 <p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a>
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@ It targets **A100 40/80 GB**, **Fully-Unlocked CMP 170HX 64/80 GB**, and **RTX 3
 - **Kernels & Speculation**: Native **FITQ-128** & **FITQ 1.0 (`.fitq`)** + standard GGUF kernels, plus **DFlash / DFlash2 / DMTP / Native MTP** speculative decoding.
 - **Offloading & Serving**: **AVX2 / zero-copy `mmap` CPU offloading**, `--lang-guard`, and an OpenAI/Anthropic/Ollama-compatible HTTP server.
 
-**Jump to:** [Quick Start](#quick-start) · [What's New](#whats-new-in-v072) · [Benchmarks](#verified-hardware-benchmarks) · [Optimal Multi-GPU Setup](#optimal-setup-guide-multi-gpu-tpep--dflash2--dmtp) · [Hardware Targets](#scope--hardware-targets) · [Docs](#documentation-map)
+**Jump to:** [Quick Start](#quick-start) · [What's New](#whats-new-in-v073) · [Benchmarks](#verified-hardware-benchmarks) · [Optimal Multi-GPU Setup](#optimal-setup-guide-multi-gpu-tpep--dflash2--dmtp) · [Hardware Targets](#scope--hardware-targets) · [Docs](#documentation-map)
 
 ---
 
@@ -110,7 +110,20 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 ---
 
-## What's New in `v0.7.2`
+## What's New in `v0.7.3`
+
+- **Mistral 5 Ampere `sm_86` Kernel & Offload Overhaul (Waves 1–5, PR #52)**:
+  - **Flash-422B & Nano-95B Ampere Kernels**: `K <= 8192` FWHT, `Q_l = 32` MQA 256-thread tiling, zero-spill `concat2`/`rot`, Gram-16L GDP prefill, Double-FP16 TC MQA decode, FITQ 1.0 `cp.async` pipelining, `plain8` 32× coalesced SMEM epilogue, SIMD `t5` decode, and `match_any` DSA Top-K.
+  - **Offload & Memory Efficiency**: Popularity-per-byte VRAM+RAM packing, `AVX-512VL+VNNI` 256-bit CPU hybrid kernels, Shortcut-MoE overlap (`VX_M5_OVERLAP_SC`), 32K single-sweep super-chunk prefill (`VX_M5_SUPER_CHUNK`), `PrefetchVirtualMemory` + token-embedding LRU, Linux high-RAM pinning safety (`VX_M5_PIN_PCT`), and `K32V16` FP32-K prefill fidelity preservation.
+- **Mistral 5 Wave 6 Hybrid Offload & WDDM Tuning (PR #53)**:
+  - **Intel VEX `AVX-VNNI` (`CpuIsa::AvxVnni`) + Single-Source SIMD `.inl` Deduplication**: Runtime-dispatched `_mm256_dpbusd_avx_epi32` alongside `AVX-512VL+VNNI` and `AVX2`, sharing one 7-code 16×16 tile decoder and VNNI microkernel source.
+  - **Zero-Extra-DMA Prompt-Seeded VRAM LRU + `MissBurstBudget`**: Unified decode/verify LRU planner with burst-promotion throttling and shared regular/super-chunk prefill VRAM seeding.
+  - **Zero-Copy Mapped Pinned GPU↔CPU Handoff + Coherent Reduce + WDDM Tuning**: `st.global.wt.u32` mapped router/`z_a8` publish, coherent `ld.global.cv` direct host reduction (`0 B` spill), WDDM command-buffer flush (`flush_wddm_stream`), and automatic eager MTP on Windows WDDM offload (`code_c1` **13.54 → 24.14–32.83 tok/s** warm / **4.41 → 10.49–16.71 tok/s** cold, `structured_c1` **35.08 → 42.06–48.02 tok/s** warm / **9.65 → 18.28–22.08 tok/s** cold on RTX 3060 12GB 95B 8.9% VRAM, `vx-prefill` 4K **1,010.8 tok/s**).
+
+<details>
+<summary><b>Previous Release Highlights (<code>v0.7.2</code> · <code>v0.7.1</code> · <code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
+
+### `v0.7.2` — Native Mistral 5 Pixtral Vision, Vision Savings & REAP / Pruned MoE Support
 
 - **Native Mistral 5 / NemoChonk Pixtral Vision (CPU + 1-Layer CUDA Streaming)**:
   - Full 30-layer Pixtral ViT (`VisionArch::Mistral5`) with exact adjacent-pair 2D axial RoPE, `Mistral3PatchMerger`, and `vision_language_adapter`.
@@ -123,9 +136,6 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
   - Transactional [`scripts/fitq_strip_vision.py`](scripts/fitq_strip_vision.py) for `~1.56–1.70 GB` lossless disk savings.
 - **REAP & Lossless Pruned Mistral 5 MoE Support**:
   - Generalized `E in [1..512]` (independent `mtp_E`) and heterogeneous per-layer 128-aligned `exp_ff` (`1792..7168`) for REAP and dead-neuron width-pruned NemoChonk models.
-
-<details>
-<summary><b>Previous Release Highlights (<code>v0.7.1</code> · <code>v0.7.0</code> · <code>v0.6.1</code> · <code>v0.6.0</code> · <code>v0.5.0</code> · <code>v0.4.2</code> · <code>v0.4.1</code> · <code>v0.4.0</code>)</b></summary>
 
 ### `v0.7.1` — Production Completeness (Gemma 4 SigLIP Vision & Q4 FWHT, Mistral 5 Universal Quants, Embeddings, `n=1..16`, Runtime LoRA Hot-Load & HTTP Hardening)
 

@@ -17,6 +17,7 @@
 #include "gguf/gguf.h"
 #include "mistral5/mistral5_engine.h"
 #include "mistral5/mistral5_fitq1_cpu.h"
+#include "platform/platform.h"
 #include "serve/chat_template.h"
 #include "serve/tokenizer.h"
 
@@ -785,7 +786,8 @@ void test_fitq1_cpu_avx2_parity() {
       }
       check(max_sc_ref < 1e-3, "FITQ 1.0 CPU scalar packed_linear matches reference decoded matmul");
 
-      if (hw_isa == CpuIsa::Avx2) {
+      const auto cpu_isa_f = vx::platform::isa_flags();
+      if (hw_isa != CpuIsa::Scalar) {
         std::vector<float> y_avx(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0f);
         packed_linear_a8_cpu(static_cast<uint8_t>(ct), streams.data(), s_row.data(), out_signs.data(),
                              unit, c256, rot_out, x_i8.data(), x_scale.data(), x_sum.data(),
@@ -796,6 +798,30 @@ void test_fitq1_cpu_avx2_parity() {
         }
         check(max_avx_sc < 1e-4, "FITQ 1.0 CPU AVX2 packed_linear matches scalar across all 7 codes");
       }
+      if (cpu_isa_f.avx2 && cpu_isa_f.fma && cpu_isa_f.f16c && cpu_isa_f.avxvnni) {
+        std::vector<float> y_avxv(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0f);
+        packed_linear_a8_cpu(static_cast<uint8_t>(ct), streams.data(), s_row.data(), out_signs.data(),
+                             unit, c256, rot_out, x_i8.data(), x_scale.data(), x_sum.data(),
+                             R, M, K, y_avxv.data(), CpuIsa::AvxVnni);
+        double max_avxv_sc = 0.0;
+        for (size_t i = 0; i < y_sc.size(); ++i) {
+          max_avxv_sc = std::max(max_avxv_sc, std::fabs(static_cast<double>(y_avxv[i]) - static_cast<double>(y_sc[i])));
+        }
+        check(max_avxv_sc < 1e-4, "FITQ 1.0 CPU Intel AVX-VNNI packed_linear matches scalar across all 7 codes");
+      }
+      if (hw_isa == CpuIsa::Avx512Vnni) {
+        std::vector<float> y_vnni(static_cast<size_t>(R) * static_cast<size_t>(M), 0.0f);
+        packed_linear_a8_cpu(static_cast<uint8_t>(ct), streams.data(), s_row.data(), out_signs.data(),
+                             unit, c256, rot_out, x_i8.data(), x_scale.data(), x_sum.data(),
+                             R, M, K, y_vnni.data(), CpuIsa::Avx512Vnni);
+        double max_vnni_sc = 0.0;
+        for (size_t i = 0; i < y_sc.size(); ++i) {
+          max_vnni_sc = std::max(max_vnni_sc, std::fabs(static_cast<double>(y_vnni[i]) - static_cast<double>(y_sc[i])));
+        }
+        check(max_vnni_sc < 1e-4, "FITQ 1.0 CPU AVX-512 VNNI packed_linear matches scalar across all 7 codes");
+      }
+      check(std::string(cpu_isa_name(CpuIsa::AvxVnni)) == "avxvnni", "cpu_isa_name(AvxVnni)");
+      check(std::string(cpu_isa_name(CpuIsa::Avx512Vnni)) == "avx512vnni", "cpu_isa_name(Avx512Vnni)");
     }
   }
 
@@ -1012,6 +1038,84 @@ void test_fitq1_cpu_avx2_parity() {
       }
       check(split_ord_bdiff == 0, "0%-residency non-ascending split ordered cell_out reduction is bit-exact");
     }
+  }
+
+  // 3. Pruned non-power-of-2 exp_ff (1152 = 9 * 128, Flash-422B balanced block sharding parity)
+  {
+    const int D_p = 384;      // 3 * 128 (non-power-of-2 latent dim)
+    const int F_p = 1152;     // 9 * 128 (prime-multiple pruned expert width)
+    const int ne_p = 3;
+    std::vector<OwnedExp> owned_p(static_cast<size_t>(ne_p));
+    std::vector<HostExpertDesc> descs_p(static_cast<size_t>(ne_p));
+    const CodeType uc_p[3] = {CodeType::T5, CodeType::T2P5, CodeType::T3};
+    const CodeType dc_p[3] = {CodeType::T3, CodeType::T5, CodeType::T4};
+    for (int e = 0; e < ne_p; ++e) {
+      auto& oe = owned_p[static_cast<size_t>(e)];
+      const auto* us = code_spec(uc_p[e]);
+      const auto* ds = code_spec(dc_p[e]);
+      oe.up_st.resize(static_cast<size_t>((F_p / 16) * (D_p / 16) * us->W));
+      oe.dn_st.resize(static_cast<size_t>((D_p / 16) * (F_p / 16) * ds->W));
+      for (auto& w : oe.up_st) w = next_u32();
+      for (auto& w : oe.dn_st) w = next_u32();
+      oe.up_sr.resize(static_cast<size_t>(F_p));
+      oe.dn_sr.resize(static_cast<size_t>(D_p));
+      for (auto& h : oe.up_sr) h = static_cast<uint16_t>(0x3400u + (next_u32() & 0x03FFu));
+      for (auto& h : oe.dn_sr) h = static_cast<uint16_t>(0x3400u + (next_u32() & 0x03FFu));
+      oe.up_so.resize(static_cast<size_t>(F_p / 32));
+      oe.dn_so.resize(static_cast<size_t>(D_p / 32));
+      oe.dn_si.resize(static_cast<size_t>(F_p / 32));
+      for (auto& w : oe.up_so) w = next_u32();
+      for (auto& w : oe.dn_so) w = next_u32();
+      for (auto& w : oe.dn_si) w = next_u32();
+      descs_p[static_cast<size_t>(e)] = {
+          oe.up_st.data(), oe.up_sr.data(), oe.up_so.data(), 0.05f, us->c256, static_cast<uint8_t>(uc_p[e]), 128,
+          oe.dn_st.data(), oe.dn_sr.data(), oe.dn_so.data(), oe.dn_si.data(), 0.05f, ds->c256,
+          static_cast<uint8_t>(dc_p[e]), 128, 128};
+    }
+    const int R_p = 2;
+    std::vector<int8_t> zi8(static_cast<size_t>(R_p * D_p));
+    std::vector<float> zsc(static_cast<size_t>(R_p), 0.02f);
+    std::vector<int32_t> zsu(static_cast<size_t>(R_p), 0);
+    for (int r = 0; r < R_p; ++r) {
+      int32_t s = 0;
+      for (int c = 0; c < D_p; ++c) {
+        const int q = static_cast<int>(next_u32() % 255u) - 127;
+        zi8[static_cast<size_t>(r * D_p + c)] = static_cast<int8_t>(q);
+        s += q;
+      }
+      zsu[static_cast<size_t>(r)] = s;
+    }
+    const std::vector<int32_t> st_p = {0, 2, 4, 6};
+    const std::vector<int32_t> cr_p = {0, 1, 0, 1, 0, 1};
+    const std::vector<float> cw_p = {0.5f, 0.3f, 0.4f, 0.6f, 0.2f, 0.7f};
+    std::vector<float> c_sc(static_cast<size_t>(6 * D_p), 0.0f);
+    std::vector<float> c_mt(static_cast<size_t>(6 * D_p), 0.0f);
+    BatchJob jp{};
+    jp.experts = descs_p.data();
+    jp.n_experts = ne_p;
+    jp.starts = st_p.data();
+    jp.cell_row = cr_p.data();
+    jp.cell_w = cw_p.data();
+    jp.n_cells = 6;
+    jp.z_i8 = zi8.data();
+    jp.z_scale = zsc.data();
+    jp.z_sum = zsu.data();
+    jp.R = R_p;
+    jp.D_lat = D_p;
+    jp.exp_ff = F_p;
+    jp.clamp_c = 16.0f;
+    jp.cell_out = c_sc.data();
+    run_batch_sync(jp, CpuIsa::Scalar, 1);
+    jp.cell_out = c_mt.data();
+    run_batch_sync(jp, hw_isa, 4);
+    size_t bdiff_p = 0;
+    for (size_t i = 0; i < c_sc.size(); ++i) {
+      uint32_t ba = 0, bb = 0;
+      std::memcpy(&ba, &c_sc[i], 4);
+      std::memcpy(&bb, &c_mt[i], 4);
+      if (ba != bb) ++bdiff_p;
+    }
+    check(bdiff_p == 0, "Pruned exp_ff=1152 (9*128) balanced block sharding is bit-exact with scalar");
   }
 }
 

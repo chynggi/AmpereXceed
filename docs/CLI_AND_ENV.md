@@ -44,14 +44,14 @@ ctest --test-dir build-host --output-on-failure
 
 ```bash
 # Build portable AmpereXceed Docker image (default CUDA 12.9.1 + Ubuntu 22.04 + GCC 13)
-docker build -t amperexceed:v0.7.2 .
-docker run --gpus all -p 8080:8080 -v /path/to/models:/models amperexceed:v0.7.2 \
+docker build -t amperexceed:v0.7.3 .
+docker run --gpus all -p 8080:8080 -v /path/to/models:/models amperexceed:v0.7.3 \
   serve /models/model.gguf --host 0.0.0.0 --port 8080 --api-key "$VX_API_KEY"
 ```
 
 ```powershell
 # Package Windows x64 Ampere release zip + SHA256SUMS.txt (MSVC 2022 + Ninja + CUDA)
-.\scripts\package_windows_release.ps1 -Tag v0.7.2 -ArchLabel "sm86" -BuildDir D:\build-sm86
+.\scripts\package_windows_release.ps1 -Tag v0.7.3 -ArchLabel "sm86" -BuildDir D:\build-sm86
 ```
 
 ---
@@ -329,7 +329,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_WS_LEND_ASYNC`** / **`VX_WS_LEND_WAVE_MB`** | `1` / `128` | Async multi-wave H2D fill for lent S4 workspace (`0`=full sync; wave cap `[64, 4096]` MiB). |
 | **`VX_FAST_LOAD`** / **`VX_MMAP_PREFETCH`** | `1` / `1` | Parallel NUMA shard prefetching and weight upload (`0`=disable). |
 | **`VX_HDD_SEQ_LOAD`** | `1` | Layer-wise sequential `gate`/`up`/`down` copy under `--load-threads 1` HDD loads (`0`=off). |
-| **`VX_CPU_ISA`** | `auto` (`avx2`) | Host CPU expert ISA (`avx2`, `scalar`, or opt-in `avxvnni`, `avx512vnni`, `avx512`). |
+| **`VX_CPU_ISA`** | `auto` | Host CPU expert ISA (`avx2`, `scalar`, `avxvnni`, `avx512vnni`, `avx512`; `auto` selects `avx512vnni`/`avxvnni`/`avx2` on Mistral 5 FITQ 1.0 CPU hybrid, `avx2` on legacy S3). |
 | **`VX_FITQ_CPU_I8`** | `0` | Opt-in AVX2 INT8 CPU FITQ lane (`0`=exact FP32; off in strict modes or `cpu_act=f32`). |
 
 - **Dynamic Planner Opt-Out Scopes**:
@@ -367,16 +367,18 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 
 | Variable | Default | Description |
 |---|---|---|
-| **`VX_M5_GRAPH`** | `1` | CUDA Graph decode capture (`0`=off; MTP captures independently when VRAM-resident). |
+| **`VX_M5_GRAPH`** | `1` | CUDA Graph decode/verify capture (`0`=off; full graphs when resident, independent MTP graphs — auto-off on Windows WDDM offload unless `VX_M5_GRAPH=1`). |
 | **`VX_M5_LL8`** | `1` | Double-buffered `LL8` AllReduce on `TP+EP` (VRAM P2P on NVLink, mapped host RAM on PCIe). |
 | **`VX_M5_LL8_F16`** | `auto` | `LL8` FP16 wire packing (`auto`=PCIe `LL128-F16`/NVLink FP32; `0`=FP32; `1`=FP16). |
 | **`VX_M5_P2P`** | `auto` | IOMMU-safe BAR1 P2P (`auto`=pure NVLink only; `1`=PCIe BAR1 opt-in; `0`=disable P2P). |
 | **`VX_M5_Q8_IMMA`** | `1` | Ampere direct `mma.m16n8k32` INT8 TC dense `Q8_0` prefill (`0`=FP16 cuBLAS / `dp4a` fallback). |
 | **`VX_M5_ROUTER_F32`** | `0` | MoE router precision (`0`=FP16 saving `91 MB/GPU`; `1`=FP32; always FP32 in strict modes). |
 | **`VX_M5_MMAP_OFFLOAD`** | `0` | Zero-copy `mmap` host expert offload (`1`=force; auto-fallback if pinned alloc fails). |
-| **`VX_M5_CPU_HYBRID`** | `auto` | Concurrent GPU + CPU AVX2 FITQ 1.0 MoE offload (`auto`=when offloading; `0`=GPU; `1`=force). |
-| **`VX_M5_CPU_THREADS`** | `auto` | CPU hybrid worker count (`auto` = physical P-cores minus 1 on `>= 6`-core CPUs). |
-| **`VX_M5_SUPER_CHUNK`** | `auto` | Layer-First super-chunk prefill capacity for offloaded FITQ 1.0 (`auto` up to `16384`; `0`=off). |
+| **`VX_M5_PIN_PCT`** | `auto` | Host RAM pinning cap `[1..90]%` for offloaded FITQ 1.0 (`auto`=82% Linux `>=128 GiB`, 72% Linux, 60% WDDM). |
+| **`VX_M5_CPU_HYBRID`** | `auto` | Concurrent GPU + CPU AVX2 / AVX-VNNI / AVX-512VL+VNNI FITQ 1.0 MoE offload (`auto`; `0`=GPU; `1`=force). |
+| **`VX_M5_CPU_THREADS`** | `auto` | CPU hybrid worker count (`auto` = physical P-cores minus 1 on `>= 6`-core CPUs, up to 64). |
+| **`VX_M5_OVERLAP_SC`** | `1` | Cross-stage Shortcut-MoE prelaunch overlapping CPU-MoE/PCIe DMA with GDP/MQA (`0`=off; off in strict). |
+| **`VX_M5_SUPER_CHUNK`** | `auto` | Layer-First super-chunk prefill capacity for offloaded FITQ 1.0 (`auto` up to `16384`/`32768`; `0`=off). |
 | **`VX_M5_DRAFT_LM_Q4`** | `auto` | Draft-only group-32 Q4 shortlist `lm_head` for MTP (`auto` `vocab >= 65536`; `1`=lift; `0`=off). |
 | **`VX_M5_ADAPTIVE_DEPTH`** | `1` | Acceptance-aware adaptive MTP depth (`1`=on, `0`=fixed base depth; fixed in `reproducible`). |
 
@@ -386,10 +388,11 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
     - `VX_M5_LL8=0` with `VX_M5_P2P=0`/no P2P falls back to host-pinned FP32 AllReduce; `exact`/`reproducible` strictly stay FP32.
     - When `VX_M5_LL8=1`, non-LL8 P2P and mapped-host prefill AllReduce use FP16 in default mode and FP32 in `exact`/`reproducible`.
   - **`VX_M5_Q8_IMMA=0`**: Falls back to FP16 dequant + cuBLAS FP32-accum, or `Q8_0` `dp4a` GEMV when cuBLAS is unavailable/capturing.
-  - **`VX_M5_CPU_HYBRID`**: Keeps 0 threads/bytes on 100%-resident GPUs.
+  - **`VX_M5_PIN_PCT`**: Overrides host RAM pinning cap percentage (`[1..90]`); `auto` uses `82%` with `>= 24 GiB` headroom on `>= 128 GiB` Linux servers, `72%` on smaller Linux hosts, and `60%` on Windows WDDM.
+  - **`VX_M5_CPU_HYBRID` / `VX_M5_OVERLAP_SC`**: `VX_M5_CPU_HYBRID` keeps 0 threads/bytes on 100%-resident GPUs; `VX_M5_OVERLAP_SC=1` prelaunches router/`routed_down`/`z_d2h` before GDP/MQA on offloaded layers (disabled in `exact`/`reproducible`).
   - **`VX_M5_SUPER_CHUNK`**:
-    - `auto` caps within `min(17% of post-staging remaining expert VRAM budget, 660 MiB)`, capped leaner on `> 75%`-resident setups to protect hot expert VRAM.
-    - Uses 0 bytes on 100%-resident GPUs or in `exact`/`reproducible`.
+    - `auto` chooses VRAM budget from post-staging remaining expert VRAM (`rem_budget`): default `min(17% of rem_budget, 660 MiB)` (up to `16384` tokens); on ultra-low-residency setups (`total_need > 6 * rem_budget`, i.e. `< 16.7%` VRAM), `min(32% of rem_budget, 1280 MiB)` (up to `16384` tokens), or `min(40% of rem_budget, 2500 MiB)` (up to `32768` tokens) when `--ctx > 16384` and `rem_budget >= 5 GiB`; on high-residency setups (`> 75%` VRAM, `offload_b < total_need / 4`), additionally capped to `min(offload_b / 4, 200 MiB)` to protect hot expert VRAM.
+    - Explicit integer values `N > 0` cap at `min(N, 32768, --ctx)` within free post-margin/post-staging VRAM; `0`/`off`/`false` disables. Uses 0 bytes on 100%-resident GPUs or in `exact`/`reproducible`.
   - **`VX_M5_DRAFT_LM_Q4`**:
     - Uses per-slot isolated dynamic prompt/history tail slots (up to `2,048` global slots, sharded per rank) for MTP drafting.
     - Requires MTP sidecar + FITQ 1.0 `plain8` `lm_head` (`rot_out=1`, `D%32==0`, `D<=8192`) in non-`exact`/non-`reproducible` mode.

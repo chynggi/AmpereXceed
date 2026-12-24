@@ -14,9 +14,11 @@ namespace vx::mistral5::fitq1_cpu {
 enum class CpuIsa : uint8_t {
   Scalar = 0,
   Avx2 = 1,
+  AvxVnni = 2,
+  Avx512Vnni = 3,
 };
 
-// Runtime ISA selection (honors VX_CPU_ISA=auto|avx2|scalar and platform::cpu_info().isa).
+// Runtime ISA selection (honors VX_CPU_ISA=auto|vnni|avx512vnni|avxvnni|avx2|scalar and platform::isa_flags()).
 CpuIsa select_cpu_isa();
 const char* cpu_isa_name(CpuIsa isa);
 

@@ -378,6 +378,13 @@ void dispatch_gemm_rows_scalar(uint8_t code, const uint32_t* streams, const uint
 // AVX2 + FMA + F16C High-Performance Implementation (runtime-dispatched; zero global /arch:AVX2)
 // =================================================================================================
 #if defined(VX_M5_X86)
+#if defined(_MSC_VER) || (defined(__clang__) && __clang_major__ >= 12) || \
+    (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11)
+#define VX_M5_HAS_AVXVNNI 1
+#else
+#define VX_M5_HAS_AVXVNNI 0
+#endif
+
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((target("avx2,fma,f16c"))), apply_to = function)
 #elif defined(__GNUC__)
@@ -385,170 +392,22 @@ void dispatch_gemm_rows_scalar(uint8_t code, const uint32_t* streams, const uint
 #pragma GCC target("avx2,fma,f16c")
 #endif
 
-// Helper: load tile coarse words into circular stack buffer ONLY for kS==10 (t2p5) / kS==12 (t3).
-// For t2/t3p5/t4/t5/t6, decode_tile_rowpair_avx2 reads directly from `tile` with ZERO stack copy!
+namespace avx2_tile {
+#include "mistral5_fitq1_cpu_tile.inl"
+}  // namespace avx2_tile
+
 template <int CODE>
 inline void load_tile_circular_avx2(const uint32_t* tile, uint32_t* tmp) {
-  using T = CodeTraits<CODE>;
-  if constexpr ((T::kS == 8 && T::L == 32) || (T::kS == 6 && T::L == 24)) {
-    (void)tile;
-    (void)tmp;
-  } else {
-    tmp[0] = tile[T::W_c - 1];
-    std::memcpy(tmp + 1, tile, static_cast<size_t>(T::W_c) * sizeof(uint32_t));
-    tmp[T::W_c + 1] = tile[0];
-    tmp[T::W_c + 2] = 0;
-  }
+  avx2_tile::load_tile_circular_simd<CODE>(tile, tmp);
 }
 
-// Decode 2 consecutive rows (8 steps = 32 uint8 weights: row 2*R2 in low 128b, row 2*R2+1 in high 128b).
-// Compile-time R2 eliminates all per-row-pair branches, shuffle selects, and address arithmetic in the hot inner loop!
 template <int CODE, int R2>
 inline __m256i decode_tile_rowpair_avx2(const uint32_t* tile, const uint32_t* tmp) {
-  using T = CodeTraits<CODE>;
-  __m256i state;
-  if constexpr (T::kS == 8 && T::L == 32) {
-    (void)tmp;
-    // Verified 64/64 exact single-shuffle direct-from-tile extraction for t2, t4, t5, t6 (ZERO copy!)
-    const __m256i kShuf = _mm256_setr_epi8(
-        7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
-        11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11);
-    __m128i raw;
-    if constexpr (R2 == 0) {
-      raw = _mm_setr_epi32(static_cast<int>(tile[15]), static_cast<int>(tile[0]), static_cast<int>(tile[1]), 0);
-    } else if constexpr (T::W == T::W_c && R2 == 7) {
-      raw = _mm_setr_epi32(static_cast<int>(tile[13]), static_cast<int>(tile[14]), static_cast<int>(tile[15]), 0);
-    } else {
-      raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + (R2 << 1) - 1));
-    }
-    state = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(raw), kShuf);
-  } else if constexpr (T::kS == 6 && T::L == 24) {
-    (void)tmp;
-    // Verified 64/64 exact 3-cycle direct-from-tile shuffle + shift for t3p5 (ZERO copy, ZERO branch!)
-    constexpr int k = R2 >> 1;
-    constexpr int p = R2 & 1;
-    __m128i raw;
-    if constexpr (R2 == 0) {
-      raw = _mm_setr_epi32(static_cast<int>(tile[11]), static_cast<int>(tile[0]),
-                           static_cast<int>(tile[1]), static_cast<int>(tile[2]));
-    } else if constexpr (R2 == 7) {
-      raw = _mm_setr_epi32(static_cast<int>(tile[9]), static_cast<int>(tile[10]),
-                           static_cast<int>(tile[11]), static_cast<int>(tile[0]));
-    } else {
-      raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(tile + 3 * k + p - 1));
-    }
-    const __m256i kShuf = p
-        ? _mm256_setr_epi8(
-              5, 6, 7, 0, 4, 5, 6, 7, 11, 4, 5, 6, 10, 11, 4, 5,
-              10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11, 15, 8, 9, 10)
-        : _mm256_setr_epi8(
-              7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
-              4, 5, 6, 7, 11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4);
-    const __m256i kShift = _mm256_setr_epi32(2, 4, 6, 8, 2, 4, 6, 8);
-    const __m256i v = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(raw), kShuf);
-    state = _mm256_and_si256(_mm256_srlv_epi32(v, kShift), _mm256_set1_epi32(0x00FFFFFF));
-  } else {
-    // kS == 10 (t2p5) or kS == 12 (t3): exact tmp[rb>>5] extraction for 8 steps
-    alignas(32) uint32_t st_arr[8];
-    constexpr int base_step = R2 << 3;
-    for (int s = 0; s < 8; ++s) {
-      const int rb = (base_step + s + 1) * T::kS;
-      const int w = rb >> 5;
-      const int off = rb & 31;
-      const uint32_t w_hi = tmp[w];
-      const uint32_t w_lo = tmp[w + 1];
-      st_arr[s] = (off == 0) ? w_hi : ((w_hi << off) | (w_lo >> (32 - off)));
-    }
-    state = _mm256_load_si256(reinterpret_cast<const __m256i*>(st_arr));
-  }
-
-  if constexpr (!T::is_split) {
-    const __m256i kK = _mm256_setr_epi32(
-        static_cast<int>(kSyAvK[0]), static_cast<int>(kSyAvK[1]),
-        static_cast<int>(kSyAvK[2]), static_cast<int>(kSyAvK[3]),
-        static_cast<int>(kSyAvK[0]), static_cast<int>(kSyAvK[1]),
-        static_cast<int>(kSyAvK[2]), static_cast<int>(kSyAvK[3]));
-    const __m256i r1 = _mm256_mullo_epi32(state, kK);
-    const __m256i m = _mm256_and_si256(r1, _mm256_set1_epi32(static_cast<int>(0x87878787u)));
-    return _mm256_add_epi32(_mm256_mullo_epi32(m, _mm256_set1_epi32(0x11)), r1);
-  } else {
-    const uint32_t* wf = tile + T::W_c;
-    __m256i f;
-    if constexpr (T::f_bits == 2) {
-      const __m128i lo = _mm_set1_epi32(static_cast<int>(wf[2 * R2]));
-      const __m128i hi = _mm_set1_epi32(static_cast<int>(wf[2 * R2 + 1]));
-      const __m256i fw = _mm256_set_m128i(hi, lo);
-      const __m256i sh = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
-      f = _mm256_and_si256(_mm256_srlv_epi32(fw, sh), _mm256_set1_epi32(0x03030303));
-    } else if constexpr (T::f_bits == 4) {
-      const __m128i v4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wf + 4 * R2));
-      const __m128i lo = _mm_unpacklo_epi32(v4, v4);
-      const __m128i hi = _mm_unpackhi_epi32(v4, v4);
-      const __m256i fw = _mm256_set_m128i(hi, lo);
-      const __m256i sh = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4);
-      f = _mm256_and_si256(_mm256_srlv_epi32(fw, sh), _mm256_set1_epi32(0x0F0F0F0F));
-    } else {
-      const uint32_t w0 = wf[3 * R2];
-      const uint32_t w1 = wf[3 * R2 + 1];
-      const uint32_t w2 = wf[3 * R2 + 2];
-      alignas(32) uint32_t fa[8] = {
-          w0 & 0x07070707u,
-          (w0 >> 3) & 0x07070707u,
-          w1 & 0x07070707u,
-          (w1 >> 3) & 0x07070707u,
-          w2 & 0x07070707u,
-          (w2 >> 3) & 0x07070707u,
-          ((w0 >> 6) & 0x03030303u) | ((w1 >> 4) & 0x04040404u),
-          ((w1 >> 7) & 0x01010101u) | ((w2 >> 5) & 0x06060606u),
-      };
-      f = _mm256_load_si256(reinterpret_cast<const __m256i*>(fa));
-    }
-
-    const __m256i kK0 = _mm256_setr_epi32(
-        static_cast<int>(kFitqK0[0]), static_cast<int>(kFitqK0[1]),
-        static_cast<int>(kFitqK0[2]), static_cast<int>(kFitqK0[3]),
-        static_cast<int>(kFitqK0[0]), static_cast<int>(kFitqK0[1]),
-        static_cast<int>(kFitqK0[2]), static_cast<int>(kFitqK0[3]));
-    const __m256i kNib = _mm256_set1_epi32(0x0F0F0F0F);
-    const __m256i A = _mm256_mullo_epi32(state, kK0);
-    __m256i c = _mm256_add_epi8(_mm256_and_si256(A, kNib), _mm256_and_si256(_mm256_srli_epi32(A, 4), kNib));
-    if constexpr (!T::is_q2) {
-      const __m256i kK1 = _mm256_setr_epi32(
-          static_cast<int>(kFitqK1[0]), static_cast<int>(kFitqK1[1]),
-          static_cast<int>(kFitqK1[2]), static_cast<int>(kFitqK1[3]),
-          static_cast<int>(kFitqK1[0]), static_cast<int>(kFitqK1[1]),
-          static_cast<int>(kFitqK1[2]), static_cast<int>(kFitqK1[3]));
-      const __m256i B_ = _mm256_mullo_epi32(state, kK1);
-      c = _mm256_add_epi8(c, _mm256_and_si256(B_, kNib));
-    }
-
-    if constexpr (T::sc == 1 && T::delta == 4) {
-      // f <= 3 in every byte, so 16-bit << 2 never bleeds across bytes (1 inst instead of 3 add_epi8!)
-      return _mm256_add_epi8(c, _mm256_slli_epi16(f, 2));
-    } else if constexpr (T::sc == 4 && T::delta == 7) {
-      // c <= 45 -> 4*c <= 180; f <= 7 -> 7*f <= 49; sum <= 229
-      const __m256i c2 = _mm256_add_epi8(c, c);
-      const __m256i c4 = _mm256_add_epi8(c2, c2);
-      const __m256i f2 = _mm256_add_epi8(f, f);
-      const __m256i f4 = _mm256_add_epi8(f2, f2);
-      const __m256i f7 = _mm256_sub_epi8(_mm256_add_epi8(f4, f4), f);
-      return _mm256_add_epi8(c4, f7);
-    } else {
-      // sc == 4, delta == 3 (t6): 4*c <= 180, 3*f <= 45, sum <= 225
-      const __m256i c2 = _mm256_add_epi8(c, c);
-      const __m256i c4 = _mm256_add_epi8(c2, c2);
-      const __m256i f3 = _mm256_add_epi8(_mm256_add_epi8(f, f), f);
-      return _mm256_add_epi8(c4, f3);
-    }
-  }
+  return avx2_tile::decode_tile_rowpair_simd<CODE, R2>(tile, tmp);
 }
 
-// Horizontal sum of two 128-bit lanes of 4x int32 each -> out0 (low lane sum), out1 (high lane sum).
 inline void hsum_2x4_epi32_avx2(__m256i v, int32_t& out0, int32_t& out1) {
-  const __m256i h1 = _mm256_hadd_epi32(v, v);
-  const __m256i h2 = _mm256_hadd_epi32(h1, h1);
-  out0 = _mm_cvtsi128_si32(_mm256_castsi256_si128(h2));
-  out1 = _mm_cvtsi128_si32(_mm256_extracti128_si256(h2, 1));
+  avx2_tile::hsum_2x4_epi32_simd(v, out0, out1);
 }
 
 inline int32_t hsum_8_epi32_avx2(__m256i v) {
@@ -571,7 +430,7 @@ void gemm_rows_t1_avx2(const uint32_t* streams, const uint16_t* s_row, float uni
   const int tr0 = row0 >> 4;
   const int tr_n = n_rows >> 4;
   const __m256i ones16 = _mm256_set1_epi16(1);
-  alignas(32) uint32_t tmp[T::W_c + 4];
+  alignas(32) uint32_t tmp[T::W_c + 8];
 
   for (int t_rel = 0; t_rel < tr_n; ++t_rel) {
     const int tr = tr0 + t_rel;
@@ -606,7 +465,7 @@ void gemm_rows_t1_avx2(const uint32_t* streams, const uint16_t* s_row, float uni
         const __m256i xv1 = _mm256_broadcastsi128_si256(
             _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_i8 + ((tc + 1) << 4))));
 
-        alignas(32) uint32_t tmp1[T::W_c + 4];
+        alignas(32) uint32_t tmp1[T::W_c + 8];
         load_tile_circular_avx2<CODE>(t0, tmp);
         load_tile_circular_avx2<CODE>(t1, tmp1);
 
@@ -727,7 +586,7 @@ void gemm_rows_multi_avx2(const uint32_t* streams, const uint16_t* s_row, float 
   const int tr_n = n_rows >> 4;
   const __m256i ones16 = _mm256_set1_epi16(1);
 
-  alignas(32) uint32_t tmp[TTraits::W_c + 4];
+  alignas(32) uint32_t tmp[TTraits::W_c + 8];
   alignas(32) uint8_t q_buf[8][kSubTiles][32];   // 4 KB in L1D: [r2][k_sub][32 bytes]
   alignas(32) __m256i acc_v[kMaxChunkT][8];      // vector int32 accumulators kept across full K (zero mid-K hsum!)
   alignas(32) int32_t acc_s[kMaxChunkT][16];     // used for non-safe_maddubs codes
@@ -1197,6 +1056,52 @@ void add_f32_avx2(float* dst, const float* src, int n) {
 #elif defined(__GNUC__)
 #pragma GCC pop_options
 #endif
+
+// =================================================================================================
+// Intel VEX AVX-VNNI (Alder/Raptor/Arrow Lake, Core Ultra: 256-bit VEX vpdpbusd without AVX-512!)
+// =================================================================================================
+#if VX_M5_HAS_AVXVNNI
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx2,fma,f16c,avxvnni"))), apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC target("avx2,fma,f16c,avxvnni")
+#endif
+
+namespace avxvnni_impl {
+#define VX_VNNI_DPBUSD(acc, a, b) _mm256_dpbusd_avx_epi32((acc), (a), (b))
+#include "mistral5_fitq1_cpu_vnni.inl"
+#undef VX_VNNI_DPBUSD
+}  // namespace avxvnni_impl
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
+#endif  // VX_M5_HAS_AVXVNNI
+
+// =================================================================================================
+// AVX-512VL + AVX-512VNNI (256-bit EVEX vpdpbusd: 0 ZMM freq throttle, 0 i16 widening, ALL 7 codes!)
+// =================================================================================================
+#if defined(__clang__)
+#pragma clang attribute push(__attribute__((target("avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni"))), apply_to = function)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC target("avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512vnni")
+#endif
+
+namespace avx512vnni_impl {
+#define VX_VNNI_DPBUSD(acc, a, b) _mm256_dpbusd_epi32((acc), (a), (b))
+#include "mistral5_fitq1_cpu_vnni.inl"
+#undef VX_VNNI_DPBUSD
+}  // namespace avx512vnni_impl
+
+#if defined(__clang__)
+#pragma clang attribute pop
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
 #endif  // VX_M5_X86
 
 // =================================================================================================
@@ -1209,6 +1114,18 @@ inline void run_gemm_rows(CpuIsa isa, uint8_t code, const uint32_t* streams, con
                           const float* x_scales, const int32_t* x_sums,
                           int T, float* y_out, int ld_y) {
 #if defined(VX_M5_X86)
+  if (isa == CpuIsa::Avx512Vnni) {
+    avx512vnni_impl::dispatch_gemm_rows(code, streams, s_row, unit, c256, row0, n_rows, K,
+                                        x_ptrs, x_scales, x_sums, T, y_out, ld_y);
+    return;
+  }
+#if VX_M5_HAS_AVXVNNI
+  if (isa == CpuIsa::AvxVnni) {
+    avxvnni_impl::dispatch_gemm_rows(code, streams, s_row, unit, c256, row0, n_rows, K,
+                                     x_ptrs, x_scales, x_sums, T, y_out, ld_y);
+    return;
+  }
+#endif
   if (isa == CpuIsa::Avx2) {
     dispatch_gemm_rows_avx2(code, streams, s_row, unit, c256, row0, n_rows, K,
                             x_ptrs, x16_ptrs, x_scales, x_sums, T, y_out, ld_y);
@@ -1224,7 +1141,7 @@ inline void run_gemm_rows(CpuIsa isa, uint8_t code, const uint32_t* streams, con
 
 inline void run_inv_rot_out(CpuIsa isa, float* y, const uint32_t* out_signs, int row0, int n_rows, int rot_out) {
 #if defined(VX_M5_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa != CpuIsa::Scalar) {
     inv_rot_out_range_avx2(y, out_signs, row0, n_rows, rot_out);
     return;
   }
@@ -1237,7 +1154,7 @@ inline void run_inv_rot_out(CpuIsa isa, float* y, const uint32_t* out_signs, int
 inline void run_rot_in(CpuIsa isa, float* h, const uint32_t* sign_in, int col0, int n_cols, int rot_in) {
   if (rot_in <= 1) return;
 #if defined(VX_M5_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa != CpuIsa::Scalar) {
     rot_in_range_avx2(h, sign_in, col0, n_cols, rot_in);
     return;
   }
@@ -1250,7 +1167,7 @@ inline void run_rot_in(CpuIsa isa, float* h, const uint32_t* sign_in, int col0, 
 inline void run_relu2_rot_in(CpuIsa isa, float* h, const uint32_t* sign_in, int col0, int n_cols,
                              int rot_in, float clamp_c) {
 #if defined(VX_M5_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa != CpuIsa::Scalar) {
     relu2_rot_in_range_avx2(h, sign_in, col0, n_cols, rot_in, clamp_c);
     return;
   }
@@ -1263,7 +1180,7 @@ inline void run_relu2_rot_in(CpuIsa isa, float* h, const uint32_t* sign_in, int 
 inline void run_quantize_a8(CpuIsa isa, const float* src, int K, int8_t* dst_i8, int16_t* dst_i16,
                             float& out_scale, int32_t& out_sum) {
 #if defined(VX_M5_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa != CpuIsa::Scalar) {
     quantize_a8_row_avx2(src, K, dst_i8, dst_i16, out_scale, out_sum);
     return;
   }
@@ -1275,7 +1192,7 @@ inline void run_quantize_a8(CpuIsa isa, const float* src, int K, int8_t* dst_i8,
 
 inline void run_widen_i8(CpuIsa isa, const int8_t* src, int16_t* dst, int K) {
 #if defined(VX_M5_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa != CpuIsa::Scalar) {
     widen_i8_to_i16_avx2(src, dst, K);
     return;
   }
@@ -1287,7 +1204,7 @@ inline void run_widen_i8(CpuIsa isa, const int8_t* src, int16_t* dst, int K) {
 
 inline void run_axpy(CpuIsa isa, float* dst, const float* src, float w, int n) {
 #if defined(VX_M5_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa != CpuIsa::Scalar) {
     axpy_f32_avx2(dst, src, w, n);
     return;
   }
@@ -1299,7 +1216,7 @@ inline void run_axpy(CpuIsa isa, float* dst, const float* src, float w, int n) {
 
 inline void run_scale_store(CpuIsa isa, float* dst, const float* src, float w, int n) {
 #if defined(VX_M5_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa != CpuIsa::Scalar) {
     scale_store_f32_avx2(dst, src, w, n);
     return;
   }
@@ -1311,7 +1228,7 @@ inline void run_scale_store(CpuIsa isa, float* dst, const float* src, float w, i
 
 inline void run_add(CpuIsa isa, float* dst, const float* src, int n) {
 #if defined(VX_M5_X86)
-  if (isa == CpuIsa::Avx2) {
+  if (isa != CpuIsa::Scalar) {
     add_f32_avx2(dst, src, n);
     return;
   }
@@ -1321,7 +1238,7 @@ inline void run_add(CpuIsa isa, float* dst, const float* src, int n) {
   for (int i = 0; i < n; ++i) dst[i] += src[i];
 }
 
-constexpr int kRowLockStripes = 64;
+constexpr int kRowLockStripes = 512;
 struct PaddedSpinLock {
   std::atomic_flag flag = ATOMIC_FLAG_INIT;
   uint8_t pad_[63] = {};
@@ -1362,22 +1279,37 @@ struct ShardedTask {
 // =================================================================================================
 
 CpuIsa select_cpu_isa() {
-  const char* env = std::getenv("VX_CPU_ISA");
-  if (env && *env) {
-    std::string s(env);
-    for (char& c : s) {
+  std::string forced;
+  if (const char* env = std::getenv("VX_CPU_ISA"); env && *env) {
+    forced = env;
+    for (char& c : forced) {
       if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
-    if (s == "scalar" || s == "0" || s == "off") return CpuIsa::Scalar;
+    if (forced == "scalar" || forced == "0" || forced == "off") return CpuIsa::Scalar;
   }
 #if defined(VX_M5_X86)
   const auto isa = platform::isa_flags();
-  if (isa.avx2 && isa.fma && isa.f16c) return CpuIsa::Avx2;
+  if (isa.avx2 && isa.fma && isa.f16c) {
+    if (forced == "avx2") return CpuIsa::Avx2;
+    const bool has_avx512vnni = isa.avx512f && isa.avx512bw && isa.avx512vl && isa.avx512vnni;
+    const bool has_avxvnni = (VX_M5_HAS_AVXVNNI != 0) && isa.avxvnni;
+    if (forced == "avxvnni") return has_avxvnni ? CpuIsa::AvxVnni : CpuIsa::Avx2;
+    if (forced == "avx512vnni") {
+      if (has_avx512vnni) return CpuIsa::Avx512Vnni;
+      if (has_avxvnni) return CpuIsa::AvxVnni;
+      return CpuIsa::Avx2;
+    }
+    if (has_avx512vnni) return CpuIsa::Avx512Vnni;
+    if (has_avxvnni) return CpuIsa::AvxVnni;
+    return CpuIsa::Avx2;
+  }
 #endif
   return CpuIsa::Scalar;
 }
 
 const char* cpu_isa_name(CpuIsa isa) {
+  if (isa == CpuIsa::Avx512Vnni) return "avx512vnni";
+  if (isa == CpuIsa::AvxVnni) return "avxvnni";
   return (isa == CpuIsa::Avx2) ? "avx2" : "scalar";
 }
 
@@ -1407,7 +1339,7 @@ int default_cpu_threads() {
                                     : std::max(1, static_cast<int>(std::thread::hardware_concurrency() / 2));
   }
   // Leave 1 physical core free for GPU driver/main submission loop on >= 6-core machines.
-  if (p_cores >= 6) return std::min(p_cores - 1, 32);
+  if (p_cores >= 6) return std::min(p_cores - 1, 64);
   return std::max(1, p_cores);
 }
 
@@ -1812,7 +1744,7 @@ struct Fitq1CpuPool::Impl {
       }
     }
     use_sharded = can_shard;
-    use_local_z = (!job.cell_out) && (use_sharded || (job.R <= 64));
+    use_local_z = (!job.cell_out) && (use_sharded || (job.R <= 128 && static_cast<size_t>(job.R) * static_cast<size_t>(job.D_lat) <= 524288u));
 
     if (use_sharded) {
       up_tasks.clear();
@@ -1826,28 +1758,36 @@ struct Fitq1CpuPool::Impl {
         for (int c = c_beg; c < c_end && c < job.n_cells; ++c) sh_cell_exp[static_cast<size_t>(c)] = e;
         const HostExpertDesc& ex = job.experts[e];
         // Up shards only need alignment to up_rot_out (128) since dn_rot_in (1024) runs per-cell in Phase 2a!
+        // Partition whole `up_align` blocks evenly across shards so prime-multiple pruned `exp_ff`
+        // (e.g. 3712=29*128, 5248=41*128, 6784=53*128) still scales across workers instead of collapsing to 1!
         const int up_align = std::max(16, static_cast<int>(ex.up_rot_out));
-        int n_us = 1;
         if (job.exp_ff % up_align == 0) {
-          const int max_us = job.exp_ff / up_align;
-          n_us = std::min({max_us, 8, std::max(2, want_s)});
-          while (n_us > 1 && (job.exp_ff % (n_us * up_align)) != 0) --n_us;
-        }
-        const int up_step = job.exp_ff / n_us;
-        for (int s = 0; s < n_us; ++s) {
-          up_tasks.push_back({e, s * up_step, up_step});
+          const int total_ub = job.exp_ff / up_align;
+          const int n_us = std::min({total_ub, 8, std::max(2, want_s)});
+          int cur_row = 0;
+          for (int s = 0; s < n_us; ++s) {
+            const int blks = total_ub / n_us + (s < (total_ub % n_us) ? 1 : 0);
+            const int rows = blks * up_align;
+            up_tasks.push_back({e, cur_row, rows});
+            cur_row += rows;
+          }
+        } else {
+          up_tasks.push_back({e, 0, job.exp_ff});
         }
 
         const int dn_align = std::max(16, static_cast<int>(ex.dn_rot_out));
-        int n_ds = 1;
         if (job.D_lat % dn_align == 0) {
-          const int max_ds = job.D_lat / dn_align;
-          n_ds = std::min({max_ds, 6, want_s});
-          while (n_ds > 1 && (job.D_lat % (n_ds * dn_align)) != 0) --n_ds;
-        }
-        const int dn_step = job.D_lat / n_ds;
-        for (int s = 0; s < n_ds; ++s) {
-          dn_tasks.push_back({e, s * dn_step, dn_step});
+          const int total_db = job.D_lat / dn_align;
+          const int n_ds = std::min({total_db, 8, std::max(2, want_s)});
+          int cur_row = 0;
+          for (int s = 0; s < n_ds; ++s) {
+            const int blks = total_db / n_ds + (s < (total_db % n_ds) ? 1 : 0);
+            const int rows = blks * dn_align;
+            dn_tasks.push_back({e, cur_row, rows});
+            cur_row += rows;
+          }
+        } else {
+          dn_tasks.push_back({e, 0, job.D_lat});
         }
       }
 
