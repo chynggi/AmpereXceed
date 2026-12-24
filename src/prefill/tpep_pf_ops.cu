@@ -6,6 +6,7 @@
 // - 3-way bucketed EP-filtered MoE routing plan (NB=1/2/4 small-M tiles) + float4 silu_mul / prep_x
 // - Zero-incast parallel-load NVLink P2P AllReduce (Direct-Pull & 1-peer/CTA Full-Mesh RS+AG)
 #include "prefill/tpep_pf_ops.h"
+#include "prefill/pf_wave2_policy.h"
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
@@ -15,6 +16,10 @@
 #include "arch/ampere/pf_attn_gdn_sm86.h"
 #include "arch/ampere/pf_fitq_imma_ampere.cuh"
 #include "arch/ampere/pf_imma_sm86.h"
+#endif
+#if defined(CX_ARCH_PACK_ADA)
+#include "arch/ada/ada_l2_policy.cuh"
+#include "arch/ada/ada_moe_policy.h"
 #endif
 
 #include <algorithm>
@@ -1375,7 +1380,7 @@ __global__ void __launch_bounds__(256, HILO ? 2 : 3) pf_qsa_attn_tc_gn_kernel(
   const RequestSlot rs = slots[rows[r].req];
   const int n = n_sel[r];
   const int32_t* tok = sel + static_cast<int64_t>(r) * sel_stride;
-  const int32_t* bt = p.block_table + rs.kv_table + ql * d.max_pages;
+  const int32_t* bt = p.bt_row(rs.kv_table, ql, d.max_pages);
   const int64_t base_off = kv_index(d, p, ql, 0, 0, j);
   const int64_t base_off_ram = kv_base_ram(d, p, ql, j);
   const int64_t sstep = static_cast<int64_t>(d.kv_heads) * HD;
@@ -3839,20 +3844,25 @@ void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
                             const PfGroup* groups, const exec::RequestSlot* slots, Pools p, int gl,
                             const float* conv_out, const float* a_in, const float* b_in,
                             const float* A, const float* dt_bias, Dims d, float* o_out,
-                            int gch_min, unsigned* flag, int max_group_rows) {
+                            int gch_min, unsigned* flag, int max_group_rows,
+                            float* gdn_state_bak, bool allow_ch64, unsigned force_ov) {
   int dev = 0; if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
   ProfScope ps(2, "gdn_gch6_tpep", s);
 #if defined(CX_ARCH_PACK_AMPERE)
   if (use_gch6 && max_group_rows > 0 && !pf_tpep_device_shared(dev) &&
       vx::arch::ampere_pf_ops::try_launch_gdn_ampere(
           dev, pf_tpep_dev_cc_major(dev), grid, s, groups, slots, p, gl,
-          conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag, max_group_rows)) {
+          conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag, max_group_rows,
+          gdn_state_bak, allow_ch64)) {
     VX_CK(cudaGetLastError());
     return;
   }
 #else
-  (void)max_group_rows;
+  (void)max_group_rows; (void)allow_ch64;
 #endif
+  if (gdn_state_bak != nullptr) {
+    pf_gdn_save_state_kernel<<<grid, 256, 0, s>>>(groups, slots, p, gl, d, gch_min, gdn_state_bak, flag, force_ov);
+  }
   if (use_gch6) {
     const dim3 g4(grid.x, grid.y, 4u);
     if (d.k_heads == 4 && d.v_heads == 12 && d.conv_dim == 2560)
@@ -3885,6 +3895,17 @@ bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_de
   int dev = 0;
   if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
   ProfScope ps(is_dense_causal ? 6 : 3, is_dense_causal ? "qsa_fa2_ampere" : "qsa_sparse_ampere", s);
+  if (!is_dense_causal && d.kv_heads > 0 && (d.q_heads % d.kv_heads) == 0) {
+    const int sp_mode = vx::arch::ampere_pf_ops::pf_ampere_fa2_sparse_mode();
+    const int G = d.q_heads / d.kv_heads;
+    if ((sp_mode >= 2 || (sp_mode > 0 && (G <= 4 || G == 12))) &&
+        vx::arch::ampere_pf_ops::try_launch_fa2_sparse_ampere(
+            cc_major, optin_smem, n_rows, s, hdr, rows, slots, p, ql, q, qg,
+            sel, n_sel, sel_stride, d, att, hilo)) {
+      VX_CK(cudaGetLastError());
+      return true;
+    }
+  }
   {
     vx::arch::ampere_pf_attn_sm86::QsaSm86Params qp{};
     qp.hdr = hdr;
@@ -3909,6 +3930,7 @@ bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_de
     qp.hd = d.hd;
     qp.page = d.page;
     qp.max_pages = d.max_pages;
+    qp.bt_stride = p.bt_stride(d.max_pages);
     qp.q = q;
     qp.qg = qg;
     qp.sel = sel;
@@ -4036,9 +4058,10 @@ void pf_ampere_q8_imma_set_ext_protected(int dev, bool protect) {
 bool pf_tpep_try_gdn_conv_ampere(int dev, int cc_major, const exec::WindowHeader* hdr, const exec::Row* rows,
                                  const int32_t* gfirst, const exec::RequestSlot* slots, kern::Pools p, int gl,
                                  const float* qkv, const float* conv_w, kern::Dims d, int n_rows,
-                                 float* conv_out, cudaStream_t s) {
+                                 float* conv_out, cudaStream_t s, unsigned* gch_flag, unsigned force_flag) {
   (void)dev; (void)cc_major; (void)hdr; (void)rows; (void)gfirst; (void)slots;
   (void)p; (void)gl; (void)qkv; (void)conv_w; (void)d; (void)n_rows; (void)conv_out; (void)s;
+  (void)gch_flag; (void)force_flag;
   return false;
 }
 
@@ -4124,14 +4147,14 @@ void pf_tpep_split_t64_to_t32(PfGemmArgs& a, dim3& grid, cudaStream_t s) {
   int cap = 0;
   {
     std::lock_guard lk(S.mu);
-    if (!S.ntiles32) VX_CK(cudaMalloc(&S.ntiles32, 8 * sizeof(int32_t)));
+    if (!S.ntiles32) VX_CK_ALLOC(cudaMalloc(&S.ntiles32, 8 * sizeof(int32_t)));
     if (S.cap < need) {
       if (S.tiles32) {
         (void)cudaFree(S.tiles32);
         S.tiles32 = nullptr;
         S.cap = 0;
       }
-      VX_CK(cudaMalloc(&S.tiles32, static_cast<size_t>(need) * sizeof(PfTile)));
+      VX_CK_ALLOC(cudaMalloc(&S.tiles32, static_cast<size_t>(need) * sizeof(PfTile)));
       S.cap = need;
     }
     tiles32 = S.tiles32;
@@ -5890,6 +5913,14 @@ static vx::arch::ampere_pf_imma::PfFitqImmaDev g_fitq_imma_dev[64];
 static std::atomic<bool> g_fitq_moe_used_imma[64]{};
 #endif
 
+static bool pf_moe_zerosync_env_on() {
+  static const int on = [] {
+    const char* s = std::getenv("VX_PF_MOE_ZEROSYNC");
+    return (s && *s) ? std::atoi(s) : 1;
+  }();
+  return on != 0;
+}
+
 }  // namespace
 
 bool pf_ampere_fitq_imma_env_enabled(int dev) {
@@ -5946,7 +5977,7 @@ bool pf_ampere_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, u
   if ((H & 127) != 0 || (ff & 127) != 0) return false;
   if (!quant::fitq::is_fitq(static_cast<int>(t_gu)) || !quant::fitq::is_fitq(static_cast<int>(t_down))) return false;
 #if defined(CX_ARCH_PACK_AMPERE)
-  if (vx::arch::ampere_pf_imma::env_enabled(dev)) {
+  if (pf_moe_zerosync_env_on() && vx::arch::ampere_pf_imma::env_enabled(dev)) {
     auto& SI = g_fitq_imma_dev[dev];
     std::lock_guard<std::mutex> lk(SI.mu);
     if (vx::arch::ampere_pf_imma::ensure_ws(SI, dev, n_local, H, ff, n_f, npos, n_f * k_keep)) return true;
@@ -5973,7 +6004,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                                    unsigned int* d_flags, cudaStream_t s) {
   if (dev < 0 || dev >= 64 || !raw_x || slab_gu != static_cast<int64_t>(ff) * gu_row) return false;
 #if defined(CX_ARCH_PACK_AMPERE)
-  if (vx::arch::ampere_pf_imma::env_enabled(dev)) {
+  if (pf_moe_zerosync_env_on() && vx::arch::ampere_pf_imma::env_enabled(dev)) {
     ProfScope ps_imma(4, "fitq_imma_moe", s);
     auto& SI = g_fitq_imma_dev[dev];
     std::lock_guard<std::mutex> lk_i(SI.mu);
@@ -5987,14 +6018,41 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
           sm86_opt, s, fill_cnt, off, eptr, ep_lo, n_local, SI.act_chunks_cap, SI.act_chunks, SI.act_meta, d_flags);
       vx::arch::ampere_pf_imma::pf_fitq_imma_build_inv_pos_from_chunks_kernel<<<static_cast<unsigned>(std::max(1, SI.num_sms)), 256, 0, s>>>(
           SI.act_chunks, SI.act_meta, order, cells, SI.act_inv_pos);
+#if defined(CX_ARCH_PACK_ADA)
+      const int dev_cc = pf_tpep_dev_cc(dev);
+      const auto ada_tel = (dev_cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev, s) : vx::arch::ada::AdaDeviceTelemetry{};
+      const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+      const unsigned grid_gu = static_cast<unsigned>(
+          (dev_cc >= 89) ? vx::arch::ada::plan_qwen4_moe_persistent_ctas(ada_tel.sm_count, ada_tel.optin_smem_bytes, 0)
+                         : std::max(1, SI.num_sms * 2));
+      const unsigned grid_dn = grid_gu;
+#else
       const unsigned grid_gu = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
-      vx::arch::ampere_pf_imma::launch_gu_fused(
-          sm86_opt, t_gu, grid_gu, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
       const unsigned grid_dn = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
-      vx::arch::ampere_pf_imma::launch_down(
-          sm86_opt, t_down, grid_dn, s, SI.act_chunks, SI.act_meta, SI.act_hq, 2 * slab_gu, down_row, H, ff, SI.act_y_f16);
+#endif
+      {
+#if defined(CX_ARCH_PACK_ADA)
+        const size_t xq_bytes = static_cast<size_t>(n_f) * static_cast<size_t>(H >> 7) * sizeof(vx::arch::ampere_pf_imma::PfFitqAct128);
+        vx::arch::ada::AdaL2PersistGuard l2_xq(
+            s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
+            (dev_cc >= 89) ? static_cast<void*>(SI.act_xq) : nullptr, xq_bytes);
+#endif
+        vx::arch::ampere_pf_imma::launch_gu_fused(
+            sm86_opt, t_gu, grid_gu, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
+        VX_CK(cudaGetLastError());
+      }
+      {
+#if defined(CX_ARCH_PACK_ADA)
+        const size_t hq_bytes = static_cast<size_t>(npos) * static_cast<size_t>(ff >> 7) * sizeof(vx::arch::ampere_pf_imma::PfFitqAct128);
+        vx::arch::ada::AdaL2PersistGuard l2_hq(
+            s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
+            (dev_cc >= 89) ? static_cast<void*>(SI.act_hq) : nullptr, hq_bytes);
+#endif
+        vx::arch::ampere_pf_imma::launch_down(
+            sm86_opt, t_down, grid_dn, s, SI.act_chunks, SI.act_meta, SI.act_hq, 2 * slab_gu, down_row, H, ff, SI.act_y_f16);
+        VX_CK(cudaGetLastError());
+      }
       g_fitq_moe_used_imma[dev].store(true, std::memory_order_release);
-      VX_CK(cudaGetLastError());
       return true;
     }
   }

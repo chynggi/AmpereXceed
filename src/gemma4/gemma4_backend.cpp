@@ -476,13 +476,16 @@ class Gemma4GpuBackend final : public serve::Backend {
     bool from_auto_discovered_mmproj = false;
     try {
       const auto env_mm = platform::env_utf8("VX_MMPROJ");
-      const bool explicit_mm_req = !explicit_mm.empty() || (env_mm && !env_mm->empty());
+      const bool mm_is_auto = flag_on(o, "mmproj-auto");
+      const bool explicit_mm_req = (!explicit_mm.empty() && !mm_is_auto) || (env_mm && !env_mm->empty());
+      const bool skip_ext_mm = explicit_mm.empty() && flag_on(o, "no-external-mmproj");
       if (!vision::is_vision_disabled(flag_on(o, "no-vision"), explicit_mm)) {
 #ifdef VX_HAVE_CUDA
         vision::init_cuda_vision_backend();
 #endif
         const std::string model_p = mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path);
-        const std::string mm_path = vision::discover_mmproj_path(model_p, explicit_mm);
+        const std::string mm_path =
+            skip_ext_mm ? std::string{} : vision::discover_mmproj_path(model_p, explicit_mm, mb.hp.n_embd, mm_is_auto);
         if (!mm_path.empty()) {
           from_auto_discovered_mmproj = !explicit_mm_req;
           (void)vision::validate_mmproj_compatibility(mm_path, vision::VisionArch::Gemma4, mb.hp.n_embd);

@@ -1,25 +1,25 @@
 <#
 .SYNOPSIS
-  Package an AmpereXceed Windows x64 CUDA release archive (.zip + .sha256).
+  Package a CUDAXceed Windows x64 CUDA release archive (.zip + .sha256).
 
 .DESCRIPTION
   Runs `cmake --install` from an existing Ninja/Visual Studio release build directory
-  (default: D:\build-sm86), bundles executables, assets, helper scripts, licenses, and
-  a Windows quick-start note into `dist\amperexceed-<Tag>-windows-x64-ampere-<ArchLabel>.zip`,
+  (default: build-cuda), bundles executables, assets, helper scripts, licenses, and
+  a Windows quick-start note into `dist\cudaxceed-<Tag>-windows-x64-<ArchLabel>.zip`,
   computes its SHA-256 digest, and optionally uploads both files to a GitHub Release via `gh`.
 
 .EXAMPLE
-  .\scripts\package_windows_release.ps1 -Tag v0.7.3 -BuildDir D:\build-sm86
-  .\scripts\package_windows_release.ps1 -Tag v0.7.3 -BuildDir D:\build-ampere -ArchLabel sm80-sm86 -Upload
+  .\scripts\package_windows_release.ps1 -Tag v0.7.0 -BuildDir build-cuda
+  .\scripts\package_windows_release.ps1 -Tag v0.7.0 -BuildDir build-cuda -ArchLabel allarch -Upload
 #>
 [CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)]
   [string]$Tag,
 
-  [string]$BuildDir = "D:\build-sm86",
+  [string]$BuildDir = "build-cuda",
 
-  [string]$ArchLabel = "sm86",
+  [string]$ArchLabel = "allarch",
 
   [string]$Config = "Release",
 
@@ -66,7 +66,7 @@ if (-not $SkipTests) {
 
 $SafeTag = ($Tag -replace '[^A-Za-z0-9._-]', '-')
 $SafeArch = ($ArchLabel -replace '[^A-Za-z0-9._-]', '-')
-$PkgName = "amperexceed-$SafeTag-windows-x64-ampere-$SafeArch"
+$PkgName = "cudaxceed-$SafeTag-windows-x64-$SafeArch"
 $StageDir = Join-Path $OutDir $PkgName
 $ZipPath = Join-Path $OutDir "$PkgName.zip"
 $ShaPath = Join-Path $OutDir "$PkgName.sha256"
@@ -83,7 +83,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Verify expected binaries and assets exist.
-foreach ($rel in @("bin\vx.exe", "bin\vx-serve.exe", "bin\vx-spec.exe", "share\licenses\amperexceed\LICENSE")) {
+foreach ($rel in @("bin\vx.exe", "bin\vx-serve.exe", "bin\vx-spec.exe", "share\licenses\cudaxceed\LICENSE")) {
   $p = Join-Path $StageDir $rel
   if (-not (Test-Path $p)) {
     throw "Expected release file missing after install: $p"
@@ -92,11 +92,12 @@ foreach ($rel in @("bin\vx.exe", "bin\vx-serve.exe", "bin\vx-spec.exe", "share\l
 
 # Bundle a concise Windows quick-start note.
 $WinReadme = @"
-AmpereXceed $SafeTag (Windows x64, Ampere $SafeArch)
+CUDAXceed $SafeTag (Windows x64, $SafeArch)
 ====================================================
 
 Quick Start (PowerShell / cmd):
   .\bin\vx.exe --version
+  .\bin\vx.exe arch-matrix
   .\bin\vx.exe probe
   .\bin\vx.exe serve C:\path\to\model.gguf --port 8080
 
@@ -106,7 +107,7 @@ Notes:
     or set VX_CUBLAS_LIB).
   - On 8-12 GB RTX 3060 / 3060 Ti / 3070 / 3080 cards, single-user serving defaults
     to 1 slot with 8K-16K context out of the box. Override with --slots N --ctx N.
-  - Documentation: https://github.com/wjsghk7664/AmpereXceed
+  - Documentation: https://github.com/wjsghk7664/CUDAXceed
 "@
 Set-Content -Path (Join-Path $StageDir "README-Windows.txt") -Value $WinReadme -Encoding UTF8
 

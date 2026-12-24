@@ -71,11 +71,30 @@ struct BackendInfo {
   float auto_draft_conf = 0.5f;    // S3/S5 regime-selected confidence cutoff when --draft-conf is not explicitly given
   std::shared_ptr<const spec::DepthRule> auto_depth_rule;  // regime-selected cost-aware chain depth rule when --depth-rule is unset
   bool radix_cache = false;        // CoW VRAM KV + compact GDN checkpoint prefix cache supported
+  bool radix_prefixes_in_ram = false;  // true when save_prefix() stores KV+state directly in host RAM (L2 budget)
   bool exact_prompt_reuse_only = false;  // prompt-length-dependent prefill (e.g. S4 pf_far): exact full-prompt reuse only
   int page_tokens = 64;            // KV page block size (tokens per physical page)
+  bool embeddings = false;         // /v1/embeddings and /api/embed supported
+  int n_embd = 0;                  // embedding dimension when embeddings == true
+  bool logprobs = false;           // per-token decode logprobs (`DecodeItem::logprobs`) supported
   bool has_vision = false;         // true when an mmproj / embedded vision encoder is loaded
   int vision_device = -1;          // preferred CUDA device index for vision encoding (-1 = CPU)
+  int32_t image_token_id = -1;     // token id for image placeholder spans (e.g. 129264 for DS4.1)
+  std::string image_placeholder;   // literal placeholder token text emitted by chat template (e.g. "<｜deepseek_image｜>")
   bool supports_ko_en_penalty = true;  // false on backends that do not implement soft EN prose penalty (e.g. mistral5)
+};
+
+// Decoded raw image bytes supplied by an HTTP multimodal request (OpenAI image_url data URI, Anthropic base64, Ollama images).
+struct VisionAttachment {
+  std::vector<uint8_t> bytes;
+  uint64_t hash = 0;
+};
+
+// Pre-encoded image embedding span aligned to positions [start, start + len) of the expanded prompt.
+struct VisionEmbedSpan {
+  size_t start = 0;
+  size_t len = 0;
+  std::vector<uint16_t> embeds_f16;  // [len * hidden_dim] FP16 overrides (delimiters + aligner features)
 };
 
 // Per-token log-probability payload (OpenAI `logprobs` / `top_logprobs`).
@@ -135,6 +154,21 @@ inline TokenLogprob compute_token_logprob(const float* logits, size_t n, int32_t
   return out;
 }
 
+// Compute logprob over post-mask/post-bias/post-penalty logits (scaled by 1/T when T > 0, unscaled when T == 0).
+inline TokenLogprob compute_sampling_logprob(const std::vector<float>& post_mask_logits,
+                                             float temperature, int32_t sampled_tok, int top_k) {
+  if (temperature > 0.0f && temperature != 1.0f) {
+    std::vector<float> scaled(post_mask_logits.size());
+    const float inv_t = 1.0f / temperature;
+    for (size_t i = 0; i < post_mask_logits.size(); ++i) {
+      const float v = post_mask_logits[i];
+      scaled[i] = std::isfinite(v) ? (v * inv_t) : v;
+    }
+    return compute_token_logprob(scaled.data(), scaled.size(), sampled_tok, top_k);
+  }
+  return compute_token_logprob(post_mask_logits.data(), post_mask_logits.size(), sampled_tok, top_k);
+}
+
 // One request's prompt part (a prefill call).
 struct PrefillItem {
   int slot = -1;
@@ -149,6 +183,8 @@ struct PrefillItem {
   bool ko_en_penalty_force = false;     // true when request explicitly forces soft EN penalty regardless of prompt script
   // Scheduler context before its explicit/adaptive call cap. tokens.size() is only this call's length.
   size_t prompt_tokens = 0, prefix_tokens = 0, remaining_tokens = 0, segment_tokens = 0;
+  size_t chunk_start_pos = 0;      // absolute prompt token offset of tokens[0] within the full prompt
+  std::shared_ptr<const std::vector<VisionEmbedSpan>> ds41_vision_spans;  // optional pre-encoded DS4.1 multimodal spans
   // Optional mid-prefill cancellation hook polled between engine chunks/passes on client disconnect.
   std::function<bool()> cancel_fn;
 };
@@ -207,6 +243,20 @@ class Backend {
 
   // Prompt tokens as committed context. Items of different slots may run together.
   virtual void prefill(std::vector<PrefillItem>& items) = 0;
+
+  // Encodes attached images and expands single placeholder token IDs in `prompt` into full image spans (DeepSeek-V4.1).
+  virtual bool prepare_multimodal_prompt(std::vector<int32_t>& prompt,
+                                         const std::vector<VisionAttachment>& images,
+                                         std::vector<VisionEmbedSpan>& out_spans,
+                                         std::string& err,
+                                         int* out_http_status = nullptr) {
+    (void)prompt;
+    (void)out_spans;
+    if (images.empty()) return true;
+    if (out_http_status) *out_http_status = 400;
+    err = "multimodal/image inputs are not supported by this backend";
+    return false;
+  }
 
   // Optional multimodal vision encoder loaded via --mmproj / VX_MMPROJ / embedded v.* tensors.
   virtual std::shared_ptr<vision::VisionEncoder> vision_encoder() const { return nullptr; }

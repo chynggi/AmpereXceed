@@ -591,10 +591,8 @@ struct MoeStage::Impl {
         const char* env_auto_pull = std::getenv("VX_AUTO_PULL_CTAS");
         const bool auto_pull_on = !(env_auto_pull && env_auto_pull[0] == '0');
         if (cfg.pull_ctas <= 0) {
-          cfg.pull_ctas = auto_pull_on
-                              ? (cfg.tier ? std::max(vx::gpu::recommended_pull_ctas(sm_count), 8)
-                                          : vx::gpu::recommended_pull_ctas(sm_count))
-                              : 8;
+          const int rec_ctas = vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc);
+          cfg.pull_ctas = auto_pull_on ? (cfg.tier ? std::max(rec_ctas, 8) : rec_ctas) : 8;
         }
       }
     }

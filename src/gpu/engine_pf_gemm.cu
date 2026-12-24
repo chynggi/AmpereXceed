@@ -21,6 +21,7 @@
 #include "quant/ggml_tables.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"
+#include "quant/vtq.h"
 
 namespace vx::gpu {
 using namespace vx::kern;
@@ -543,7 +544,12 @@ void pf_launch_h(PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
   }
   if (a.tiles) {
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      pf_tpep_cublas_invalidate_x(dev);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+      vx::arch::blackwell::bw_fp4_invalidate_cache_dev(dev);
+#endif
+    }
   }
   if (vx::arch::try_launch_pf_ggml<T, HILO, L4>(a, grid, s, cc)) return;
   if (a.tiles && a.n_tiles && pf_tpep_is_t64_ntiles(a.n_tiles)) {
@@ -592,7 +598,12 @@ template <int NT, bool HILO>
 void pf_launch_nl3_h(PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
   if (a.tiles) {
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      pf_tpep_cublas_invalidate_x(dev);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+      vx::arch::blackwell::bw_fp4_invalidate_cache_dev(dev);
+#endif
+    }
   }
   if (vx::arch::try_launch_pf_nl3<NT, HILO>(a, grid, s, cc)) return;
   if (a.tiles && a.n_tiles && pf_tpep_is_t64_ntiles(a.n_tiles)) {
@@ -758,6 +769,36 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
       default: break;
     }
   }
+  if (quant::vtq::is_vtq(static_cast<int>(type))) {
+    if (a.K <= 0 || (a.K % 128) != 0 || a.M <= 0)
+      fail("prefill: {} requires K % 128 == 0 and M > 0, got {} x {}", ggml_type_name(type), a.M, a.K);
+    PfGemmArgs av = a;
+    dim3 gv = grid;
+    const bool use_hilo = av.hilo && av.xl;
+    const int cc = pf_device_cc();
+    if (av.tiles) {
+      int dev = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess) {
+        pf_tpep_cublas_invalidate_x(dev);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+        vx::arch::blackwell::bw_fp4_invalidate_cache_dev(dev);
+#endif
+      }
+    }
+    switch (type) {
+#define XPVQ(T)                                                                                                      \
+  case T:                                                                                                            \
+    if (use_hilo ? vx::arch::try_launch_pf_vtq<T, true>(av, gv, s, cc)                                               \
+                 : vx::arch::try_launch_pf_vtq<T, false>(av, gv, s, cc)) {                                           \
+      VX_CK(cudaGetLastError());                                                                                     \
+      return;                                                                                                        \
+    }                                                                                                                \
+    break;
+      XPVQ(T_VTQ_T2) XPVQ(T_VTQ_T2P5) XPVQ(T_VTQ_T3) XPVQ(T_VTQ_T3P5) XPVQ(T_VTQ_T4) XPVQ(T_VTQ_T5)
+#undef XPVQ
+      default: break;
+    }
+  }
   if (lane::is_nl3(static_cast<int>(type)) || lane::is_nl4(static_cast<int>(type))) {
     if (a.K != quant::nl3::kCols || a.M <= 0 || a.M % 4)
       fail("prefill: {} rows are {} wide in groups of 4, got {} rows x {}", ggml_type_name(type), quant::nl3::kCols, a.M, a.K);
@@ -813,6 +854,16 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
     return;
   }
   const auto info = ggml_type_info(type);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (type == static_cast<uint32_t>(GgmlType::MXFP8)) {
+    const int cc = pf_device_cc();
+    const bool is_t64 = (a.tiles && a.n_tiles && pf_tpep_is_t64_ntiles(a.n_tiles));
+    if (vx::arch::blackwell::bw_try_launch_pf_ggml(static_cast<int>(type), false, false, a, grid, s, cc, is_t64)) {
+      VX_CK(cudaGetLastError());
+      return;
+    }
+  }
+#endif
   if (info && a.K > 0 && a.K % static_cast<int>(info->block_elems) == 0) {
     switch (type) {
 #define X(T) case T: pf_launch_t<T>(a, grid, s); VX_CK(cudaGetLastError()); return;

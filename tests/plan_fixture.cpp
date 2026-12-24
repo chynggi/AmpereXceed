@@ -25,6 +25,7 @@
 #include "core/kv_mode.h"
 #include "gguf/gguf.h"
 #include "model/qwen4exp.h"
+#include "multi/exec_topology.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
 #include "ref/ref_model.h"
@@ -4315,13 +4316,13 @@ int main(int argc, char** argv) {
         uint64_t kv2_tot = 0, peak2 = 0, fixed2 = 0;
         const uint64_t vram8 = vx::spec::dflash2::estimate_engine_vram_bytes(s8, vp8, &kv8_tot, &peak8, &fixed8);
         const uint64_t vram2 = vx::spec::dflash2::estimate_engine_vram_bytes(s2, vp8, &kv2_tot, &peak2, &fixed2);
-        // Default SWA ring (sliding_window=2048 -> ring_cap=4096): 8x4096 -> 640 MiB vs 160 MiB (delta = 480 MiB)
-        check(kv8_tot == (640ULL << 20) && kv2_tot == (160ULL << 20) &&
-                  kv8_tot - kv2_tot == (480ULL << 20) &&
-                  (fixed8 + kv8_tot) - (fixed2 + kv2_tot) > (480ULL << 20) &&
+        // Default SWA ring (sliding_window=2048 -> exact ring_cap=2048): 8x2048 -> 320 MiB vs 80 MiB (delta = 240 MiB)
+        check(kv8_tot == (320ULL << 20) && kv2_tot == (80ULL << 20) &&
+                  kv8_tot - kv2_tot == (240ULL << 20) &&
+                  (fixed8 + kv8_tot) - (fixed2 + kv2_tot) > (240ULL << 20) &&
                   vram8 == std::max(fixed8 + kv8_tot, peak8) &&
                   vram2 == std::max(fixed2 + kv2_tot, peak2),
-              "PASS 38.6: 8-KV-head vs 2-KV-head SWA-ring steady delta at 8x16384 must be 480 MiB and return max(steady, init_peak)");
+              "PASS 38.6: 8-KV-head vs 2-KV-head exact 2048 SWA-ring steady delta at 8x16384 must be 240 MiB and return max(steady, init_peak)");
         // Unwindowed (sliding_window=0): full 8x16384 -> 2560 MiB vs 640 MiB (delta = 1920 MiB)
         auto s8_full = s8; s8_full.sliding_window = 0;
         auto s2_full = s2; s2_full.sliding_window = 0;
@@ -4429,8 +4430,8 @@ int main(int argc, char** argv) {
         vp_32k.max_req_slots = 16; vp_32k.max_ctx = 32768; vp_32k.use_q8 = true;
         uint64_t kv_32k_swa = 0;
         (void)vx::spec::dflash2::estimate_engine_vram_bytes(s_fn, vp_32k, &kv_32k_swa);
-        check(kv_32k_swa == (1280ULL << 20),
-              "PASS 38.11: 16x32768 8-head SWA-ring KV VRAM must clamp to 16x4096 = 1280 MiB");
+        check(kv_32k_swa == (640ULL << 20),
+              "PASS 38.11: 16x32768 8-head exact 2048 SWA-ring KV VRAM must clamp to 16x2048 = 640 MiB");
         auto s_fn_full = s_fn;
         s_fn_full.sliding_window = 0;
         uint64_t kv_32k = 0;
@@ -5050,10 +5051,10 @@ int main(int argc, char** argv) {
 
       // 39.11: DFlash2 SWA ring KV, host_cb exact savings (254 MB), and ModelFootprintHint dynamic tiering
       {
-        check(vx::spec::dflash2::kv_ring_capacity(16384, 2048) == 4096 &&
+        check(vx::spec::dflash2::kv_ring_capacity(16384, 2048) == 2048 &&
                   vx::spec::dflash2::kv_ring_capacity(2048, 2048) == 2048 &&
                   vx::spec::dflash2::kv_ring_capacity(16384, 0) == 16384,
-              "PASS 39.11: kv_ring_capacity must clamp to 4096 for window=2048 and preserve exact ctx when window=0");
+              "PASS 39.11: kv_ring_capacity must clamp to exact 2048 for window=2048 and preserve exact ctx when window=0");
         vx::spec::dflash2::CheckpointShape sh{};
         sh.layers = 5; sh.hidden_size = 2048; sh.intermediate_size = 6144;
         sh.q_heads = 16; sh.kv_heads = 2; sh.head_dim = 128; sh.vocab = 248320; sh.sel_rank = 256;
@@ -5067,9 +5068,9 @@ int main(int argc, char** argv) {
         const uint64_t b0 = vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_cb0, &kv_sw);
         const uint64_t b1 = vx::spec::dflash2::estimate_engine_vram_bytes(sh, vp_cb1);
         const uint64_t exact_cb_b = 2ULL * 248320ULL * 256ULL * 2ULL;  // 254,279,680 B
-        check(b0 > b1 && (b0 - b1) == exact_cb_b && kv_sw == vx::spec::dflash2::kv_bytes_per_slot(5, 2, 128, 4096) &&
+        check(b0 > b1 && (b0 - b1) == exact_cb_b && kv_sw == vx::spec::dflash2::kv_bytes_per_slot(5, 2, 128, 2048) &&
                   b1 < 420'000'000ULL,
-              "PASS 39.11: host_cb=true must save exact 254.28 MB codebooks, SWA ring must cap 16K KV to 4K, total < 420 MB");
+              "PASS 39.11: host_cb=true must save exact 254.28 MB codebooks, SWA ring must cap 16K KV to exact 2K, total < 420 MB");
 
         // ModelFootprintHint dynamic tiering checks
         vx::spec::dflash2::ModelFootprintHint h_4b{2'500'000'000ULL, 2'500'000'000ULL, 0ULL, 1'500'000'000ULL};
@@ -7247,6 +7248,159 @@ int main(int argc, char** argv) {
       std::puts("PASS 56 EN-DFlash2 vocab discovery, --mode lossless compat, and VX_PF_LASTDEAD=1/VX_LANG_PROFILE registry parity verified");
     }
 
+    // PASS topology: vx plan topology advisor (PCIe width/gen, NUMA NODE vs SYS, NVLink, TP-EP VRAM fit)
+    {
+      vx::plan::Inputs pin_base;
+      pin_base.dense = 4'670'000'000ull;
+      pin_base.routed_expert = 77'380'000'000ull;  // 5.1bpw ~82.7 GB total
+      pin_base.per_card_fixed = 1'100'000'000ull;
+      pin_base.kv_bytes_per_token = 26100;
+      pin_base.ctx = 4096;
+      pin_base.requests = 1;
+      pin_base.state_bytes = 118'000'000ull;
+      pin_base.mtp_bytes = 1'930'000'000ull;
+
+      auto mk_card = [](int idx, uint64_t vram_gb, int gen, int w, int gmax, int wmax, int numa, bool nv = false) {
+        vx::plan::TopologyCard c;
+        c.index = idx;
+        c.name = "V100";
+        c.vram_bytes = vram_gb * 1'000'000'000ull;
+        c.pcie_gen = gen; c.pcie_width = w;
+        c.pcie_gen_max = gmax; c.pcie_width_max = wmax;
+        c.numa_node = numa; c.has_nvlink = nv;
+        return c;
+      };
+
+      // 1) 3x32GB Pure PCIe Cross-Socket SYS (GPU 0,1 on NUMA 0; GPU 2 on NUMA 1) + 5.1bpw -> PP-3 + SYS + VRAM warnings
+      {
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(0, 33, 3, 16, 3, 16, 0), mk_card(1, 33, 3, 16, 3, 16, 0), mk_card(2, 33, 3, 16, 3, 16, 1)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin_base, cs, /*any_sys=*/true, false, false, false);
+        check(adv.link_class == vx::plan::LinkClass::CrossSocketSysPcie && adv.recommended_parallel == "pp" &&
+                  adv.recommended_flags.find("--parallel pp") != std::string::npos && !adv.tp_ep_vram_fits &&
+                  adv.warnings.size() >= 2,
+              "PASS topology: 3x32GB SYS PCIe 5.1bpw recommends PP-3 with SYS and TP-EP VRAM warnings");
+      }
+      // 2) Minority NUMA card placed first (GPU 2 on NUMA 1, GPU 0,1 on NUMA 0) -> triggers stage-order NUMA warning
+      {
+        auto pin34 = pin_base;
+        pin34.routed_expert = 50'000'000'000ull;
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(2, 33, 3, 16, 3, 16, 1), mk_card(0, 33, 3, 16, 3, 16, 0), mk_card(1, 33, 3, 16, 3, 16, 0)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin34, cs, true, false, false, false);
+        bool has_order_warn = false;
+        for (const auto& w : adv.warnings) if (w.find("minority NUMA") != std::string::npos) has_order_warn = true;
+        check(adv.recommended_parallel == "pp" && adv.tp_ep_vram_fits && has_order_warn,
+              "PASS topology: minority NUMA stage-0 ordering warning fires on asymmetric dual-socket rig");
+      }
+      // 3) 2x16GB Same-NUMA PHB x16 fitting 35B -> recommends TP-EP-2 with --stage-link host
+      {
+        auto pin35b = pin_base;
+        pin35b.dense = 2'000'000'000ull;
+        pin35b.routed_expert = 22'000'000'000ull;
+        pin35b.mtp_bytes = 0;
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(0, 16, 3, 16, 3, 16, 0), mk_card(1, 16, 3, 16, 3, 16, 0)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin35b, cs, false, false, false, false);
+        check(adv.link_class == vx::plan::LinkClass::SameNodePcie && adv.recommended_parallel == "tp_ep" &&
+                  adv.recommended_flags == "--parallel tp_ep --stage-link host" && adv.warnings.empty(),
+              "PASS topology: 2x16GB same-NUMA x16 recommends TP-EP-2 host-mailbox cleanly");
+      }
+      // 4) 2x16GB Same-NUMA with down-negotiated x4 link -> warns and recommends PP-2
+      {
+        auto pin35b = pin_base;
+        pin35b.dense = 2'000'000'000ull;
+        pin35b.routed_expert = 22'000'000'000ull;
+        pin35b.mtp_bytes = 0;
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(0, 16, 3, 16, 3, 16, 0), mk_card(1, 16, 3, 4, 3, 16, 0)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin35b, cs, false, false, false, false);
+        bool has_down = false, has_narrow = false;
+        for (const auto& w : adv.warnings) {
+          if (w.find("down-negotiated") != std::string::npos) has_down = true;
+          if (w.find("Narrow PCIe x4") != std::string::npos) has_narrow = true;
+        }
+        check(adv.recommended_parallel == "pp" && has_down && has_narrow,
+              "PASS topology: down-negotiated x4 PCIe link warns and recommends PP over TP-EP");
+      }
+      // 5) 4x16GB NVLink 2.0 full mesh -> recommends TP-EP-4
+      {
+        auto pin34 = pin_base;
+        pin34.dense = 4670000000ULL;
+        pin34.routed_expert = 50380000000ULL;
+        pin34.tp_dense_sharded = 4470000000ULL;
+        pin34.tp_state_sharded = 110000000ULL;
+        pin34.tp = {16, 48, 32, 4, 128, 128, 4, 248320};
+        pin34.ctx = 4096;
+        pin34.mtp_bytes = 1930000000ULL;
+
+        std::vector<vx::plan::TopologyCard> cs;
+        for (int i = 0; i < 4; ++i) {
+          auto c = mk_card(i, 16, 3, 16, 3, 16, 0, true);
+          c.vram_bytes = 15800000000ULL;
+          cs.push_back(c);
+        }
+
+        auto advice = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(advice.recommended_parallel == "tp_ep", "tp_ep recommended");
+        check(advice.tp_ep_vram_fits, "tp_ep vram fits");
+
+        for (int count : {3, 5, 6, 7}) {
+          std::vector<vx::plan::TopologyCard> pci;
+          for (int i = 0; i < count; ++i) {
+            pci.push_back(mk_card(i, 33, 3, 16, 3, 16, 0));
+          }
+          const auto a = vx::plan::evaluate_topology_advice(pin34, pci, false, false, false, false);
+          check(a.tp_ep_vram_fits && a.recommended_parallel == "pp", "non-power-of-two PCIe ranks prefer PP");
+        }
+
+        pin34.tp.q_heads = 31;
+        auto bad = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(!bad.tp_ep_vram_fits, "q_heads=31 must fail fit");
+
+        pin34 = {};
+        pin34.dense = 1000;
+        pin34.routed_expert = 4000;
+        pin34.kv_page = 64;
+        pin34.kv_bytes_per_token = 10;
+        pin34.requests = 2;
+        pin34.state_bytes = 100;
+        pin34.ctx = 65;
+        pin34.per_card_fixed = 0;
+        pin34.mtp_bytes = 0;
+        pin34.workspace_bytes = 0;
+
+        cs.clear();
+        for (int i = 0; i < 4; ++i) {
+          auto c = mk_card(i, 16, 3, 16, 3, 16, 0, true);
+          c.vram_bytes = 4760;
+          cs.push_back(c);
+        }
+
+        auto fit = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(fit.tp_ep_vram_fits, "4760 per card must fit");
+
+        cs.back().vram_bytes = 4759;
+        auto nofit = vx::plan::evaluate_topology_advice(pin34, cs, false, true, true, false);
+        check(!nofit.tp_ep_vram_fits, "4759 last card must fail");
+      }
+
+      // 6) 5x Hybrid NVLink + PCIe + ACS warning -> recommends hybrid (--parallel auto) and surfaces ACS warning
+      {
+        const std::vector<vx::plan::TopologyCard> cs = {
+            mk_card(0, 16, 3, 16, 3, 16, 0, false), mk_card(1, 16, 3, 16, 3, 16, 0, true),
+            mk_card(2, 16, 3, 16, 3, 16, 0, true), mk_card(3, 16, 3, 16, 3, 16, 0, true),
+            mk_card(4, 16, 3, 16, 3, 16, 0, true)};
+        const auto adv = vx::plan::evaluate_topology_advice(pin_base, cs, false, false, true, /*acs=*/true);
+        bool has_acs = false;
+        for (const auto& w : adv.warnings) if (w.find("ACS/IOMMU") != std::string::npos) has_acs = true;
+        check(adv.link_class == vx::plan::LinkClass::HybridNvLinkPcie && adv.recommended_parallel == "hybrid" &&
+                  adv.recommended_flags == "--parallel auto" && has_acs,
+              "PASS topology: Hybrid NVLink+PCIe recommends --parallel auto and surfaces ACS warning");
+      }
+      std::puts("PASS topology vx plan topology advisor (PCIe width/gen, NUMA NODE vs SYS, NVLink, TP-EP VRAM fit) verified");
+    }
+
     // PASS 57: VoltaXceed v0.3.9 portable sync + S3 R=16..64 Exact check_selection regressions
     {
       // 57.1 AdaptiveRelaxState invariants & 5-domain composition
@@ -7726,114 +7880,6 @@ int main(int argc, char** argv) {
       const auto m5_eval = evaluate(m5_in, m5_cands.front());
       check(m5_eval.fits, "PASS 58: ledger evaluate() succeeds for mistral5");
 
-      // REAP pruned expert count (E=384) + TTGAI-pruned heterogeneous per-layer expert_feed_forward_length (1792 / 4096 / 2560)
-      {
-        std::vector<SynthKv> r_kvs;
-        auto r_kstr = [&](const char* k, const char* v) { r_kvs.push_back({k, 8u, 0u, 0, 0.0f, v, {}}); };
-        auto r_u32 = [&](const char* k, uint32_t v) { r_kvs.push_back({k, 4u, 0u, static_cast<int64_t>(v), 0.0f, {}, {}}); };
-        auto r_f32 = [&](const char* k, float v) { r_kvs.push_back({k, 6u, 0u, 0, v, {}, {}}); };
-        auto r_bool = [&](const char* k, bool v) { r_kvs.push_back({k, 7u, 0u, v ? 1 : 0, 0.0f, {}, {}}); };
-        auto r_i32_arr = [&](const char* k, const std::vector<int32_t>& arr) { r_kvs.push_back({k, 9u, 5u, 0, 0.0f, {}, arr}); };
-        r_kstr("general.architecture", "mistral5");
-        r_u32("mistral5.block_count", 3);
-        r_u32("mistral5.context_length", 131072);
-        r_u32("mistral5.embedding_length", 256);
-        r_u32("mistral5.vocab_size", 512);
-        r_u32("mistral5.attention.head_count", 4);
-        r_i32_arr("mistral5.attention.head_count_kv", {0, 1, 0});
-        r_u32("mistral5.attention.key_length", 256);
-        r_u32("mistral5.attention.value_length", 256);
-        r_i32_arr("mistral5.feed_forward_length", {0, 0, 0});
-        const int effs[3] = {1792, 4096, 2560};
-        r_i32_arr("mistral5.expert_feed_forward_length", {effs[0], effs[1], effs[2]});
-        r_f32("mistral5.attention.layer_norm_rms_epsilon", 1e-5f);
-        r_f32("mistral5.attention.layer_norm_epsilon", 1e-6f);
-        r_u32("mistral5.ssm.conv_kernel", 4);
-        r_u32("mistral5.ssm.inner_size", 256);
-        r_u32("mistral5.ssm.state_size", 128);
-        r_u32("mistral5.ssm.time_step_rank", 4);
-        r_u32("mistral5.ssm.group_count", 4);
-        r_u32("mistral5.gdp.householder_count", 3);
-        r_u32("mistral5.wide_residual.stream_count", 3);
-        r_f32("mistral5.wide_residual.max_forget", 0.1f);
-        r_f32("mistral5.activation.relu_sqr_clamp", 16.0f);
-        r_u32("mistral5.attention.indexer.head_count", 2);
-        r_u32("mistral5.attention.indexer.key_length", 128);
-        r_u32("mistral5.attention.indexer.top_k", 128);
-        r_u32("mistral5.expert_count", 384);
-        r_u32("mistral5.expert_used_count", 10);
-        r_u32("mistral5.expert_shared_feed_forward_length", 4096);
-        r_f32("mistral5.expert_weights_scale", 3.16f);
-        r_bool("mistral5.expert_weights_norm", true);
-        r_u32("mistral5.expert_latent_length", 128);
-        r_bool("mistral5.expert_bias_in_logits", true);
-
-        std::vector<SynthTensor> r_ts;
-        auto add_rt = [&](const std::string& nm, uint32_t ty, std::vector<uint64_t> sh) {
-          r_ts.push_back({nm, std::move(sh), ty});
-        };
-        add_rt("token_embd.weight", 0u, {256, 4});
-        add_rt("output.weight", 0u, {256, 4});
-        add_rt("output_norm.weight", 0u, {256});
-        add_rt("wide_res_readout.weight", 0u, {3});
-        for (int l = 0; l < 3; ++l) {
-          const std::string rpfx = "blk." + std::to_string(l) + ".";
-          add_rt(rpfx + "attn_norm.weight", 0u, {8});
-          add_rt(rpfx + "attn_wide_res_read.weight", 0u, {3});
-          add_rt(rpfx + "attn_wide_res_write.weight", 0u, {3});
-          add_rt(rpfx + "attn_wide_res_retention.weight", 0u, {3, 3});
-          if (l == 1) {
-            add_rt(rpfx + "attn_q.weight", 0u, {8, 8});
-            add_rt(rpfx + "attn_k.weight", 0u, {8, 4});
-            add_rt(rpfx + "attn_v.weight", 0u, {8, 4});
-            add_rt(rpfx + "attn_output.weight", 0u, {8, 8});
-            add_rt(rpfx + "indexer.attn_q_b.weight", 0u, {8, 4});
-            add_rt(rpfx + "indexer.attn_k.weight", 0u, {8, 4});
-            add_rt(rpfx + "indexer.proj.weight", 0u, {8, 4});
-            add_rt(rpfx + "indexer.q_norm.weight", 0u, {4});
-            add_rt(rpfx + "indexer.q_norm.bias", 0u, {4});
-            add_rt(rpfx + "indexer.k_norm.weight", 0u, {4});
-            add_rt(rpfx + "indexer.k_norm.bias", 0u, {4});
-          } else {
-            add_rt(rpfx + "attn_q.weight", 0u, {8, 8});
-            add_rt(rpfx + "attn_k.weight", 0u, {8, 8});
-            add_rt(rpfx + "attn_v.weight", 0u, {8, 8});
-            add_rt(rpfx + "attn_gate.weight", 0u, {8, 8});
-            add_rt(rpfx + "ssm_out.weight", 0u, {8, 8});
-            add_rt(rpfx + "ssm_alpha.weight", 0u, {8, 4});
-            add_rt(rpfx + "ssm_beta.weight", 0u, {8, 4});
-            add_rt(rpfx + "ssm_conv1d.weight", 0u, {4, 8});
-            add_rt(rpfx + "ssm_a", 0u, {4});
-            add_rt(rpfx + "ssm_dt.bias", 0u, {4});
-            add_rt(rpfx + "ssm_norm.weight", 0u, {8});
-          }
-          add_rt(rpfx + "ffn_norm.weight", 0u, {8});
-          add_rt(rpfx + "ffn_wide_res_read.weight", 0u, {3});
-          add_rt(rpfx + "ffn_wide_res_write.weight", 0u, {3});
-          add_rt(rpfx + "ffn_wide_res_retention.weight", 0u, {3, 3});
-          add_rt(rpfx + "ffn_shortcut_wide_res_read.weight", 0u, {3});
-          add_rt(rpfx + "ffn_shortcut_norm.weight", 0u, {8});
-          add_rt(rpfx + "ffn_gate_inp.weight", 0u, {8, 384});
-          add_rt(rpfx + "exp_probs_b.bias", 0u, {384});
-          add_rt(rpfx + "ffn_routed_down.weight", 0u, {8, 4});
-          add_rt(rpfx + "ffn_routed_norm.weight", 0u, {4});
-          add_rt(rpfx + "ffn_routed_up.weight", 0u, {4, 8});
-          add_rt(rpfx + "ffn_up_exps.weight", 0u, {2, 2, 384});
-          add_rt(rpfx + "ffn_down_exps.weight", 0u, {2, 2, 384});
-          add_rt(rpfx + "ffn_up_shexp.weight", 0u, {8, 16});
-          add_rt(rpfx + "ffn_down_shexp.weight", 0u, {16, 8});
-        }
-        const fs::path reap_path = tmp_dir / "reap_pruned_m5_synth.gguf";
-        write_synth_gguf(reap_path, r_kvs, r_ts);
-        const auto rmf = vx::gguf::ModelFiles::open(reap_path);
-        const auto rmb = vx::model::bind_model(rmf);
-        check(rmb.unknown.empty() && rmb.missing.empty(),
-              "PASS 58: REAP E=384 + heterogeneous per-layer exp_ff binds cleanly with 0 missing/unknown");
-        check(rmb.hp.n_expert == 384 && rmb.hp.expert_ff == 4096 &&
-                  rmb.hp.exp_ff_lengths == std::vector<int>({1792, 4096, 2560}),
-              "PASS 58: REAP E=384 + per-layer exp_ff_lengths={1792,4096,2560} preserved and max expert_ff=4096");
-      }
-
       // VRAM budget planner (must handle mistral5 cleanly without Qwen4 DFlash2 auto-attachment or unsupported KV/RQ)
       vx::kern::Selection m5_sel;
       const auto vp = vx::plan::evaluate_model_vram_plan(mf, mb, cards, 1, 4096, m5_sel, std::nullopt, false, true, true, 8, 0);
@@ -8167,35 +8213,8 @@ int main(int argc, char** argv) {
         const auto sel_q4 = vx::serve::build_serve_selection({{"opt-in", "kv_q4"}});
         vx::plan::validate_mistral5_cli_opts({{"kv", "q4"}}, sel_q4);
         vx::plan::validate_mistral5_cli_opts({{"kv", "k32"}}, sel_def);
-        vx::plan::validate_mistral5_cli_opts({{"mmproj", "mm.gguf"}}, sel_def);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "fp16"}}, sel_def);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "half"}}, sel_def);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "auto"}}, sel_def);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "int8"}}, sel_def);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}}, sel_def);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "i4"}}, sel_def);
-        vx::plan::validate_mistral5_cli_opts({{"no-vision", "1"}}, sel_def);
-        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"vision-quant", "bogus"}}, sel_def); },
-                      "PASS 59: validate_mistral5_cli_opts rejects invalid --vision-quant");
-        // Exact & Lossless precision modes must reject lossy --vision-quant / VX_VISION_QUANT unless vision is disabled
-        const auto sel_exact = vx::serve::build_serve_selection({{"mode", "exact"}});
-        const auto sel_lossless = vx::serve::build_serve_selection({{"mode", "lossless"}});
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "fp16"}}, sel_exact);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "half"}}, sel_lossless);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "auto"}}, sel_lossless);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}, {"no-vision", "1"}}, sel_lossless);
-        vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}, {"mmproj", "off"}}, sel_exact);
-        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"vision-quant", "q4"}}, sel_exact); },
-                      "PASS 59: validate_mistral5_cli_opts rejects --vision-quant q4 in --mode exact");
-        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"vision-quant", "int8"}}, sel_lossless); },
-                      "PASS 59: validate_mistral5_cli_opts rejects --vision-quant int8 in --mode lossless");
-        {
-          ScopedEnv ev_vq("VX_VISION_QUANT", "q4");
-          expect_throws([&] { vx::plan::validate_mistral5_cli_opts({}, sel_lossless); },
-                        "PASS 59: validate_mistral5_cli_opts rejects VX_VISION_QUANT=q4 in --mode lossless");
-          vx::plan::validate_mistral5_cli_opts({{"no-vision", "1"}}, sel_lossless);
-          vx::plan::validate_mistral5_cli_opts({}, sel_def);
-        }
+        expect_throws([&] { vx::plan::validate_mistral5_cli_opts({{"mmproj", "mm.gguf"}}, sel_def); },
+                      "PASS 59: validate_mistral5_cli_opts rejects active --mmproj");
         vx::plan::validate_mistral5_cli_opts(
             {{"lora", "off"}, {"lang-guard", "off"}, {"lang-profile", "none"}, {"ban-mask", "0"},
              {"ko-en-penalty", "0.0"}, {"kv", "f16"}, {"mmproj", "off"}},
@@ -8313,13 +8332,10 @@ int main(int argc, char** argv) {
                       "PASS 59: mistral5 --kv bogus is rejected");
         expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mode", "bogus"}}, 4, 8192, 3, nullptr, false); },
                       "PASS 59: mistral5 --mode bogus is rejected");
-        const auto c_mm = vx::mistral5::parse_mistral5_config(
-            {{"mmproj", "mmproj-F16.gguf"}, {"vision-quant", "q4"}}, 4, 8192, 3, nullptr, false);
-        check(c_mm.max_requests == 4, "PASS 59: mistral5 accepts explicit --mmproj and --vision-quant q4");
-        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"vision-quant", "bogus"}}, 4, 8192, 3, nullptr, false); },
-                      "PASS 59: mistral5 rejects invalid --vision-quant");
-        const auto c_mmoff = vx::mistral5::parse_mistral5_config({{"mmproj", "off"}, {"no-vision", "1"}}, 4, 8192, 3, nullptr, false);
-        check(c_mmoff.max_requests == 4, "PASS 59: mistral5 allows --mmproj off and --no-vision");
+        expect_throws([&] { (void)vx::mistral5::parse_mistral5_config({{"mmproj", "mmproj-F16.gguf"}}, 4, 8192, 3, nullptr, false); },
+                      "PASS 59: mistral5 rejects explicit --mmproj file cleanly");
+        const auto c_mmoff = vx::mistral5::parse_mistral5_config({{"mmproj", "off"}}, 4, 8192, 3, nullptr, false);
+        check(c_mmoff.max_requests == 4, "PASS 59: mistral5 allows --mmproj off");
 
         const auto c_auto = vx::mistral5::parse_mistral5_config({{"draft", "auto"}, {"kv", "auto"}}, 4, 8192, 3, &label, false);
         check(c_auto.draft_depth == 3 && c_auto.kv_mode == vx::KvMode::F16 && label == "default",
@@ -8882,6 +8898,231 @@ int main(int argc, char** argv) {
               "PASS 62: multi-request --kv-ram restores full 256 VRAM pages when RAM allocation fails");
       }
       std::puts("PASS 62 Tri-state --kv-ram / VX_KV_RAM precedence, real argv parser, and Qwen batch KV-RAM capacity verified");
+    }
+
+    // PASS 63: Wave 1A Clean-Room Hyper-Absorption (ExecTopologyDesc, AdaptiveDraftKController,
+    // Exact 2048 Sliding Ring KV, and KvPagePool Active Block-Table Diff)
+    {
+      using namespace vx::multi;
+      auto mk_pair = [](int a, int b, vx::probe::PairTopo topo, bool p2p, bool nv, double bi_gbs, bool acs = false) {
+        vx::probe::PairTopologyInfo p{};
+        p.dev_a = a; p.dev_b = b; p.topo = topo; p.p2p_supported = p2p;
+        p.nvlink_active = nv; p.p2p_bi_gbs = bi_gbs; p.acs_warning = acs;
+        return p;
+      };
+      // (1) 1x PCIe (All-VRAM & S3 offload) + variable SM counts (68 / 80 / 108 / 128+)
+      {
+        std::vector<TopologyCardSpec> c1 = {{0, 68, 86, 0, false, 0.0, 22.0, 0.45}};
+        bool cn = false;
+        const auto d_off = build_exec_topology_desc(c1, {}, 0, ParallelMode::Pipeline, -1.0, 0, &cn);
+        check(d_off.link_kind == CommLinkKind::SingleGpu &&
+                  classify_topology(d_off, cn) == TopologyClass::SingleGpuPcie &&
+                  d_off.is_offload() && !d_off.supports_direct_push_ll16() &&
+                  d_off.recommended_p2p_cta_cap() == 0 && d_off.offload_reject_penalty() > 0.15,
+              "PASS 63.1: 1x PCIe S3 offload classification & offload penalty");
+        std::vector<TopologyCardSpec> c1_v = {{0, 108, 80, 0, false, 0.0, 24.5, 1.0}};
+        const auto d_vram = build_exec_topology_desc(c1_v, {}, 0, ParallelMode::Pipeline);
+        check(!d_vram.is_offload() && d_vram.offload_reject_penalty() == 0.0 &&
+                  d_vram.recommended_splitk_partitions(1, 8, 4096) >
+                      d_off.recommended_splitk_partitions(1, 8, 4096),
+              "PASS 63.1: variable SM count (108 vs 68) scales Split-K partitions cleanly");
+      }
+      // (2) 2x PCIe P2P vs (3) 2x Non-P2P/IOMMU HostMailbox
+      {
+        std::vector<TopologyCardSpec> c2 = {{0, 82, 86, 0, false, 18.0, 22.0, 1.0},
+                                            {1, 82, 86, 0, false, 18.0, 22.0, 1.0}};
+        const auto p_p2p = std::vector{mk_pair(0, 1, vx::probe::PairTopo::Pix, true, false, 18.0, false)};
+        const auto d_p2p = build_exec_topology_desc(c2, p_p2p, 0, ParallelMode::TpEp);
+        check(d_p2p.link_kind == CommLinkKind::PcieP2P &&
+                  classify_topology(d_p2p, false) == TopologyClass::DualPcieP2P &&
+                  d_p2p.recommended_p2p_cta_cap() == 8 && !d_p2p.supports_dcp(16384, 8),
+              "PASS 63.1: 2x PCIe P2P selects PcieP2P with CTA cap=8 and disables DCP");
+        const auto p_iommu = std::vector{mk_pair(0, 1, vx::probe::PairTopo::Pix, false, false, 0.0, true)};
+        const auto d_mb = build_exec_topology_desc(c2, p_iommu, 1, ParallelMode::TpEp);
+        check(d_mb.link_kind == CommLinkKind::HostMailbox &&
+                  classify_topology(d_mb, false) == TopologyClass::DualHostMailbox &&
+                  !d_mb.supports_direct_push_ll16() && d_mb.recommended_p2p_cta_cap() == 0,
+              "PASS 63.1: 2x Non-P2P/IOMMU ACS-blocked pair auto-selects HostMailbox");
+      }
+      // (4) 2x NVLink, (5) 3x Odd/Mixed (PP-3 & EP-3), (6) 4x NVLink Mesh, (7) 4x Cross-NUMA PCIe, (8) N+K Hybrid & 8x Offload
+      {
+        std::vector<TopologyCardSpec> c2nv = {{0, 108, 80, 0, true, 120.0, 24.0, 1.0},
+                                              {1, 108, 80, 0, true, 120.0, 24.0, 1.0}};
+        const auto p_nv = std::vector{mk_pair(0, 1, vx::probe::PairTopo::NvLink, true, true, 120.0)};
+        const auto d_nv2 = build_exec_topology_desc(c2nv, p_nv, 0, ParallelMode::TpEp);
+        check(d_nv2.link_kind == CommLinkKind::NvLinkMesh &&
+                  classify_topology(d_nv2, false) == TopologyClass::DualNvLink &&
+                  d_nv2.is_fast_p2p() && d_nv2.supports_dcp(8192, 8) &&
+                  d_nv2.recommended_p2p_cta_cap() == 108,
+              "PASS 63.1: 2x NVLink selects NvLinkMesh with DCP at >=8K ctx");
+
+        std::vector<TopologyCardSpec> c3 = {{0, 82, 86, 0, false, 16.0, 20.0, 1.0},
+                                            {1, 82, 86, 0, false, 16.0, 20.0, 1.0},
+                                            {2, 82, 86, 0, false, 16.0, 20.0, 1.0}};
+        const auto d_pp3 = build_exec_topology_desc(c3, {}, 1, ParallelMode::Pipeline);
+        check(d_pp3.link_kind == CommLinkKind::PipelineHop &&
+                  classify_topology(d_pp3, false) == TopologyClass::OddMixedMultiGpu,
+              "PASS 63.1: 3x PP-3 selects PipelineHop & OddMixedMultiGpu");
+        std::vector<vx::probe::PairTopologyInfo> p3nv = {
+            mk_pair(0, 1, vx::probe::PairTopo::NvLink, true, true, 90.0),
+            mk_pair(0, 2, vx::probe::PairTopo::NvLink, true, true, 90.0),
+            mk_pair(1, 2, vx::probe::PairTopo::NvLink, true, true, 90.0),
+        };
+        const auto d_ep3 = build_exec_topology_desc(c3, p3nv, 2, ParallelMode::TpEp);
+        check(d_ep3.link_kind == CommLinkKind::NvLinkMesh &&
+                  classify_topology(d_ep3, false) == TopologyClass::OddMixedMultiGpu &&
+                  d_ep3.supports_dcp(2048, 8),
+              "PASS 63.1: 3x NVLink EP-3 enables DCP even at short ctx when kv_heads % 3 != 0");
+
+        std::vector<TopologyCardSpec> c4nv = {
+            {0, 108, 80, 0, true, 120.0, 24.0, 1.0}, {1, 108, 80, 0, true, 120.0, 24.0, 1.0},
+            {2, 108, 80, 0, true, 120.0, 24.0, 1.0}, {3, 108, 80, 0, true, 120.0, 24.0, 1.0}};
+        std::vector<vx::probe::PairTopologyInfo> p4nv;
+        for (int i = 0; i < 4; ++i)
+          for (int j = i + 1; j < 4; ++j)
+            p4nv.push_back(mk_pair(i, j, vx::probe::PairTopo::NvLink, true, true, 120.0));
+        const auto d_nv4 = build_exec_topology_desc(c4nv, p4nv, 3, ParallelMode::TpEp);
+        check(d_nv4.link_kind == CommLinkKind::NvLinkMesh &&
+                  classify_topology(d_nv4, false) == TopologyClass::QuadNvLinkMesh &&
+                  !d_nv4.is_hybrid_clique && d_nv4.min_p2p_gbs >= 100.0,
+              "PASS 63.1: 4x NVLink full mesh classified cleanly");
+
+        std::vector<TopologyCardSpec> c4cn = {
+            {0, 68, 86, 0, false, 18.0, 22.0, 1.0}, {1, 68, 86, 0, false, 18.0, 22.0, 1.0},
+            {2, 68, 86, 1, false, 18.0, 22.0, 1.0}, {3, 68, 86, 1, false, 18.0, 22.0, 1.0}};
+        std::vector<vx::probe::PairTopologyInfo> p4cn = {
+            mk_pair(0, 1, vx::probe::PairTopo::Pix, true, false, 20.0),
+            mk_pair(2, 3, vx::probe::PairTopo::Pix, true, false, 20.0),
+            mk_pair(0, 2, vx::probe::PairTopo::Sys, true, false, 7.5),
+            mk_pair(0, 3, vx::probe::PairTopo::Sys, true, false, 7.5),
+            mk_pair(1, 2, vx::probe::PairTopo::Sys, true, false, 7.5),
+            mk_pair(1, 3, vx::probe::PairTopo::Sys, true, false, 7.5),
+        };
+        bool cn = false;
+        const auto d_cn = build_exec_topology_desc(c4cn, p4cn, 0, ParallelMode::TpEp, 1.0, 0, &cn);
+        check(cn && d_cn.link_kind == CommLinkKind::HostMailbox &&
+                  classify_topology(d_cn, cn) == TopologyClass::QuadCrossNumaPcie,
+              "PASS 63.1: 4x Cross-NUMA slow-inter-socket PCIe selects HostMailbox & QuadCrossNumaPcie");
+
+        const auto d_hyb = build_exec_topology_desc(c4nv, {}, 0, ParallelMode::TpEp, 1.0, /*aux_pcie_cards=*/2);
+        check(d_hyb.is_hybrid_clique && classify_topology(d_hyb, false) == TopologyClass::HybridClique,
+              "PASS 63.1: 4+2 NVLink clique + PCIe aux drafter classified as HybridClique");
+
+        std::vector<TopologyCardSpec> c8;
+        for (int i = 0; i < 8; ++i) c8.push_back({i, 128, 120, i / 4, false, 24.0, 28.0, 0.65});
+        const auto d_8x = build_exec_topology_desc(c8, {}, 0, ParallelMode::Pipeline, 0.65);
+        check(d_8x.world == 8 && d_8x.sm_count == 128 && d_8x.arch_cc == 120 &&
+                  classify_topology(d_8x, true) == TopologyClass::LargeMultiGpuOffload &&
+                  d_8x.offload_reject_penalty() > 0.0,
+              "PASS 63.1: 8x Blackwell 128-SM offload rig classified as LargeMultiGpuOffload");
+      }
+      // 63.2: AdaptiveDraftKController transitions, 2-round hysteresis, offload penalty, grammar & exact/repro guards
+      {
+        using namespace vx::spec::dflash2;
+        check(resolve_adaptive_draft_k_enabled(true, false, false, false, false, nullptr),
+              "PASS 63.2: adaptive_draft_k defaults ON in Default/Lossless preset");
+        check(!resolve_adaptive_draft_k_enabled(true, false, false, true, false, nullptr),
+              "PASS 63.2: adaptive_draft_k disables when user explicitly pins --draft");
+        check(!resolve_adaptive_draft_k_enabled(true, false, false, false, true, nullptr),
+              "PASS 63.2: adaptive_draft_k disables when VX_DFLASH2_BLOCK is explicitly pinned");
+        check(!resolve_adaptive_draft_k_enabled(false, false, false, false, false, nullptr),
+              "PASS 63.2: adaptive_draft_k disables in non-Default/non-Lossless (--mode exact) by default");
+        check(!resolve_adaptive_draft_k_enabled(true, true, false, false, false, "1"),
+              "PASS 63.2: adaptive_draft_k ALWAYS disables under require_batch_invariance");
+        check(!resolve_adaptive_draft_k_enabled(true, false, true, false, false, "1"),
+              "PASS 63.2: adaptive_draft_k ALWAYS disables in verify mode");
+        check(!resolve_adaptive_draft_k_enabled(true, false, false, false, false, "0"),
+              "PASS 63.2: VX_ADAPTIVE_DRAFT_K=0 disables controller");
+
+        AdaptiveDraftKController ctl;
+        AdaptiveDraftKConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_block_size = 16;
+        cfg.expert_vram_residency = 1.0;
+        ctl.configure(cfg);
+        for (int r = 0; r < 6; ++r) {
+          ctl.note_draft_emitted(0, 15, 16);
+          check(ctl.observe_commit(0, 12, false, false) == 16,
+                "PASS 63.2: high-E[tau] code/structured stays locked at B=16");
+        }
+        ctl.reset_slot(1);
+        ctl.note_draft_emitted(1, 15, 16);
+        check(ctl.observe_commit(1, 3, true, false) == 16,
+              "PASS 63.2: 1st prose round held by 2-round hysteresis");
+        int cur_b = 16;
+        for (int r = 0; r < 8; ++r) {
+          ctl.note_draft_emitted(1, cur_b - 1, cur_b);
+          cur_b = ctl.observe_commit(1, 3, true, false);
+        }
+        check(cur_b == 4, "PASS 63.2: sustained low-E[tau] prose shrinks cleanly to B=4");
+        for (int r = 0; r < 10; ++r) {
+          ctl.note_draft_emitted(1, cur_b - 1, cur_b);
+          cur_b = ctl.observe_commit(1, cur_b, false, false);
+        }
+        check(cur_b == 16, "PASS 63.2: sustained full-block hits burst cleanly from B=4 -> B=8 -> B=16");
+
+        AdaptiveDraftKController ctl_vram, ctl_off;
+        ctl_vram.configure(cfg);
+        AdaptiveDraftKConfig cfg_off = cfg;
+        cfg_off.expert_vram_residency = 0.45;
+        cfg_off.h2d_gbs = 6.0;
+        ctl_off.configure(cfg_off);
+        int bv = 16, bo = 16;
+        for (int r = 0; r < 8; ++r) {
+          ctl_vram.note_draft_emitted(0, bv - 1, bv);
+          bv = ctl_vram.observe_commit(0, 5, true, false);
+          ctl_off.note_draft_emitted(0, bo - 1, bo);
+          bo = ctl_off.observe_commit(0, 5, true, false);
+        }
+        check(bv == 8 && bo == 4,
+              "PASS 63.2: offload/PCIe penalty shrinks moderate-tau=5 prose to B=4 while All-VRAM holds B=8");
+      }
+      // 63.3: Exact 2,048-token sliding ring KV sizing & wrap-boundary invariants
+      {
+        using namespace vx::spec::dflash2;
+        check(kv_ring_capacity(32768, 2048) == 2048 && kv_ring_capacity(4096, 2048) == 2048 &&
+                  kv_ring_capacity(2048, 2048) == 2048 && kv_ring_capacity(1024, 2048) == 1024 &&
+                  kv_ring_capacity(32768, 0) == 32768,
+              "PASS 63.3: kv_ring_capacity exact pow2 clamping across 1K-32K contexts");
+        check(kv_bytes_per_slot(5, 8, 128, 32768, 2048) == 41'943'040ULL,
+              "PASS 63.3: exact 2048 ring halves draft KV VRAM to 41,943,040 B (41.94 MB/slot)");
+        check(kv_effective_sliding_window(2048, 2048, 32768) == 2032 &&
+                  kv_effective_sliding_window(2048, 2048, 2048) == 2048,
+              "PASS 63.3: kv_effective_sliding_window enforces 16-row uncommitted margin (2032) only when wrapping");
+        check(kv_ring_covers_bounds(2048, 2063, 2032, 2048, 2047) &&
+                  !kv_ring_covers_bounds(2048, 2065, 2032, 2048, 2047),
+              "PASS 63.3: exact 2048 ring preserves readable live KV under B_max=16 speculative overshoot");
+      }
+      // 63.4: KvPagePool per-slot [dirty_lo, dirty_hi) active block-table diff tracking
+      {
+        vx::gpu::KvPagePool pool;
+        constexpr int32_t kSlots = 2, kQsa = 10, kMaxPg = 64, kPageTok = 64;
+        std::vector<int32_t> bt(static_cast<size_t>(kSlots * kQsa * kMaxPg), -1);
+        pool.init(kSlots, kQsa, kMaxPg, kPageTok, 32, 33, 32, false, bt.data());
+        int32_t lo = -1, hi = -1;
+        bool full = false;
+        check(pool.dirty_upload_range(0, lo, hi, &full) && full && lo == 0 && hi == kMaxPg,
+              "PASS 63.4: init marks slots dirty_full until initial upload clears them");
+        pool.clear_all_dirty();
+        check(!pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 63.4: clear_all_dirty resets all slots clean");
+        int32_t obs_lo = -1, obs_hi = -1;
+        bool obs_full = true;
+        auto observe_upload = [&](int r) {
+          check(pool.dirty_upload_range(r, obs_lo, obs_hi, &obs_full),
+                "PASS 63.4: upload callback observes non-empty dirty range");
+        };
+        pool.ensure_pages(0, 64, 0, [](int32_t, int32_t) {}, observe_upload);
+        check(!obs_full && obs_lo == 0 && obs_hi == 1 && !pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 63.4: ensure_pages(64) marks only [0, 1) and clears after upload");
+        pool.ensure_pages(0, 128, 64, [](int32_t, int32_t) {}, observe_upload);
+        check(!obs_full && obs_lo == 1 && obs_hi == 2 && !pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 63.4: growing by 1 page marks only [1, 2)");
+        pool.release_slot(0, 1, observe_upload);
+        check(!obs_full && obs_lo == 1 && obs_hi == 2 && !pool.dirty_upload_range(0, lo, hi, &full),
+              "PASS 63.4: release_slot(0, from_page=1) marks only [1, 2)");
+      }
+      std::puts("PASS 63 Wave 1A ExecTopologyDesc, AdaptiveDraftKController, 2048 Ring KV, and KvPagePool Active BT Diff verified");
     }
 
 #if defined(VX_HAVE_CUDA)

@@ -7,6 +7,8 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <map>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -19,6 +21,7 @@
 #include "core/error.h"
 #include "serve/chat_template.h"
 #include "serve/grammar.h"
+#include "serve/remote_image.h"
 #include "serve/tokenizer.h"
 #include "spec/lang_guard.h"
 #include "vision/image.h"
@@ -144,6 +147,73 @@ json parse_json_bounded(std::string_view s, int max_depth = 64) {
   return json::parse(s.begin(), s.end());
 }
 
+std::string dumps_json(const json& j) {
+  return j.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+}  // namespace
+
+struct StoredResponseEntry {
+  std::string id;
+  std::string model_id;
+  json response_obj;
+  json history_messages;  // OpenAI Chat messages array including assistant turn
+};
+
+class ResponseStore {
+ public:
+  static constexpr size_t kMaxEntries = 256;
+
+  void put(const std::string& id, std::string model_id, json response_obj, json history_messages) {
+    std::lock_guard lk(mu_);
+    auto it = map_.find(id);
+    if (it != map_.end()) {
+      it->second.model_id = std::move(model_id);
+      it->second.response_obj = std::move(response_obj);
+      it->second.history_messages = std::move(history_messages);
+      auto oit = std::find(order_.begin(), order_.end(), id);
+      if (oit != order_.end()) order_.erase(oit);
+      order_.push_back(id);
+      return;
+    }
+    while (map_.size() >= kMaxEntries && !order_.empty()) {
+      const std::string oldest = std::move(order_.front());
+      order_.pop_front();
+      map_.erase(oldest);
+    }
+    map_.emplace(id, StoredResponseEntry{id, std::move(model_id), std::move(response_obj), std::move(history_messages)});
+    order_.push_back(id);
+  }
+
+  std::optional<StoredResponseEntry> get(const std::string& id) const {
+    std::lock_guard lk(mu_);
+    auto it = map_.find(id);
+    if (it == map_.end()) return std::nullopt;
+    return it->second;
+  }
+
+  bool erase(const std::string& id) {
+    std::lock_guard lk(mu_);
+    auto it = map_.find(id);
+    if (it == map_.end()) return false;
+    map_.erase(it);
+    auto oit = std::find(order_.begin(), order_.end(), id);
+    if (oit != order_.end()) order_.erase(oit);
+    return true;
+  }
+
+ private:
+  mutable std::mutex mu_;
+  std::unordered_map<std::string, StoredResponseEntry> map_;
+  std::deque<std::string> order_;
+};
+
+std::shared_ptr<ResponseStore> make_response_store() {
+  return std::make_shared<ResponseStore>();
+}
+
+namespace {
+
 // Every reply body is dumped with error_handler_t::replace: invalid UTF-8 in generated text (a byte-level token
 // sequence the model left unfinished) becomes U+FFFD instead of failing the request.
 HttpReply error_reply(int status, const std::string& msg, const std::string& type = "invalid_request_error", const std::string& param = {}) {
@@ -220,9 +290,10 @@ class Router {
 
   Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs,
          bool mistral_dialect = false, bool strict_tools = false, int32_t require_tool_token_id = -1,
-         int32_t require_think_end_token_id = -1, bool gemma4_dialect = false)
+         int32_t require_think_end_token_id = -1, bool gemma4_dialect = false, bool parallel_tools = true)
       : state_(reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content)),
         tools_(tools),
+        parallel_tools_(parallel_tools),
         mistral_dialect_(mistral_dialect),
         gemma4_dialect_(gemma4_dialect),
         strip_think_leading_nl_(reasoning && gemma4_dialect),
@@ -398,6 +469,12 @@ class Router {
   }
 
   void start_tool_call(const std::string& name, const std::string& custom_id = {}) {
+    if (!parallel_tools_ && n_tools_ >= 1) {
+      suppressed_tool_ = true;
+      tool_started_ = false;
+      return;
+    }
+    suppressed_tool_ = false;
     cur_tc_idx_ = n_tools_;
     cur_tc_ = ToolCall{};
     cur_tc_.id = custom_id.empty() ? ("call_" + random_hex(24)) : custom_id;
@@ -410,7 +487,7 @@ class Router {
   }
 
   void emit_tool_arg_delta(const std::string& s) {
-    if (s.empty()) return;
+    if (s.empty() || suppressed_tool_) return;
     cur_tc_.args += s;
     if (!strict_tools_ && on_tool_arg) on_tool_arg(cur_tc_idx_, s);
   }
@@ -494,6 +571,19 @@ class Router {
   }
 
   void finish_tool_call() {
+    if (suppressed_tool_) {
+      suppressed_tool_ = false;
+      tool_started_ = false;
+      cur_tc_ = ToolCall{};
+      cur_props_ = nullptr;
+      cur_param_idx_ = 0;
+      cur_param_name_.clear();
+      cur_param_type_.clear();
+      cur_strip_leading_nl_ = false;
+      cur_param_saw_open_tc_ = false;
+      g4_raw_body_.clear();
+      return;
+    }
     if (strict_tools_) {
       bool valid_obj = false;
       try {
@@ -530,6 +620,7 @@ class Router {
       if (on_tool) on_tool(cur_tc_);
     }
     tool_started_ = false;
+    suppressed_tool_ = false;
     cur_tc_ = ToolCall{};
     cur_props_ = nullptr;
     cur_param_idx_ = 0;
@@ -544,6 +635,7 @@ class Router {
     tool_phase_ = gemma4_dialect_ ? ToolPhase::Gemma4Call
                                   : (mistral_dialect_ ? ToolPhase::MistralHeader : ToolPhase::Header);
     tool_started_ = false;
+    suppressed_tool_ = false;
     cur_tc_ = ToolCall{};
     cur_props_ = nullptr;
     cur_param_idx_ = 0;
@@ -1442,6 +1534,8 @@ class Router {
 
   State state_;
   bool tools_;
+  bool parallel_tools_ = true;
+  bool suppressed_tool_ = false;
   bool mistral_dialect_ = false;
   bool gemma4_dialect_ = false;
   bool strip_think_leading_nl_ = false;
@@ -1824,7 +1918,9 @@ struct ApiSink final : Sink {
             pub_err = "internal server error";
           }
           q->push(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
-        } else if (f != Finish::Cancel) {
+        } else if (f == Finish::Cancel) {
+          q->mark_cancelled();
+        } else {
           push_delta(chat ? json::object() : json(""), finish_reason(), drain_stream_lp());
           if (include_usage) {
             json c = chunk_base();
@@ -2223,6 +2319,19 @@ struct Api::Impl {
   bool mistral_dialect = false;
   bool gemma4_dialect = false;
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
+  mutable std::mutex resp_store_mu;
+  std::shared_ptr<ResponseStore> resp_store;
+
+  std::shared_ptr<ResponseStore> get_response_store() const {
+    std::lock_guard lk(resp_store_mu);
+    return resp_store;
+  }
+
+  void set_response_store(std::shared_ptr<ResponseStore> st) {
+    if (!st) return;
+    std::lock_guard lk(resp_store_mu);
+    resp_store = std::move(st);
+  }
 
   int32_t active_vocab() const {
     const int32_t bv = s.backend().info().n_vocab;
@@ -2240,7 +2349,12 @@ struct Api::Impl {
   }
 
   Impl(Scheduler& sc, const Tokenizer& t, const ChatTemplate* tp, std::shared_ptr<const VocabTrie> tr, const ApiConfig& cfg)
-      : s(sc), tok(t), tmpl(tp), trie(std::move(tr)), c(cfg) {
+      : s(sc),
+        tok(t),
+        tmpl(tp),
+        trie(std::move(tr)),
+        c(cfg),
+        resp_store(cfg.response_store ? cfg.response_store : std::make_shared<ResponseStore>()) {
     const int32_t nv = active_vocab();
     auto find_active = [&](std::string_view sv) -> int32_t {
       const int32_t tid = tok.find(sv);
@@ -3208,10 +3322,23 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
                              "invalid_request_error", "messages");
             }
             std::vector<uint8_t> raw_bytes;
-            try {
-              raw_bytes = vision::decode_image_source(url, c.remote_images);
-            } catch (const std::exception& e) {
-              throw ApiError(400, e.what(), "invalid_request_error", "messages");
+            const bool is_http_url =
+                (url.size() >= 7 &&
+                 (url.compare(0, 7, "http://") == 0 || (url.size() >= 8 && url.compare(0, 8, "https://") == 0)));
+            if (is_http_url && !c.remote_images.allow_private) {
+              std::string rerr;
+              int rstatus = 400;
+              if (!fetch_remote_image_ssrf_safe(url, kDefaultMaxRemoteImageBytes, raw_bytes, rerr, &rstatus,
+                                                c.remote_images.enabled)) {
+                throw ApiError(rstatus, rerr.empty() ? "remote image fetch failed" : rerr,
+                               rstatus >= 500 ? "server_error" : "invalid_request_error", "messages");
+              }
+            } else {
+              try {
+                raw_bytes = vision::decode_image_source(url, c.remote_images);
+              } catch (const std::exception& e) {
+                throw ApiError(400, e.what(), "invalid_request_error", "messages");
+              }
             }
             const size_t img_idx = raw_images.size();
             raw_images.push_back(std::move(raw_bytes));
@@ -3752,7 +3879,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const std::string cmpl_id = "chatcmpl-" + random_hex(8);
     if (n_choices == 1) {
       Router router(reasoning, allow_think_open, tools_active, std::move(stops), tools, mistral_dialect,
-                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect);
+                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools);
       auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                             cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs));
       return submit(std::move(g), sink, stream, is_closed);
@@ -3777,7 +3904,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       gk.seed = base_seed + static_cast<uint64_t>(k);
       gk.sampler.seed = gk.seed;
       Router router(reasoning, allow_think_open, tools_active, stops, tools, mistral_dialect,
-                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect);
+                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools);
       auto sk = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                           cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
                                           std::string(), k, ms, nullptr, k == 0);
@@ -3977,6 +4104,749 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     }
     return submit_batch(std::move(reqs), std::move(sinks), stream, is_closed);
   }
+
+  ResponsesResult responses(const std::string& body, const std::function<bool()>& is_closed) {
+    if (is_closed && is_closed()) {
+      return ResponsesResult{error_reply(499, "client closed request"), nullptr, nullptr, 0};
+    }
+    json j;
+    try {
+      j = parse_json_bounded(body);
+    } catch (const std::exception& e) {
+      throw ApiError(400, std::string("invalid JSON body: ") + e.what());
+    }
+    if (!j.is_object()) throw ApiError(400, "request body must be a JSON object");
+    if (!j.contains("input") || j["input"].is_null())
+      throw ApiError(400, "input is required", "invalid_request_error", "input");
+
+    // P1-8: Validate requested model against active runtime (reject unknown models with 404)
+    // and ALWAYS record the actual runtime `c.model_id` in both streaming and non-streaming Responses!
+    if (j.contains("model") && !j["model"].is_null()) {
+      if (!j["model"].is_string()) {
+        throw ApiError(400, "model must be a string", "invalid_request_error", "model");
+      }
+      const std::string want_model = j["model"].get<std::string>();
+      if (!want_model.empty() && want_model != c.model_id) {
+        throw ApiError(404, std::format("model '{}' not found (active model is '{}')", want_model, c.model_id),
+                       "invalid_request_error", "model");
+      }
+    }
+    const std::string active_model = c.model_id;
+    const auto active_store = get_response_store();
+    const bool stream = bool_field(j, "stream", false);
+    const bool store_resp = bool_field(j, "store", true);
+    json metadata = (j.contains("metadata") && j["metadata"].is_object()) ? j["metadata"] : json::object();
+
+    std::string prev_id;
+    std::optional<StoredResponseEntry> prev_entry;
+    if (j.contains("previous_response_id") && !j["previous_response_id"].is_null()) {
+      if (!j["previous_response_id"].is_string()) {
+        throw ApiError(400, "previous_response_id must be a string", "invalid_request_error", "previous_response_id");
+      }
+      prev_id = j["previous_response_id"].get<std::string>();
+      if (!prev_id.empty()) {
+        prev_entry = active_store ? active_store->get(prev_id) : std::nullopt;
+        if (!prev_entry.has_value()) {
+          throw ApiError(400, "previous_response_id '" + prev_id + "' not found", "invalid_request_error", "previous_response_id");
+        }
+        if (!prev_entry->model_id.empty() && prev_entry->model_id != active_model) {
+          throw ApiError(400,
+                         std::format("previous_response_id '{}' belongs to model '{}', not active model '{}'",
+                                     prev_id, prev_entry->model_id, active_model),
+                         "invalid_request_error", "previous_response_id");
+        }
+      }
+    }
+
+    json msgs = json::array();
+    std::string new_inst;
+    if (j.contains("instructions") && !j["instructions"].is_null()) {
+      if (!j["instructions"].is_string())
+        throw ApiError(400, "instructions must be a string", "invalid_request_error", "instructions");
+      new_inst = j["instructions"].get<std::string>();
+      if (!new_inst.empty()) msgs.push_back({{"role", "system"}, {"content", new_inst}});
+    }
+    if (prev_entry.has_value() && prev_entry->history_messages.is_array()) {
+      bool skipped_prev_sys = false;
+      for (const auto& pm : prev_entry->history_messages) {
+        if (!new_inst.empty() && !skipped_prev_sys && pm.is_object() && pm.value("role", "") == "system") {
+          skipped_prev_sys = true;
+          continue;
+        }
+        msgs.push_back(pm);
+      }
+    }
+
+    auto translate_content_parts = [](const json& content) -> json {
+      if (content.is_string()) return content;
+      if (content.is_null()) return json("");
+      if (!content.is_array()) throw ApiError(400, "message content must be a string or array", "invalid_request_error", "input");
+      json parts = json::array();
+      for (const auto& p : content) {
+        if (!p.is_object()) throw ApiError(400, "content item must be an object", "invalid_request_error", "input");
+        const std::string pt = p.value("type", "");
+        if (pt == "input_text" || pt == "output_text" || pt == "text") {
+          if (!p.contains("text") || !p["text"].is_string())
+            throw ApiError(400, "text content item must have string field 'text'", "invalid_request_error", "input");
+          parts.push_back({{"type", "text"}, {"text", p["text"]}});
+        } else if (pt == "input_image" || pt == "image_url") {
+          if (!p.contains("image_url"))
+            throw ApiError(400, "input_image item must contain image_url", "invalid_request_error", "input");
+          if (p["image_url"].is_string()) {
+            parts.push_back({{"type", "image_url"}, {"image_url", {{"url", p["image_url"]}}}});
+          } else if (p["image_url"].is_object()) {
+            parts.push_back({{"type", "image_url"}, {"image_url", p["image_url"]}});
+          } else {
+            throw ApiError(400, "input_image.image_url must be a string or object", "invalid_request_error", "input");
+          }
+        } else {
+          throw ApiError(400, "unsupported Responses content part type '" + pt + "'", "invalid_request_error", "input");
+        }
+      }
+      return parts;
+    };
+
+    const json& inp = j["input"];
+    if (inp.is_string()) {
+      msgs.push_back({{"role", "user"}, {"content", inp}});
+    } else if (inp.is_array()) {
+      if (inp.empty()) throw ApiError(400, "input array must not be empty", "invalid_request_error", "input");
+      auto extract_reasoning_text = [](const json& ritem) -> std::string {
+        std::string acc;
+        auto append_part = [&](const std::string& t) {
+          if (t.empty()) return;
+          if (!acc.empty()) acc += "\n";
+          acc += t;
+        };
+        auto scan_field = [&](const char* key) {
+          if (!ritem.contains(key) || ritem[key].is_null()) return;
+          const json& fv = ritem[key];
+          if (fv.is_string()) {
+            append_part(fv.get<std::string>());
+            return;
+          }
+          if (!fv.is_array()) {
+            throw ApiError(400, std::string("reasoning item '") + key + "' must be a string or array",
+                           "invalid_request_error", "input");
+          }
+          for (const auto& seg : fv) {
+            if (seg.is_string()) {
+              append_part(seg.get<std::string>());
+            } else if (seg.is_object()) {
+              if (seg.contains("text") && seg["text"].is_string()) {
+                append_part(seg["text"].get<std::string>());
+              }
+            } else {
+              throw ApiError(400, std::string("reasoning item '") + key + "' entries must be objects or strings",
+                             "invalid_request_error", "input");
+            }
+          }
+        };
+        scan_field("summary");
+        if (acc.empty()) scan_field("content");
+        if (acc.empty() && ritem.contains("text") && ritem["text"].is_string()) {
+          append_part(ritem["text"].get<std::string>());
+        }
+        return acc;
+      };
+      std::string pending_reasoning;
+      bool last_was_assistant_turn = false;
+      for (const auto& item : inp) {
+        if (!item.is_object()) throw ApiError(400, "each input item must be an object", "invalid_request_error", "input");
+        const std::string itype = item.value("type", "");
+        if (itype == "reasoning") {
+          const std::string rtxt = extract_reasoning_text(item);
+          if (!rtxt.empty()) {
+            if (!pending_reasoning.empty()) pending_reasoning += "\n";
+            pending_reasoning += rtxt;
+          }
+          last_was_assistant_turn = false;
+        } else if (itype == "function_call") {
+          const std::string cid = item.value("call_id", item.value("id", "call_" + random_hex(8)));
+          const std::string name = item.value("name", "");
+          const std::string args = item.contains("arguments") && item["arguments"].is_string()
+                                       ? item["arguments"].get<std::string>()
+                                       : dumps_json(item.contains("arguments") ? item["arguments"] : json::object());
+          if (name.empty()) throw ApiError(400, "function_call item requires non-empty name", "invalid_request_error", "input");
+          json tc_obj = {{"id", cid}, {"type", "function"}, {"function", {{"name", name}, {"arguments", args}}}};
+          if (last_was_assistant_turn && pending_reasoning.empty() && !msgs.empty() &&
+              msgs.back().value("role", "") == "assistant") {
+            if (!msgs.back().contains("tool_calls") || !msgs.back()["tool_calls"].is_array()) {
+              msgs.back()["tool_calls"] = json::array();
+            }
+            msgs.back()["tool_calls"].push_back(std::move(tc_obj));
+          } else {
+            json amsg = {{"role", "assistant"}, {"content", ""}, {"tool_calls", json::array({std::move(tc_obj)})}};
+            if (!pending_reasoning.empty()) {
+              amsg["reasoning_content"] = std::move(pending_reasoning);
+              pending_reasoning.clear();
+            }
+            msgs.push_back(std::move(amsg));
+            last_was_assistant_turn = true;
+          }
+        } else if (itype == "function_call_output") {
+          pending_reasoning.clear();
+          last_was_assistant_turn = false;
+          const std::string cid = item.value("call_id", "");
+          if (cid.empty()) throw ApiError(400, "function_call_output item requires call_id", "invalid_request_error", "input");
+          std::string out_s;
+          if (item.contains("output")) {
+            out_s = item["output"].is_string() ? item["output"].get<std::string>() : dumps_json(item["output"]);
+          }
+          msgs.push_back({{"role", "tool"}, {"tool_call_id", cid}, {"content", out_s}});
+        } else if (itype.empty() || itype == "message") {
+          const std::string role = item.value("role", "user");
+          json content = item.contains("content") ? translate_content_parts(item["content"]) : json("");
+          if (role == "assistant") {
+            json amsg = {{"role", role}, {"content", std::move(content)}};
+            if (!pending_reasoning.empty()) {
+              amsg["reasoning_content"] = std::move(pending_reasoning);
+              pending_reasoning.clear();
+            }
+            msgs.push_back(std::move(amsg));
+            last_was_assistant_turn = true;
+          } else {
+            if (!pending_reasoning.empty()) {
+              msgs.push_back({{"role", "assistant"}, {"content", ""}, {"reasoning_content", std::move(pending_reasoning)}});
+              pending_reasoning.clear();
+            }
+            msgs.push_back({{"role", role}, {"content", std::move(content)}});
+            last_was_assistant_turn = false;
+          }
+        } else {
+          throw ApiError(400, "unsupported Responses input item type '" + itype + "'", "invalid_request_error", "input");
+        }
+      }
+      if (!pending_reasoning.empty()) {
+        msgs.push_back({{"role", "assistant"}, {"content", ""}, {"reasoning_content", std::move(pending_reasoning)}});
+      }
+    } else {
+      throw ApiError(400, "input must be a string or an array of items", "invalid_request_error", "input");
+    }
+
+    json history_base = msgs;
+    json cb = {{"model", active_model}, {"messages", std::move(msgs)}, {"stream", stream}};
+    if (stream) cb["stream_options"] = {{"include_usage", true}};
+    if (j.contains("max_output_tokens") && !j["max_output_tokens"].is_null()) cb["max_tokens"] = j["max_output_tokens"];
+    for (const char* k : {"temperature", "top_p", "parallel_tool_calls", "seed", "stop"}) {
+      if (j.contains(k) && !j[k].is_null()) cb[k] = j[k];
+    }
+    if (j.contains("reasoning") && !j["reasoning"].is_null()) {
+      if (!j["reasoning"].is_object()) throw ApiError(400, "reasoning must be an object", "invalid_request_error", "reasoning");
+      if (j["reasoning"].contains("effort") && !j["reasoning"]["effort"].is_null()) {
+        cb["reasoning_effort"] = j["reasoning"]["effort"];
+      }
+    }
+    if (j.contains("tools") && !j["tools"].is_null()) {
+      if (!j["tools"].is_array()) throw ApiError(400, "tools must be an array", "invalid_request_error", "tools");
+      json otools = json::array();
+      for (const auto& t : j["tools"]) {
+        if (!t.is_object()) throw ApiError(400, "each tool must be an object", "invalid_request_error", "tools");
+        if (t.contains("function") && t["function"].is_object()) {
+          otools.push_back(t);
+        } else {
+          const std::string tt = t.value("type", "");
+          if (tt != "function") throw ApiError(400, "only type == \"function\" tools are supported", "invalid_request_error", "tools");
+          json fn = json::object();
+          if (t.contains("name")) fn["name"] = t["name"];
+          if (t.contains("description")) fn["description"] = t["description"];
+          if (t.contains("parameters")) fn["parameters"] = t["parameters"];
+          if (t.contains("strict")) fn["strict"] = t["strict"];
+          otools.push_back({{"type", "function"}, {"function", std::move(fn)}});
+        }
+      }
+      if (!otools.empty()) cb["tools"] = std::move(otools);
+    }
+    if (j.contains("tool_choice") && !j["tool_choice"].is_null()) {
+      const json& tc = j["tool_choice"];
+      if (tc.is_string()) {
+        cb["tool_choice"] = tc;
+      } else if (tc.is_object()) {
+        if (tc.contains("function") && tc["function"].is_object()) {
+          cb["tool_choice"] = tc;
+        } else if (tc.value("type", "") == "function" && tc.contains("name") && tc["name"].is_string()) {
+          cb["tool_choice"] = {{"type", "function"}, {"function", {{"name", tc["name"]}}}};
+        } else {
+          throw ApiError(400, "tool_choice must be auto, none, required, or a function selector", "invalid_request_error", "tool_choice");
+        }
+      } else {
+        throw ApiError(400, "tool_choice must be a string or object", "invalid_request_error", "tool_choice");
+      }
+    }
+    if (j.contains("text") && !j["text"].is_null()) {
+      if (!j["text"].is_object()) throw ApiError(400, "text must be an object", "invalid_request_error", "text");
+      if (j["text"].contains("format") && !j["text"]["format"].is_null()) {
+        if (!j["text"]["format"].is_object())
+          throw ApiError(400, "text.format must be an object", "invalid_request_error", "text");
+        const json& tf = j["text"]["format"];
+        const std::string ftype = tf.value("type", "text");
+        if (ftype == "text") {
+          cb["response_format"] = {{"type", "text"}};
+        } else if (ftype == "json_object") {
+          cb["response_format"] = {{"type", "json_object"}};
+        } else if (ftype == "json_schema") {
+          if (!tf.contains("schema"))
+            throw ApiError(400, "text.format json_schema requires 'schema'", "invalid_request_error", "text");
+          json js = {{"name", tf.value("name", std::string("response"))}, {"schema", tf["schema"]}};
+          if (tf.contains("strict")) js["strict"] = tf["strict"];
+          cb["response_format"] = {{"type", "json_schema"}, {"json_schema", std::move(js)}};
+        } else {
+          throw ApiError(400, "text.format.type must be text, json_object, or json_schema", "invalid_request_error", "text");
+        }
+      }
+    }
+
+    Result cr = chat(dumps_json(cb), is_closed);
+    if (!cr.stream && cr.reply.status != 200) {
+      return ResponsesResult{std::move(cr.reply), nullptr, nullptr, cr.request};
+    }
+
+    const std::string resp_id = "resp_" + random_hex(16);
+    const int64_t created_at = unix_now();
+
+    if (!stream) {
+      const json oj = parse_json_bounded(cr.reply.body);
+      json output = json::array();
+      std::string output_text;
+      std::string reasoning_text;
+      json assistant_tcs = json::array();
+      std::string status = "completed";
+      if (oj.contains("choices") && oj["choices"].is_array() && !oj["choices"].empty()) {
+        const json& ch = oj["choices"][0];
+        if (ch.value("finish_reason", "") == "length") status = "incomplete";
+        if (ch.contains("message") && ch["message"].is_object()) {
+          const json& msg = ch["message"];
+          const bool has_reasoning = msg.contains("reasoning_content") && msg["reasoning_content"].is_string() &&
+                                     !msg["reasoning_content"].get<std::string>().empty();
+          if (has_reasoning) {
+            reasoning_text = msg["reasoning_content"].get<std::string>();
+            output.push_back({{"id", "rs_" + random_hex(12)},
+                              {"type", "reasoning"},
+                              {"status", "completed"},
+                              {"summary", json::array({json{{"type", "summary_text"}, {"text", reasoning_text}}})}});
+          }
+          const bool has_tools = msg.contains("tool_calls") && msg["tool_calls"].is_array() && !msg["tool_calls"].empty();
+          if (msg.contains("content") && msg["content"].is_string()) {
+            output_text = msg["content"].get<std::string>();
+          }
+          if (!output_text.empty() || (!has_tools && !has_reasoning)) {
+            output.push_back({{"id", "msg_" + random_hex(12)},
+                              {"type", "message"},
+                              {"status", "completed"},
+                              {"role", "assistant"},
+                              {"content", json::array({json{{"type", "output_text"},
+                                                            {"text", output_text},
+                                                            {"annotations", json::array()}}})}});
+          }
+          if (has_tools) {
+            assistant_tcs = msg["tool_calls"];
+            for (const auto& tc : msg["tool_calls"]) {
+              if (!tc.is_object() || !tc.contains("function") || !tc["function"].is_object()) continue;
+              const json& fn = tc["function"];
+              output.push_back({{"id", "fc_" + random_hex(12)},
+                                {"type", "function_call"},
+                                {"status", "completed"},
+                                {"call_id", tc.value("id", "call_" + random_hex(8))},
+                                {"name", fn.value("name", "")},
+                                {"arguments", fn.value("arguments", "{}")}});
+            }
+          }
+        }
+      }
+      if (status == "incomplete" && !output.empty()) {
+        output.back()["status"] = "incomplete";
+      }
+      int64_t in_tok = 0, out_tok = 0, cached_tok = 0, reason_tok = 0;
+      if (oj.contains("usage") && oj["usage"].is_object()) {
+        const json& u = oj["usage"];
+        in_tok = u.value("prompt_tokens", int64_t{0});
+        out_tok = u.value("completion_tokens", int64_t{0});
+        if (u.contains("prompt_tokens_details") && u["prompt_tokens_details"].is_object())
+          cached_tok = u["prompt_tokens_details"].value("cached_tokens", int64_t{0});
+        if (u.contains("completion_tokens_details") && u["completion_tokens_details"].is_object())
+          reason_tok = u["completion_tokens_details"].value("reasoning_tokens", int64_t{0});
+      }
+      json resp = {{"id", resp_id},
+                   {"object", "response"},
+                   {"created_at", created_at},
+                   {"status", status},
+                   {"incomplete_details",
+                    status == "incomplete" ? json{{"reason", "max_output_tokens"}} : json(nullptr)},
+                   {"previous_response_id", prev_id.empty() ? json(nullptr) : json(prev_id)},
+                   {"model", active_model},
+                   {"output", std::move(output)},
+                   {"output_text", output_text},
+                   {"metadata", metadata},
+                   {"usage",
+                    {{"input_tokens", in_tok},
+                     {"input_tokens_details", {{"cached_tokens", cached_tok}}},
+                     {"output_tokens", out_tok},
+                     {"output_tokens_details", {{"reasoning_tokens", reason_tok}}},
+                     {"total_tokens", in_tok + out_tok}}}};
+      if (store_resp && active_store) {
+        json amsg = {{"role", "assistant"}, {"content", output_text}};
+        if (!reasoning_text.empty()) amsg["reasoning_content"] = reasoning_text;
+        if (!assistant_tcs.empty()) amsg["tool_calls"] = std::move(assistant_tcs);
+        history_base.push_back(std::move(amsg));
+        active_store->put(resp_id, active_model, resp, std::move(history_base));
+      }
+      return ResponsesResult{HttpReply{200, "application/json", dumps_json(resp)}, nullptr, nullptr, cr.request};
+    }
+
+    // Streaming Responses API SSE state machine (supports interleaved Reasoning / Text A -> Tool -> Text B
+    // with distinct per-item IDs, per-segment text buffers, exact output_index order, and response.incomplete).
+    struct RespStreamState {
+      enum class ItemKind : uint8_t { Reasoning = 0, Message = 1, FunctionCall = 2 };
+      struct OutputItem {
+        ItemKind kind = ItemKind::Message;
+        int output_index = 0;
+        std::string item_id;
+        std::string text;      // Reasoning summary or message segment text
+        std::string call_id;
+        std::string name;
+        std::string args;
+        bool closed = false;
+        std::string closed_status = "completed";
+      };
+      std::string resp_id;
+      std::string prev_id;
+      std::string model;
+      int64_t created_at = 0;
+      json metadata;
+      bool store_resp = true;
+      json history_base;
+      std::shared_ptr<ResponseStore> store;
+      std::shared_ptr<EventQueue> stream_q;
+      bool started = false;
+      bool finished = false;
+      int next_output_idx = 0;
+      int last_active_output_idx = -1;
+      int open_reasoning_pos = -1;
+      int open_message_pos = -1;
+      std::vector<OutputItem> items;
+      std::map<int, size_t> fc_pos_by_slot;
+      std::string total_reasoning_text;
+      std::string total_output_text;
+      std::string status = "completed";
+      std::string incomplete_reason = "max_output_tokens";
+      int64_t in_tok = 0, out_tok = 0, cached_tok = 0, reason_tok = 0;
+
+      static std::string frame(const char* ev_name, const json& payload) {
+        return std::string("event: ") + ev_name + "\ndata: " + dumps_json(payload) + "\n\n";
+      }
+
+      json base_response(const char* st, const json& output_arr) const {
+        const bool is_inc = (std::string_view(st) == "incomplete");
+        return json{{"id", resp_id},
+                    {"object", "response"},
+                    {"created_at", created_at},
+                    {"status", st},
+                    {"incomplete_details", is_inc ? json{{"reason", incomplete_reason}} : json(nullptr)},
+                    {"previous_response_id", prev_id.empty() ? json(nullptr) : json(prev_id)},
+                    {"model", model},
+                    {"output", output_arr},
+                    {"output_text", total_output_text},
+                    {"metadata", metadata}};
+      }
+
+      void ensure_started(std::string& out) {
+        if (started) return;
+        started = true;
+        out += frame("response.created", {{"type", "response.created"}, {"response", base_response("in_progress", json::array())}});
+        out += frame("response.in_progress", {{"type", "response.in_progress"}, {"response", base_response("in_progress", json::array())}});
+      }
+
+      void close_open_reasoning(std::string& out, const char* st_str = "completed") {
+        if (open_reasoning_pos < 0) return;
+        auto& it = items[static_cast<size_t>(open_reasoning_pos)];
+        if (!it.closed) {
+          it.closed = true;
+          it.closed_status = st_str;
+          json ritem = {{"id", it.item_id},
+                        {"type", "reasoning"},
+                        {"status", st_str},
+                        {"summary", json::array({json{{"type", "summary_text"}, {"text", it.text}}})}};
+          out += frame("response.output_item.done",
+                       {{"type", "response.output_item.done"}, {"output_index", it.output_index}, {"item", std::move(ritem)}});
+        }
+        open_reasoning_pos = -1;
+      }
+
+      void close_open_message(std::string& out, const char* st_str = "completed") {
+        if (open_message_pos < 0) return;
+        auto& it = items[static_cast<size_t>(open_message_pos)];
+        if (!it.closed) {
+          it.closed = true;
+          it.closed_status = st_str;
+          out += frame("response.output_text.done",
+                       {{"type", "response.output_text.done"},
+                        {"item_id", it.item_id},
+                        {"output_index", it.output_index},
+                        {"content_index", 0},
+                        {"text", it.text}});
+          json mitem = {{"id", it.item_id},
+                        {"type", "message"},
+                        {"status", st_str},
+                        {"role", "assistant"},
+                        {"content", json::array({json{{"type", "output_text"},
+                                                      {"text", it.text},
+                                                      {"annotations", json::array()}}})}};
+          out += frame("response.output_item.done",
+                       {{"type", "response.output_item.done"}, {"output_index", it.output_index}, {"item", std::move(mitem)}});
+        }
+        open_message_pos = -1;
+      }
+
+      void finalize(std::string& out, bool was_cancelled = false) {
+        if (finished) return;
+        finished = true;
+        ensure_started(out);
+        const bool cancelled = was_cancelled || (stream_q && stream_q->cancelled());
+        if (cancelled) {
+          status = "incomplete";
+          incomplete_reason = "cancelled";
+          store_resp = false;  // NEVER persist cancelled/aborted responses as completed!
+        }
+        const bool is_incomplete = (status == "incomplete");
+        int truncated_idx = last_active_output_idx;
+        if (truncated_idx < 0 && next_output_idx > 0) truncated_idx = next_output_idx - 1;
+        auto item_status = [&](int out_idx) -> const char* {
+          return (is_incomplete && out_idx == truncated_idx) ? "incomplete" : "completed";
+        };
+        if (open_reasoning_pos >= 0) {
+          const int ridx = items[static_cast<size_t>(open_reasoning_pos)].output_index;
+          close_open_reasoning(out, item_status(ridx));
+        }
+        if (open_message_pos >= 0) {
+          const int midx = items[static_cast<size_t>(open_message_pos)].output_index;
+          close_open_message(out, item_status(midx));
+        }
+        json final_output = json::array();
+        json assistant_tcs = json::array();
+        for (auto& it : items) {
+          const std::string st_s = it.closed ? it.closed_status : std::string(item_status(it.output_index));
+          if (it.kind == ItemKind::Reasoning) {
+            final_output.push_back({{"id", it.item_id},
+                                    {"type", "reasoning"},
+                                    {"status", st_s},
+                                    {"summary", json::array({json{{"type", "summary_text"}, {"text", it.text}}})}});
+          } else if (it.kind == ItemKind::Message) {
+            final_output.push_back({{"id", it.item_id},
+                                    {"type", "message"},
+                                    {"status", st_s},
+                                    {"role", "assistant"},
+                                    {"content", json::array({json{{"type", "output_text"},
+                                                                  {"text", it.text},
+                                                                  {"annotations", json::array()}}})}});
+          } else {
+            if (!it.closed) {
+              it.closed = true;
+              it.closed_status = st_s;
+              out += frame("response.function_call_arguments.done",
+                           {{"type", "response.function_call_arguments.done"},
+                            {"item_id", it.item_id},
+                            {"output_index", it.output_index},
+                            {"arguments", it.args}});
+              json fitem = {{"id", it.item_id},
+                            {"type", "function_call"},
+                            {"status", st_s},
+                            {"call_id", it.call_id},
+                            {"name", it.name},
+                            {"arguments", it.args}};
+              out += frame("response.output_item.done",
+                           {{"type", "response.output_item.done"}, {"output_index", it.output_index}, {"item", fitem}});
+              final_output.push_back(std::move(fitem));
+            } else {
+              final_output.push_back({{"id", it.item_id},
+                                      {"type", "function_call"},
+                                      {"status", st_s},
+                                      {"call_id", it.call_id},
+                                      {"name", it.name},
+                                      {"arguments", it.args}});
+            }
+            assistant_tcs.push_back({{"id", it.call_id}, {"type", "function"}, {"function", {{"name", it.name}, {"arguments", it.args}}}});
+          }
+        }
+        json done_resp = base_response(status.c_str(), final_output);
+        done_resp["usage"] = {{"input_tokens", in_tok},
+                              {"input_tokens_details", {{"cached_tokens", cached_tok}}},
+                              {"output_tokens", out_tok},
+                              {"output_tokens_details", {{"reasoning_tokens", reason_tok}}},
+                              {"total_tokens", in_tok + out_tok}};
+        if (store_resp && store) {
+          json amsg = {{"role", "assistant"}, {"content", total_output_text}};
+          if (!total_reasoning_text.empty()) amsg["reasoning_content"] = total_reasoning_text;
+          if (!assistant_tcs.empty()) amsg["tool_calls"] = std::move(assistant_tcs);
+          history_base.push_back(std::move(amsg));
+          store->put(resp_id, model, done_resp, std::move(history_base));
+        }
+        const char* term_ev = is_incomplete ? "response.incomplete" : "response.completed";
+        out += frame(term_ev, {{"type", term_ev}, {"response", std::move(done_resp)}});
+      }
+    };
+
+    auto st = std::make_shared<RespStreamState>();
+    st->resp_id = resp_id;
+    st->prev_id = prev_id;
+    st->model = active_model;
+    st->created_at = created_at;
+    st->metadata = std::move(metadata);
+    st->store_resp = store_resp;
+    st->history_base = std::move(history_base);
+    st->store = active_store;
+    st->stream_q = cr.stream;
+    st->in_tok = cr.prompt_tokens;
+
+    auto mapper = [st](const std::string& ev) -> std::string {
+      std::string out;
+      if (ev == "[DONE]") {
+        st->finalize(out, st->stream_q && st->stream_q->cancelled());
+        return out;
+      }
+      if (ev == "[STREAM_ABORTED]") {
+        st->finalize(out, /*was_cancelled=*/true);
+        return out;
+      }
+      json chunk;
+      try {
+        chunk = parse_json_bounded(ev);
+      } catch (...) {
+        return {};
+      }
+      if (chunk.contains("error") && chunk["error"].is_object()) {
+        st->ensure_started(out);
+        st->finished = true;
+        out += RespStreamState::frame("error", {{"type", "error"}, {"error", chunk["error"]}});
+        return out;
+      }
+      if (chunk.contains("usage") && chunk["usage"].is_object()) {
+        const json& u = chunk["usage"];
+        st->in_tok = u.value("prompt_tokens", st->in_tok);
+        st->out_tok = u.value("completion_tokens", st->out_tok);
+        if (u.contains("prompt_tokens_details") && u["prompt_tokens_details"].is_object())
+          st->cached_tok = u["prompt_tokens_details"].value("cached_tokens", st->cached_tok);
+        if (u.contains("completion_tokens_details") && u["completion_tokens_details"].is_object())
+          st->reason_tok = u["completion_tokens_details"].value("reasoning_tokens", st->reason_tok);
+      }
+      st->ensure_started(out);
+      if (!chunk.contains("choices") || !chunk["choices"].is_array() || chunk["choices"].empty()) return out;
+      const json& ch = chunk["choices"][0];
+      if (ch.contains("finish_reason") && ch["finish_reason"].is_string() &&
+          ch["finish_reason"].get<std::string>() == "length") {
+        st->status = "incomplete";
+      }
+      if (!ch.contains("delta") || !ch["delta"].is_object()) return out;
+      const json& dl = ch["delta"];
+      if (dl.contains("reasoning_content") && dl["reasoning_content"].is_string()) {
+        const std::string rtxt = dl["reasoning_content"].get<std::string>();
+        if (!rtxt.empty()) {
+          if (st->open_reasoning_pos < 0) {
+            st->close_open_message(out);
+            RespStreamState::OutputItem ri;
+            ri.kind = RespStreamState::ItemKind::Reasoning;
+            ri.output_index = st->next_output_idx++;
+            ri.item_id = "rs_" + random_hex(12);
+            st->open_reasoning_pos = static_cast<int>(st->items.size());
+            st->items.push_back(std::move(ri));
+            const auto& cur = st->items[static_cast<size_t>(st->open_reasoning_pos)];
+            out += RespStreamState::frame("response.output_item.added",
+                                          {{"type", "response.output_item.added"},
+                                           {"output_index", cur.output_index},
+                                           {"item", {{"id", cur.item_id}, {"type", "reasoning"}, {"status", "in_progress"}, {"summary", json::array()}}}});
+          }
+          auto& cur = st->items[static_cast<size_t>(st->open_reasoning_pos)];
+          cur.text += rtxt;
+          st->total_reasoning_text += rtxt;
+          st->last_active_output_idx = cur.output_index;
+          out += RespStreamState::frame("response.reasoning_summary_text.delta",
+                                        {{"type", "response.reasoning_summary_text.delta"},
+                                         {"item_id", cur.item_id},
+                                         {"output_index", cur.output_index},
+                                         {"summary_index", 0},
+                                         {"delta", rtxt}});
+        }
+      }
+      if (dl.contains("content") && dl["content"].is_string()) {
+        const std::string txt = dl["content"].get<std::string>();
+        if (!txt.empty()) {
+          if (st->open_message_pos < 0) {
+            st->close_open_reasoning(out);
+            RespStreamState::OutputItem mi;
+            mi.kind = RespStreamState::ItemKind::Message;
+            mi.output_index = st->next_output_idx++;
+            mi.item_id = "msg_" + random_hex(12);
+            st->open_message_pos = static_cast<int>(st->items.size());
+            st->items.push_back(std::move(mi));
+            const auto& cur = st->items[static_cast<size_t>(st->open_message_pos)];
+            out += RespStreamState::frame("response.output_item.added",
+                                          {{"type", "response.output_item.added"},
+                                           {"output_index", cur.output_index},
+                                           {"item", {{"id", cur.item_id}, {"type", "message"}, {"status", "in_progress"}, {"role", "assistant"}, {"content", json::array()}}}});
+          }
+          auto& cur = st->items[static_cast<size_t>(st->open_message_pos)];
+          cur.text += txt;
+          st->total_output_text += txt;
+          st->last_active_output_idx = cur.output_index;
+          out += RespStreamState::frame("response.output_text.delta",
+                                        {{"type", "response.output_text.delta"},
+                                         {"item_id", cur.item_id},
+                                         {"output_index", cur.output_index},
+                                         {"content_index", 0},
+                                         {"delta", txt}});
+        }
+      }
+      if (dl.contains("tool_calls") && dl["tool_calls"].is_array()) {
+        st->close_open_reasoning(out);
+        st->close_open_message(out);
+        for (const auto& tc : dl["tool_calls"]) {
+          if (!tc.is_object()) continue;
+          const int slot = tc.value("index", 0);
+          auto it = st->fc_pos_by_slot.find(slot);
+          if (it == st->fc_pos_by_slot.end()) {
+            RespStreamState::OutputItem fc;
+            fc.kind = RespStreamState::ItemKind::FunctionCall;
+            fc.output_index = st->next_output_idx++;
+            fc.item_id = "fc_" + random_hex(12);
+            fc.call_id = tc.value("id", "call_" + random_hex(8));
+            if (tc.contains("function") && tc["function"].is_object()) {
+              fc.name = tc["function"].value("name", "");
+            }
+            const size_t pos = st->items.size();
+            st->items.push_back(std::move(fc));
+            it = st->fc_pos_by_slot.emplace(slot, pos).first;
+            const auto& cur = st->items[pos];
+            out += RespStreamState::frame("response.output_item.added",
+                                          {{"type", "response.output_item.added"},
+                                           {"output_index", cur.output_index},
+                                           {"item",
+                                            {{"id", cur.item_id},
+                                             {"type", "function_call"},
+                                             {"status", "in_progress"},
+                                             {"call_id", cur.call_id},
+                                             {"name", cur.name},
+                                             {"arguments", ""}}}});
+            st->last_active_output_idx = cur.output_index;
+          }
+          auto& cur = st->items[it->second];
+          if (tc.contains("function") && tc["function"].is_object() &&
+              tc["function"].contains("arguments") && tc["function"]["arguments"].is_string()) {
+            const std::string part = tc["function"]["arguments"].get<std::string>();
+            if (!part.empty()) {
+              cur.args += part;
+              st->last_active_output_idx = cur.output_index;
+              out += RespStreamState::frame("response.function_call_arguments.delta",
+                                            {{"type", "response.function_call_arguments.delta"},
+                                             {"item_id", cur.item_id},
+                                             {"output_index", cur.output_index},
+                                             {"delta", part}});
+            }
+          }
+        }
+      }
+      return out;
+    };
+    return ResponsesResult{HttpReply{}, cr.stream, std::move(mapper), cr.request};
+  }
 };
 
 Api::Api(Scheduler& s, const Tokenizer& tok, const ChatTemplate* tmpl, std::shared_ptr<const VocabTrie> trie, const ApiConfig& c)
@@ -4013,6 +4883,54 @@ Api::Result Api::completions(const std::string& body, std::function<bool()> is_c
     std::fprintf(stderr, "api: completions internal error: %s\n", e.what());
     return Result{error_reply(500, "internal server error", "server_error"), nullptr, 0, 0, nullptr, {}};
   }
+}
+
+Api::ResponsesResult Api::responses(const std::string& body, std::function<bool()> is_closed) {
+  try {
+    return impl_->responses(body, is_closed);
+  } catch (const ApiError& e) {
+    return ResponsesResult{error_reply(e.status, e.what(), e.type, e.param), nullptr, nullptr, 0};
+  } catch (const json::exception& e) {
+    return ResponsesResult{error_reply(400, e.what(), "invalid_request_error"), nullptr, nullptr, 0};
+  } catch (const RequestError& e) {
+    const char* etype = (e.http_status >= 400 && e.http_status < 500) ? "invalid_request_error" : "server_error";
+    return ResponsesResult{error_reply(e.http_status, e.what(), etype), nullptr, nullptr, 0};
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "api: responses internal error: %s\n", e.what());
+    return ResponsesResult{error_reply(500, "internal server error", "server_error"), nullptr, nullptr, 0};
+  }
+}
+
+HttpReply response_get_from_store(ResponseStore& store, const std::string& id) {
+  auto entry = store.get(id);
+  if (!entry.has_value()) {
+    return error_reply(404, std::format("Response '{}' not found", id), "invalid_request_error", "response_id");
+  }
+  return HttpReply{200, "application/json", dumps_json(entry->response_obj)};
+}
+
+HttpReply response_delete_from_store(ResponseStore& store, const std::string& id) {
+  if (!store.erase(id)) {
+    return error_reply(404, std::format("Response '{}' not found", id), "invalid_request_error", "response_id");
+  }
+  json out = {{"id", id}, {"object", "response.deleted"}, {"deleted", true}};
+  return HttpReply{200, "application/json", dumps_json(out)};
+}
+
+void Api::set_response_store(std::shared_ptr<ResponseStore> store) {
+  impl_->set_response_store(std::move(store));
+}
+
+HttpReply Api::response_get(const std::string& id) const {
+  auto store = impl_->get_response_store();
+  if (!store) return error_reply(404, std::format("Response '{}' not found", id), "invalid_request_error", "response_id");
+  return response_get_from_store(*store, id);
+}
+
+HttpReply Api::response_delete(const std::string& id) {
+  auto store = impl_->get_response_store();
+  if (!store) return error_reply(404, std::format("Response '{}' not found", id), "invalid_request_error", "response_id");
+  return response_delete_from_store(*store, id);
 }
 
 HttpReply Api::health() const {
@@ -4189,8 +5107,9 @@ HttpReply Api::props() const {
   return HttpReply{200, "application/json", p.dump(-1, ' ', false, json::error_handler_t::replace)};
 }
 
-HttpReply Api::embeddings(const std::string& body) {
+HttpReply Api::embeddings(const std::string& body, std::function<bool()> is_closed) {
   try {
+    if (is_closed && is_closed()) return error_reply(499, "client closed request");
     const json j = parse_json_bounded(body);
     if (!j.is_object()) return error_reply(400, "request body must be a JSON object");
     if (!j.contains("input") || j["input"].is_null())
@@ -4290,6 +5209,7 @@ HttpReply Api::embeddings(const std::string& body) {
     json data = json::array();
     int64_t total_toks = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
+      if (is_closed && is_closed()) return error_reply(499, "client closed request");
       std::vector<float> vec;
       std::string err;
       int st_code = 200;

@@ -28,7 +28,10 @@
 #include "prefill/host_plan.h"
 #include "arch/arch_hooks.h"
 #include "prefill/prefill.h"
+#include "prefill/pf_wave2_policy.h"
+#include "prefill/tpep_cublas_policy.h"
 #include "prefill/tpep_pf_ops.h"
+#include "quant/vtq.h"
 #include "spec/dflash2_bridge.h"
 #include "tier/expert_tier.h"
 
@@ -1070,7 +1073,16 @@ struct Prefiller::Impl {
       const exec::WindowHeader mh{S, 0, 0, 0};
       VX_CK(cudaMemcpy(mtp_hdr, &mh, sizeof(mh), cudaMemcpyHostToDevice));
       // Read the row from mapped host memory so H2D on cs does not wait behind the expert copies on the copy engine
-      VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&mtp_xemb_h), embd_stride, cudaHostAllocMapped | cudaHostAllocPortable));
+      {
+        const cudaError_t ha_e =
+            cudaHostAlloc(reinterpret_cast<void**>(&mtp_xemb_h), embd_stride, cudaHostAllocMapped | cudaHostAllocPortable);
+        if (ha_e != cudaSuccess) {
+          (void)cudaGetLastError();
+          if (ha_e == cudaErrorMemoryAllocation)
+            throw PfWorkspaceOom("prefill workspace: out of mapped host memory for mtp_xemb_h");
+          VX_CK_ALLOC(ha_e);
+        }
+      }
       VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mtp_xemb), mtp_xemb_h, 0));
       VX_CK(cudaEventCreateWithFlags(&mtp_xemb_ev, cudaEventDisableTiming));
       VX_CK(cudaEventRecord(mtp_xemb_ev, cs));
@@ -2719,17 +2731,6 @@ struct Prefiller::Impl {
           gemm(w.alpha, PA, n, ab_a, D.v_heads);
           gemm(w.beta, PA, n, ab_b, D.v_heads);
         }
-        if (n >= 16 && pf_tpep_try_gdn_conv_ampere(I.cfg.device, I.cfg.card.cc_major, hk, rk, gk, I.d_slots, I.P, w.gl,
-                                                   qkvb, w.conv_w, D, n, conv_out, cs)) {
-          // Stage A4 Ampere fast GDN conv launched
-        } else if (n >= 16) {
-          pf_gdn_conv_tiled_kernel<<<dim3(D.conv_dim / 128, (n + 15) / 16), 128, 0, cs>>>(
-              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out);
-        } else {
-          pf_gdn_conv_kernel<<<dim3(D.conv_dim / 128, n), 128, 0, cs>>>(
-              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out);
-        }
-        pf_gdn_hist_kernel<<<dim3((D.conv_dim + 255) / 256, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, qkvb, D);
         int env_gch_min = 0;
         if (gdn_gch_ok) {
           const char* s = std::getenv("VX_PF_GDN_GCH");
@@ -2777,44 +2778,59 @@ struct Prefiller::Impl {
           has_gch = false;
           has_loop = true;
         }
-        if (has_gch) {
 #if defined(VX_ENABLE_TEST_HOOKS)
-          static const unsigned force_ov = [] {
-            const char* s_force_ov = std::getenv("VX_TEST_FORCE_GCH_OVERFLOW");
-            return (s_force_ov && *s_force_ov && std::atoi(s_force_ov) != 0) ? kPfFlagGdnOverflow : 0u;
-          }();
+        static const unsigned force_ov = [] {
+          const char* s_force_ov = std::getenv("VX_TEST_FORCE_GCH_OVERFLOW");
+          return (s_force_ov && *s_force_ov && std::atoi(s_force_ov) != 0) ? kPfFlagGdnOverflow : 0u;
+        }();
 #else
-          constexpr unsigned force_ov = 0u;
+        constexpr unsigned force_ov = 0u;
 #endif
+        unsigned* conv_gch_flag = has_gch ? gch_flag : nullptr;
+        if (n >= 16 && pf_tpep_try_gdn_conv_ampere(I.cfg.device, I.cfg.card.cc_major, hk, rk, gk, I.d_slots, I.P, w.gl,
+                                                   qkvb, w.conv_w, D, n, conv_out, cs, conv_gch_flag, force_ov)) {
+          // Stage A4 Ampere fast GDN conv launched
+        } else if (n >= 16) {
+          pf_gdn_conv_tiled_kernel<<<dim3(D.conv_dim / 128, (n + 15) / 16), 128, 0, cs>>>(
+              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out, conv_gch_flag, force_ov);
+        } else {
+          pf_gdn_conv_kernel<<<dim3(D.conv_dim / 128, n), 128, 0, cs>>>(
+              hk, rk, gk, I.d_slots, I.P, w.gl, qkvb, w.conv_w, D, conv_out, conv_gch_flag, force_ov);
+        }
+        pf_gdn_hist_kernel<<<dim3((D.conv_dim + 255) / 256, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, qkvb, D);
+        if (has_gch) {
           const bool q4_v4_ok = use_gch6 && (gch_fn_shape || gch_fn_tp2_shape || gch_q4_tp4_shape || gch_q4_tp2_shape || gch_q4_shape);
-          pf_gdn_save_state_kernel<<<dim3(D.v_heads, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, D, gch_min, gdn_state_bak, gch_flag, force_ov);
-          if (gch_tpep_shape || q4_v4_ok)
+          if (gch_tpep_shape || q4_v4_ok) {
             pf_launch_gdn_gch_tpep(use_gch6, dim3(D.v_heads, sb.ng), cs, grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
-                                   w.A, w.dt, D, ob, gch_min, gch_flag, max_grp_n);
-          else if (gch_q4_shape && use_gch6)
-            pf_gdn_gch6_q4_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGch6Smem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
-                                                                                    w.A, w.dt, D, ob, gch_min, gch_flag);
-          else if (gch_q4_shape)
-            pf_gdn_gch_compact_q4_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGchCompactSmem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
-                                                                                                 w.A, w.dt, D, ob, gch_min, gch_flag);
-          else if (gch_q4_tp2_shape && use_gch6)
-            pf_gdn_gch6_q4_tp2_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGch6Smem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
-                                                                                        w.A, w.dt, D, ob, gch_min, gch_flag);
-          else if (gch_q4_tp2_shape)
-            pf_gdn_gch_compact_q4_tp2_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGchCompactSmem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
-                                                                                                     w.A, w.dt, D, ob, gch_min, gch_flag);
-          else if (gch_q4_tp4_shape && use_gch6)
-            pf_gdn_gch6_q4_tp4_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGch6Smem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
-                                                                                        w.A, w.dt, D, ob, gch_min, gch_flag);
-          else if (gch_q4_tp4_shape)
-            pf_gdn_gch_compact_q4_tp4_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGchCompactSmem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
-                                                                                                     w.A, w.dt, D, ob, gch_min, gch_flag);
-          else if (use_gch6)
-            pf_gdn_gch6_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGch6Smem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
-                                                                                 w.A, w.dt, D, ob, gch_min, gch_flag);
-          else
-            pf_gdn_gch_compact_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGchCompactSmem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
-                                                                                              w.A, w.dt, D, ob, gch_min, gch_flag);
+                                   w.A, w.dt, D, ob, gch_min, gch_flag, max_grp_n,
+                                   gdn_state_bak, !pf_repro_or_exact(), force_ov);
+          } else {
+            pf_gdn_save_state_kernel<<<dim3(D.v_heads, sb.ng), 256, 0, cs>>>(grk, I.d_slots, I.P, w.gl, D, gch_min, gdn_state_bak, gch_flag, force_ov);
+            if (gch_q4_shape && use_gch6)
+              pf_gdn_gch6_q4_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGch6Smem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
+                                                                                      w.A, w.dt, D, ob, gch_min, gch_flag);
+            else if (gch_q4_shape)
+              pf_gdn_gch_compact_q4_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGchCompactSmem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
+                                                                                                   w.A, w.dt, D, ob, gch_min, gch_flag);
+            else if (gch_q4_tp2_shape && use_gch6)
+              pf_gdn_gch6_q4_tp2_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGch6Smem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
+                                                                                          w.A, w.dt, D, ob, gch_min, gch_flag);
+            else if (gch_q4_tp2_shape)
+              pf_gdn_gch_compact_q4_tp2_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGchCompactSmem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
+                                                                                                       w.A, w.dt, D, ob, gch_min, gch_flag);
+            else if (gch_q4_tp4_shape && use_gch6)
+              pf_gdn_gch6_q4_tp4_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGch6Smem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
+                                                                                          w.A, w.dt, D, ob, gch_min, gch_flag);
+            else if (gch_q4_tp4_shape)
+              pf_gdn_gch_compact_q4_tp4_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGchCompactSmem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
+                                                                                                       w.A, w.dt, D, ob, gch_min, gch_flag);
+            else if (use_gch6)
+              pf_gdn_gch6_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGch6Smem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
+                                                                                   w.A, w.dt, D, ob, gch_min, gch_flag);
+            else
+              pf_gdn_gch_compact_kernel<<<dim3(D.v_heads, sb.ng), 256, kPfGchCompactSmem, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
+                                                                                                w.A, w.dt, D, ob, gch_min, gch_flag);
+          }
           pf_gdn_fallback_loop_kernel<<<dim3(D.v_heads, D.vd / 32, sb.ng), dim3(32, 4), 0, cs>>>(grk, I.d_slots, I.P, w.gl, conv_out, ab_a, ab_b,
                                                                                                   w.A, w.dt, D, ob, gch_min, gdn_state_bak, gch_flag, d_flags,
                                                                                                   d_gch_fallbacks);
@@ -3159,12 +3175,30 @@ struct Prefiller::Impl {
       const int use_hilo = eff_hilo() ? 1 : 0;
       const int moe_n_local = tpep ? n_ep_local : D.n_expert;
       const int moe_ep_lo = tpep ? I.tp_ep_lo : 0;
-      const bool fitq_cublas_moe = !use_hilo && !pf_repro_or_exact() && !dev_shared &&
+      const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
+                               pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
+      static const bool env_pf_moe_zerosync = [] {
+        const char* s = std::getenv("VX_PF_MOE_ZEROSYNC");
+        return !s || !*s || std::atoi(s) != 0;
+      }();
+      const bool prefer_zerosync_t64 =
+          !pf_ampere_fitq_imma_env_enabled(I.cfg.device) &&
+          vx::prefill::pf_moe_prefer_zerosync_t64(
+              n_f, D.H, D.ff,
+              fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) &&
+                  quant::fitq::is_fitq(static_cast<int>(w.t_down)),
+              false, dev_shared, use_hilo != 0, pf_repro_or_exact(), env_pf_moe_zerosync);
+      const bool gu_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_gu));
+      const bool dn_is_vtq = quant::vtq::is_vtq(static_cast<int>(w.t_down));
+      const bool vtq_direct_ok = gu_is_vtq && dn_is_vtq && ((D.H % 128) == 0) && ((D.ff % 128) == 0);
+      const bool skip_sparse_vtq = pf_skip_sparse_vtq(
+          cells, D.n_expert, tpep != nullptr, fitq_t64_ok, vtq_direct_ok,
+          pf_vtq_min_cells(I.n_model_layers, D));
+      const bool fitq_cublas_moe = !skip_sparse_vtq && !use_hilo && !pf_repro_or_exact() && !dev_shared &&
+                                   !prefer_zerosync_t64 &&
                                    (w.slab_gu == static_cast<int64_t>(D.ff) * (w.slab_gu / D.ff)) &&
                                    pf_ampere_fitq_cublas_moe_available(I.cfg.device, I.cfg.card.cc_major,
                                                                        w.t_gu, w.t_down, n_f, moe_n_local, D.H, D.ff, k_keep, npos);
-      const bool fitq_t64_ok = allow_t64_tiles && use_tpep_moe_plan && !dev_shared &&
-                               pf_fitq_t64_available(I.cfg.card.cc_major) && pf_tpep_is_t64_ntiles(n_tiles);
       const bool fitq_gu_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && ((D.H % 128) == 0);
       const bool fitq_dn_prerot = fitq_t64_ok && quant::fitq::is_fitq(static_cast<int>(w.t_down)) && ((D.ff % 128) == 0);
       if (!fitq_cublas_moe) {
@@ -5593,6 +5627,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
   }
   const int min_c = (tpep_stage || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
+  const int oom_min_c = 128;
   if (!tpep_stage) {
     VX_CK(cudaSetDevice(e.cfg.device));
     size_t cur_free = 0, cur_total = 0;
@@ -5618,16 +5653,14 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       break;
     } catch (const PfWorkspaceOom&) {
       PfConfig next = cfg;
-      if (!pf_smaller_workspace(next, e.cfg.max_context, min_c)) {
+      if (!pf_smaller_workspace(next, e.cfg.max_context, oom_min_c)) {
         std::fprintf(stderr, "prefill workspace fallback: nothing fits (chunk %d, %d stream buffer(s)); this request fails, the engine stays up\n",
                      std::min(cfg.chunk, e.cfg.max_context), cfg.bufs);
         throw;
       }
-      if (e.tp_dense_active || e.prefill_reserve_bytes == 0) {
-        next.sub = std::min(next.sub, next.chunk);
-        next.sel_rows = std::min(next.sel_rows, next.sub);
-        if (next.chunk <= 256) next.idx_tc = false;
-      }
+      next.sub = std::min(next.sub, next.chunk);
+      next.sel_rows = std::min(next.sel_rows, next.sub);
+      if (next.chunk <= 256) next.idx_tc = false;
       std::fprintf(stderr, "prefill workspace fallback: out of memory at chunk %d with %d stream buffer(s); retrying at chunk %d with %d\n",
                    std::min(cfg.chunk, e.cfg.max_context), cfg.bufs, std::min(next.chunk, e.cfg.max_context), next.bufs);
       cfg = next;

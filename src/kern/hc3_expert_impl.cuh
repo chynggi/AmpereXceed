@@ -34,6 +34,10 @@
 #include "kern/fitq_hc3.cuh"
 #include "kern/expert_lane_layout.h"
 #include "quant/nvfp4.h"
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "arch/blackwell/bw_common_sm120.cuh"
+#include "arch/blackwell/bw_moe_kernels_sm120.h"
+#endif
 
 namespace vx::kern::hc3 {
 
@@ -1707,12 +1711,26 @@ inline const Knobs& knobs() {
   }();
   return k;
 }
+inline bool bw_fp4_hc3_active() {
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  static const int env_on = vx::arch::blackwell::bw_env_int("VX_BW_FP4_HC3", 1);
+  if (env_on == 0) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  const int cc = vx::arch::blackwell::query_device_traits(dev).cc;
+  return vx::arch::blackwell::is_blackwell_sm12x(cc);
+#else
+  return false;
+#endif
+}
 inline bool gu_supported(int type, int rows = 2) {  // an L4 type (layout mark) is served as its base format
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type)) return true;  // NL3 51-53 / NL4 56-57
   if (vx::quant::fitq::is_fitq(type)) return true;  // FITQ 58-63
+  if (vx::quant::vtq::is_vtq(type)) return bw_fp4_hc3_active();  // Blackwell sm_120a/121a native VTQ 1.0 (64-69)
   type = vx::kern::lane::base(type);
   if (type == T_Q8_0) return q8_on();
-  if (type == T_MXFP4 || type == T_NVFP4) return nvfp4_on(rows);
+  if (type == T_GGML_NVFP4) return bw_fp4_hc3_active();
+  if (type == T_MXFP4 || type == T_NVFP4) return bw_fp4_hc3_active() || nvfp4_on(rows);
   if (type == T_IQ3_XXS || type == T_IQ3_S || type == T_IQ2_S || type == 16 || type == 17) return true;
   return iq4_q4k_on(rows) && (type == T_IQ4_XS || type == T_Q4_K);
 }
@@ -1722,10 +1740,11 @@ inline bool early(int layer) { return layer >= 0 && layer < knobs().lmin; }
 bool serves(int gu_type, const Dims& d, int cells, int layer) {
   const int rows = (d.n_used > 0) ? (cells / d.n_used) : 1;
   const bool is_fitq = vx::quant::fitq::is_fitq(gu_type);
+  const bool is_vtq = vx::quant::vtq::is_vtq(gu_type);
   const bool is_nl_or_lane = vx::kern::lane::is_nl3(gu_type) || vx::kern::lane::is_nl4(gu_type) ||
                              vx::kern::lane::is_lane(gu_type);
-  const bool h_ok = is_fitq ? (d.H > 0 && (d.H % 128) == 0)
-                            : (is_nl_or_lane ? (d.H == 2560) : (d.H == 2560 || d.H == 2048));
+  const bool h_ok = (is_fitq || is_vtq) ? (d.H > 0 && (d.H % 128) == 0)
+                                        : (is_nl_or_lane ? (d.H == 2560) : (d.H == 2560 || d.H == 2048));
   const bool on = g_expert_hc3 && env_on() && gu_supported(gu_type, rows) && h_ok &&
                   (d.ff == 640 || (d.ff > 0 && d.ff <= 640 && (d.ff % 32) == 0)) && cells > 0 && cells <= kMaxCells &&
                   cells % d.n_used == 0 && !(early(layer) && knobs().early_gu < 0);
@@ -2350,6 +2369,11 @@ int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer
   const bool k_ok = (d.n_used == 10 || d.n_used == 8);
   if (!all_vram || !av_q8 || !e_ok || !k_ok || cells <= 0 || cells > 160) return 0;
   if (!serves(gu_type, d, cells, layer)) return 0;
+  // Blackwell native VTQ (ids 64..69 >= 64 -> must bypass uint64_t gu_mask shift!) & FP4 use fused route+prep for G->groups!
+  if (bw_fp4_hc3_active() && (vx::quant::vtq::is_vtq(gu_type) || gu_type == T_GGML_NVFP4 ||
+                              gu_type == T_MXFP4 || gu_type == T_NVFP4)) {
+    return 1;
+  }
   const int rows = cells / d.n_used;
   const Knobs& K = knobs();
   const int base_gu = vx::kern::lane::base(gu_type);
@@ -2448,7 +2472,10 @@ void launch_fused_route_prep_ep4(
 void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, int64_t down_row,
             const float* x, const Dims& d, float* hbuf, float* dbuf, int cells, const Scratch& sc, cudaStream_t s,
             int layer, bool all_vram, bool skip_prep, const vx::kern::lane::CanonBuf* canon,
-            bool xq_ready, const void* xq_override) {
+            bool xq_ready, const void* xq_override,
+            const float* direct_wts, float* direct_ybuf, bool* used_direct_ybuf,
+            bool allow_fused_gu_swiglu, int ep_world) {
+  if (used_direct_ybuf) *used_direct_ybuf = false;
   struct DevCaps {
     std::atomic<int> ready{0};
     int sms = 0, cc = 70, bps1 = 3, bps2 = 3, bps_g3 = 3, bps_imma = 2;
@@ -2488,6 +2515,23 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   }
   const int sms = dc.sms;
   const int cc = dc.cc;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  // Blackwell sm_120a / sm_121a native grouped FP4 (GGML_NVFP4=40, MXFP4=39, VX_NVFP4=54) AND
+  // VTQ 1.0 (VTQ_T2..T5, ids 64..69) MoE decode/SpecTree path (including mixed FP4+VTQ pairs, 0 Q8 loss!).
+  if (vx::arch::blackwell::is_blackwell_sm12x(cc) &&
+      vx::arch::blackwell::bw_hc3_is_native_type(gu_type) &&
+      vx::arch::blackwell::bw_hc3_is_native_type(down_type) &&
+      d.H > 0 && (d.H & 63) == 0 && d.ff > 0 && (d.ff & 63) == 0 &&
+      vx::arch::blackwell::bw_hc3_fp4_active()) {
+    if (!skip_prep) {
+      prep_kernel<<<1, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, 0, sc.xq, nullptr);
+    }
+    if (vx::arch::blackwell::bw_try_launch_hc3_fp4_decode(
+            gu_type, down_type, sc.groups, x, d, slab, down_row, hbuf, dbuf, cells, s, cc)) {
+      return;
+    }
+  }
+#endif
   const int bps1 = dc.bps1;
   const int bps2 = dc.bps2;
   const int bps_g3 = dc.bps_g3;
@@ -2567,18 +2611,27 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     hq_ready = fitq_k::launch_fitq_ampere_gu_swiglu<T>(                                                                \
         max_groups, rows, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                       \
         fitq_xq, L.up_off, L.gu_row,                                                                                   \
-        L.n_ff, L.n_embd, sc.gate, cells, hq_sc, sms);                                                                 \
+        L.n_ff, L.n_embd, sc.gate, cells, hq_sc, sms, allow_fused_gu_swiglu, ep_world);                                \
     break;
       XFQAFG(T_FITQ_T2) XFQAFG(T_FITQ_T2P5) XFQAFG(T_FITQ_T3) XFQAFG(T_FITQ_T3P5) XFQAFG(T_FITQ_T4) XFQAFG(T_FITQ_T5)
 #undef XFQAFG
       default: vx::fail("hc3::launch: no ampere fused fitq gu kernel for ggml type {}", gu_type);
     }
+    const bool do_w2_direct = (direct_wts != nullptr && direct_ybuf != nullptr && fitq_k::fitq_down_v2_enabled() &&
+                               rows >= 1 && rows <= 16 && ((d.H % 8) == 0));
+    if (do_w2_direct) {
+      VX_CK(cudaMemsetAsync(direct_ybuf, 0, static_cast<size_t>(rows) * static_cast<size_t>(d.H) * sizeof(float), s));
+      if (used_direct_ybuf) *used_direct_ybuf = true;
+    }
+    const int* tok_opt = do_w2_direct ? G->ent_tok : nullptr;
+    const float* wts_opt = do_w2_direct ? direct_wts : nullptr;
+    float* ybuf_opt = do_w2_direct ? direct_ybuf : nullptr;
     switch (down_type) {
 #define XFQAFD(T)                                                                                                      \
   case T:                                                                                                              \
     fitq_k::launch_fitq_ampere_down_fused<T>(max_groups, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst,        \
                                              sc.gate, L.down_off, L.d_row, L.n_ff, L.n_embd, dbuf,                     \
-                                             rows, cells, hq_sc, hq_ready, sms);                                       \
+                                             rows, cells, hq_sc, hq_ready, sms, tok_opt, wts_opt, ybuf_opt, ep_world); \
     break;
       XFQAFD(T_FITQ_T2) XFQAFD(T_FITQ_T2P5) XFQAFD(T_FITQ_T3) XFQAFD(T_FITQ_T3P5) XFQAFD(T_FITQ_T4) XFQAFD(T_FITQ_T5)
 #undef XFQAFD

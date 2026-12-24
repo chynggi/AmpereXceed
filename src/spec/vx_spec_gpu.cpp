@@ -613,6 +613,8 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const bool d2_mode_ok = (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) && !c.sel.require_batch_invariance;
   sc.allow_dflash2 = dflash2::enabled() && !has(o, "no-drafter") && get(o, "policies", "") != "none" &&
                      d2_mode_ok && !c.sel.verify;
+  sc.adaptive_draft_k = sc.allow_dflash2 && !has(o, "policies") && !has(o, "draft") &&
+                        d2_mode_ok && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
   if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
     if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";

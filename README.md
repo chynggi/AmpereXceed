@@ -11,6 +11,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 Ecosystem Convergence (`AmpereXceed` · `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`)** — Synced from `CUDAXceed v1.0.0` SSOT for NVIDIA Ampere (`sm_80` A100/CMP 170HX & `sm_86` RTX 30xx).
+> - Synced 1:1 from **CUDAXceed v1.0.0 SSOT** with active `fork/profile.cmake` (`ampere;portable` arch packs, `VX_CUDA_ARCH=80-real;86-real`).
+> - Preserves all Ampere FITQ 1.0 + AVX-VNNI + Mistral 5 Waves 1–6 + Pixtral Vision + Gemma 4 SigLIP/Q4 FWHT optimizations, while absorbing **DeepSeek-V4.1**, **Hyper Waves 1A–2** (`st.release.sys`/`ld.acquire.sys` LL8/LL16, zero-spill `audit_ptxas_spills.py`), **#51 topology advisor**, **PR #63 sparse skip-cuBLAS**, **PR #58 `logprobs`**, and `/v1/embeddings`.
+> - Includes the unified **Dense/VLM v1.0.0** engine (`vx dense`) with INT4 TC prefill, 82-SM Split-K, `fitq1_tp2_backend.cu`, `DP=2 DFlash-2`, WDDM commit guard, and clean 3-language WebUI (`~97.8 KB`).
+> - Verified on Linux GCC 13.3 `-Werror` (**27/27 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **AmpereXceed** is a standalone C++20/CUDA inference engine specialized for **NVIDIA Ampere (`sm_80` + `sm_86`)**.
 
 It targets **A100 40/80 GB**, **Fully-Unlocked CMP 170HX 64/80 GB**, and **RTX 30-Series / A40 / A6000**:

@@ -13,9 +13,14 @@
 #include "core/error.h"
 #include "fitq/fitq_file.h"
 #include "gpu/arch_policy.cuh"
+#include "gpu/device_ctx.cuh"
 #include "kern/kcommon.cuh"
 #include "mistral5/mistral5_fitq1_cpu.h"
 #include "mistral5/mistral5_kernels.cuh"
+#if defined(CX_ARCH_PACK_ADA)
+#include "arch/ada/ada_l2_policy.cuh"
+#include "arch/ada/ada_moe_policy.h"
+#endif
 
 namespace vx::mistral5::fitq1 {
 namespace {
@@ -4314,7 +4319,11 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
   // Coalesced 128-bit uint4 1-pass dp4a<1/4/8/12> saturates HBM bandwidth (~290+ GB/s on sm_86,
   // ~1.6+ TB/s on sm_80) for all R<=12 verify/decode windows without uncoalesced 4B row-strided loads.
   // Switch to Ampere INT8 Tensor Core IMMA at R>=13 where compute begins to overtake HBM bandwidth.
-  const bool use_imma = !exact_mode && !det_mode && (R >= 13) && ((K & 31) == 0) && ((M & 15) == 0);
+  int dev_p8 = 0;
+  (void)cudaGetDevice(&dev_p8);
+  const auto dinfo_p8 = vx::gpu::query_device_exec_info(dev_p8);
+  const bool sm80_ok = dinfo_p8.cc >= 80;
+  const bool use_imma = sm80_ok && !exact_mode && !det_mode && (R >= 13) && ((K & 31) == 0) && ((M & 15) == 0);
   if (exact_mode) {
     const int gx = (M + 3) >> 2;
     m5_fitq1_plain8_exact_kernel<<<static_cast<unsigned>(gx), 128, 0, s>>>(
@@ -4322,6 +4331,14 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
   } else if (use_imma) {
     const bool align16 = ((reinterpret_cast<uintptr_t>(u8_w) | reinterpret_cast<uintptr_t>(x_i8)) & 15u) == 0u;
     if (R >= 64 && M >= 128 && (K & 63) == 0 && align16) {
+#if defined(CX_ARCH_PACK_ADA)
+      const auto ada_tel = (dinfo_p8.cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev_p8, s) : vx::arch::ada::AdaDeviceTelemetry{};
+      const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+      const size_t x_bytes = static_cast<size_t>(R) * static_cast<size_t>(K);
+      vx::arch::ada::AdaL2PersistGuard l2_x(
+          s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
+          (dinfo_p8.cc >= 89) ? const_cast<void*>(static_cast<const void*>(x_i8)) : nullptr, x_bytes);
+#endif
       const unsigned nblks = static_cast<unsigned>(((M + 127) >> 7) * ((R + 127) >> 7));
       m5_fitq1_plain8_imma_cpasync_kernel<<<nblks, 256, 0, s>>>(
           u8_w, s_row, x_i8, x_scale, x_sum, R, M, K, raw_ld, raw_add, raw_dst);
@@ -4604,23 +4621,45 @@ void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
                             const float* z_rot_f32,
                             float* h_out, cudaStream_t s, const int32_t* d_counts) {
   if (ng_max <= 0 || cells_max <= 0 || K <= 0 || M <= 0) return;
+  int dev_moe = 0;
+  (void)cudaGetDevice(&dev_moe);
+  const auto dinfo_moe = vx::gpu::query_device_exec_info(dev_moe);
+  const bool sm80_ok = dinfo_moe.cc >= 80;
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
-  const bool use_imma = !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
+  const bool use_imma = sm80_ok && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(z_i8) & 15u) == 0u)) {
     const int base_ctas = (M >> 7) * ng_max;
     if (!d_counts && cells_max >= ng_max * 72) {
+#if defined(CX_ARCH_PACK_ADA)
+      const int n_splits = (dinfo_moe.cc >= 89)
+                               ? vx::arch::ada::plan_m5_moe_splits(base_ctas, ng_max, cells_max, true, dinfo_moe.sm_count)
+                               : ((base_ctas < 384 && cells_max >= ng_max * 128)
+                                      ? std::min(4, std::max(2, cells_max / (ng_max * 128)))
+                                      : 1);
+#else
       const int n_splits = (base_ctas < 384 && cells_max >= ng_max * 128)
                                ? std::min(4, std::max(2, cells_max / (ng_max * 128)))
                                : 1;
+#endif
       const dim3 grid128(static_cast<unsigned>(M >> 7), static_cast<unsigned>(ng_max), static_cast<unsigned>(n_splits));
       m5_fitq1_moe_imma_128x128_kernel<false, false><<<grid128, 256, 0, s>>>(
           d_up_descs, d_starts, d_cell_row, nullptr, z_i8, z_scale, z_sum,
           ng_max, K, M, h_out, d_counts);
       return;
     }
+#if defined(CX_ARCH_PACK_ADA)
+    const int n_splits = !d_counts
+                             ? ((dinfo_moe.cc >= 89)
+                                    ? vx::arch::ada::plan_m5_moe_splits(base_ctas, ng_max, cells_max, false, dinfo_moe.sm_count)
+                                    : ((base_ctas < 128 && cells_max >= ng_max * 128)
+                                           ? std::min({4, std::max(1, cells_max / (ng_max * 64)), (128 + base_ctas - 1) / std::max(1, base_ctas)})
+                                           : 1))
+                             : 1;
+#else
     const int n_splits = (!d_counts && base_ctas < 128 && cells_max >= ng_max * 128)
                              ? std::min({4, std::max(1, cells_max / (ng_max * 64)), (128 + base_ctas - 1) / std::max(1, base_ctas)})
                              : 1;
+#endif
     const dim3 grid128(static_cast<unsigned>(M >> 7), static_cast<unsigned>(ng_max), static_cast<unsigned>(n_splits));
     m5_fitq1_moe_imma_128x64_kernel<false, false><<<grid128, 256, 0, s>>>(
         d_up_descs, d_starts, d_cell_row, nullptr, z_i8, z_scale, z_sum,
@@ -4656,14 +4695,34 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
                               float* cell_tmp, float* z_out, cudaStream_t s,
                               const int32_t* d_counts) {
   if (ng_max <= 0 || cells_max <= 0 || K <= 0 || M <= 0) return;
+  int dev_moe = 0;
+  (void)cudaGetDevice(&dev_moe);
+  const auto dinfo_moe = vx::gpu::query_device_exec_info(dev_moe);
+  const bool sm80_ok = dinfo_moe.cc >= 80;
   const dim3 grid4(static_cast<unsigned>((M + 63) >> 6), static_cast<unsigned>(ng_max));
-  const bool use_imma = !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
+  const bool use_imma = sm80_ok && !exact_mode && !det_mode && !decode_fast && ((K & 31) == 0);
   if (use_imma && (M & 127) == 0 && ((reinterpret_cast<uintptr_t>(h_i8) & 15u) == 0u)) {
     const int base_ctas = (M >> 7) * ng_max;
+#if defined(CX_ARCH_PACK_ADA)
+    const auto ada_tel = (dinfo_moe.cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev_moe, s) : vx::arch::ada::AdaDeviceTelemetry{};
+    const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+    const size_t h_bytes = static_cast<size_t>(cells_max) * static_cast<size_t>(K);
+    vx::arch::ada::AdaL2PersistGuard l2_h(
+        s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
+        (dinfo_moe.cc >= 89) ? const_cast<void*>(static_cast<const void*>(h_i8)) : nullptr, h_bytes);
+#endif
     if (!d_counts && cells_max >= ng_max * 72) {
+#if defined(CX_ARCH_PACK_ADA)
+      const int n_splits = (dinfo_moe.cc >= 89)
+                               ? vx::arch::ada::plan_m5_moe_splits(base_ctas, ng_max, cells_max, true, dinfo_moe.sm_count)
+                               : ((base_ctas < 384 && cells_max >= ng_max * 128)
+                                      ? std::min(4, std::max(2, cells_max / (ng_max * 128)))
+                                      : 1);
+#else
       const int n_splits = (base_ctas < 384 && cells_max >= ng_max * 128)
                                ? std::min(4, std::max(2, cells_max / (ng_max * 128)))
                                : 1;
+#endif
       const dim3 grid128(static_cast<unsigned>(M >> 7), static_cast<unsigned>(ng_max), static_cast<unsigned>(n_splits));
       if (atomic_out) {
         m5_fitq1_moe_imma_128x128_kernel<true, true><<<grid128, 256, 0, s>>>(
@@ -4676,9 +4735,19 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
       }
       return;
     }
+#if defined(CX_ARCH_PACK_ADA)
+    const int n_splits = !d_counts
+                             ? ((dinfo_moe.cc >= 89)
+                                    ? vx::arch::ada::plan_m5_moe_splits(base_ctas, ng_max, cells_max, false, dinfo_moe.sm_count)
+                                    : ((base_ctas < 128 && cells_max >= ng_max * 128)
+                                           ? std::min({4, std::max(1, cells_max / (ng_max * 64)), (128 + base_ctas - 1) / std::max(1, base_ctas)})
+                                           : 1))
+                             : 1;
+#else
     const int n_splits = (!d_counts && base_ctas < 128 && cells_max >= ng_max * 128)
                              ? std::min({4, std::max(1, cells_max / (ng_max * 64)), (128 + base_ctas - 1) / std::max(1, base_ctas)})
                              : 1;
+#endif
     const dim3 grid128(static_cast<unsigned>(M >> 7), static_cast<unsigned>(ng_max), static_cast<unsigned>(n_splits));
     if (atomic_out) {
       m5_fitq1_moe_imma_128x64_kernel<true, true><<<grid128, 256, 0, s>>>(

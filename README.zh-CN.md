@@ -11,6 +11,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="许可证：MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 生态统一收敛（`AmpereXceed` · `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier`）** — 面向 NVIDIA Ampere（`sm_80` A100/CMP 170HX 与 `sm_86` RTX 30xx） 由 `CUDAXceed v1.0.0` SSOT 同步生成。
+> - 从 **CUDAXceed v1.0.0 SSOT** 通过 `fork/profile.cmake`（`ampere;portable` 架构包，`VX_CUDA_ARCH=80-real;86-real`）1:1 同步导出。
+> - 完整保留 Ampere FITQ 1.0、AVX-VNNI、Mistral 5 Waves 1–6、Pixtral 视觉与 Gemma 4 SigLIP/Q4 FWHT，并合入 **DeepSeek-V4.1**、**Hyper Waves 1A–2**（zero-spill `audit_ptxas_spills.py`）、**#51 拓扑规划**、**PR #63 sparse skip-cuBLAS**、**PR #58 `logprobs`** 与 `/v1/embeddings`。
+> - 内建统一的 **Dense/VLM v1.0.0**（`vx dense`），涵盖 INT4 TC 预填充、82-SM Split-K、`DP=2 DFlash-2`、WDDM 内存保护与轻量三语 WebUI。
+> - 已通过 Linux GCC 13.3 `-Werror` **27/27 CTest PASS**（0 警告）；正式打标发布 `v1.0.0` 前将完成低显存/高显存 Vast.ai 实机基准测试。
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **AmpereXceed** 是一款专为 **NVIDIA Ampere (`sm_80` + `sm_86`)** 打造的独立 C++20/CUDA 推理引擎。
 
 面向 **A100 40/80 GB**、**完全解锁版 CMP 170HX 64/80 GB** 以及 **RTX 30 系列 / A40 / A6000**：

@@ -3060,7 +3060,9 @@ namespace vx::offload {
       VX_CK(cudaLaunchHostFunc(st, &Impl::mmap_pull_host_cb, this));
       return;
     }
-    const int def_ctas = cfg.tier ? std::max(vx::gpu::recommended_pull_ctas(sm_count), 8) : vx::gpu::recommended_pull_ctas(sm_count);
+    const int def_ctas = cfg.tier
+                             ? std::max(vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc), 8)
+                             : vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc);
     const int n_ctas = cfg.pull_ctas > 0 ? cfg.pull_ctas : def_ctas;
     gpu::k_pull<<<n_ctas, 256, 0, st>>>(D, l);
     VX_CK(cudaGetLastError());
@@ -3070,7 +3072,9 @@ namespace vx::offload {
     if (!cfg.pull_async || pull_forked) fail("s3: pull_begin without pull_async or twice in layer {}", l);
     VX_CK(cudaEventRecord(ev_plan, st));
     VX_CK(cudaStreamWaitEvent(pull_st, ev_plan, 0));
-    const int def_ctas = cfg.tier ? std::max(vx::gpu::recommended_pull_ctas(sm_count), 8) : vx::gpu::recommended_pull_ctas(sm_count);
+    const int def_ctas = cfg.tier
+                             ? std::max(vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc), 8)
+                             : vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc);
     const int n_ctas = cfg.pull_ctas > 0 ? cfg.pull_ctas : def_ctas;
     gpu::k_pull<<<n_ctas, 256, 0, pull_st>>>(D, l);
     VX_CK(cudaGetLastError());

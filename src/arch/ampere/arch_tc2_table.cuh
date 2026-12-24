@@ -8,7 +8,7 @@
 // Runtime cold-L2 autotune cache (schema 3) remains primary; this table provides accurate static fallback
 // when VX_AUTOTUNE_TC2=0 is requested.
 
-namespace vx::arch {
+namespace vx::arch::ampere_tc2 {
 
 inline constexpr bool tc2_static_winner(int type, int K, int M, int T,
                                         int cc_major, int cc_minor,
@@ -34,4 +34,4 @@ inline constexpr bool tc2_static_use_v3(int /*R*/, int /*K*/, int /*M*/, bool /*
   return false;  // sm_80 uses m16n8k16 (code=3), never Volta sm_70 m8n8k4 v3
 }
 
-}  // namespace vx::arch
+}  // namespace vx::arch::ampere_tc2

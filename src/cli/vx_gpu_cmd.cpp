@@ -618,9 +618,11 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
     const int f_q = gpu::kernel_check(mf, mb, dev, rows, has(o, "timing"));
     const int f_m5 = mistral5::run_synthetic_kcheck(dev);
     std::printf("mistral5 synthetic kernel check: %d failure(s)\n", f_m5);
+    const int f_m5_col = mistral5::run_m5_synthetic_kcheck(dev);
+    std::printf("mistral5 vtq_mod synthetic collective check: %d failure(s)\n", f_m5_col);
     const int f_g4 = gemma4::run_synthetic_kcheck(dev);
     std::printf("gemma4 synthetic kernel check: %d failure(s)\n", f_g4);
-    return (f_q == 0 && f_m5 == 0 && f_g4 == 0) ? 0 : 2;
+    return (f_q == 0 && f_m5 == 0 && f_m5_col == 0 && f_g4 == 0) ? 0 : 2;
   }
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
@@ -1116,16 +1118,14 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
 
 int cmd_split(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty())
-    fail("usage: vx split <model.gguf> [--stages auto|0,1,..] [--split auto|B1,B2,..] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]");
+    fail("usage: vx split <model.gguf> [--stages auto|0,1,..] [--split auto|B1,B2,..] [--parallel|--gpu-mode auto|pp|split|tp_ep|hybrid|peer] [--gpu-share 70:30] [--kv f16|k32|f32|i8]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   Opt eff = o;
   if (!has(eff, "stages")) eff["stages"] = has(eff, "cards") ? get(eff, "cards") : "auto";
   const gpu::Config c = run_config(eff, 4, 4096);
   const multi::PipelineConfig pc = multi::pipeline_from_options(eff, c, mf, mb);
-  const char* mode_s = pc.mode == multi::ParallelMode::TpEp ? "tp_ep"
-                     : pc.mode == multi::ParallelMode::Hybrid ? "hybrid"
-                     : "pp";
+  const char* mode_s = multi::parallel_mode_name(pc.mode);
   std::printf("split: mode=%s link=%s stages=%zu\n", mode_s, pc.link.c_str(), pc.stages.size());
   for (size_t k = 0; k < pc.stages.size(); ++k) {
     const auto& s = pc.stages[k];

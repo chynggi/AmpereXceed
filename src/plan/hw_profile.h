@@ -198,10 +198,12 @@ inline double estimate_stage_cpu_lane_gbs(double measured_host_bw_gbs, int physi
 // bandwidth probing was skipped (e.g., --no-gpu or --no-link).
 inline double estimate_unprobed_hbm_gbs(int cc_major, int cc_minor, uint64_t vram_total,
                                         int mem_clock_max_mhz = 0, bool integrated = false) {
-  if (integrated) {
+  const int cc = cc_major * 10 + cc_minor;
+  if (integrated || cc == 121) {
+    // DGX Spark GB10 (sm_121a, 128 GB LPDDR5X UMA): 227 GB/s measured unified memory bandwidth.
+    if (cc == 121) return 227.0;
     return vram_total >= (32ULL << 30) ? 200.0 : 110.0;
   }
-  const int cc = cc_major * 10 + cc_minor;
   if (cc == 70) {  // Volta HBM2 (4096-bit)
     if (mem_clock_max_mhz > 0) {
       return std::clamp((2.0 * static_cast<double>(mem_clock_max_mhz) * 512.0 / 1000.0) * 0.92, 650.0, 950.0);
@@ -230,15 +232,26 @@ inline double estimate_unprobed_hbm_gbs(int cc_major, int cc_minor, uint64_t vra
   } else if (vram_total < 36'000'000'000ULL) {
     bus_bytes = (cc >= 120 && vram_total >= 28'000'000'000ULL) ? 64.0 : 48.0;
   } else {
-    bus_bytes = 48.0;
+    // RTX PRO 6000 Blackwell (96 GB, sm_120a) uses a full 512-bit (64 B) GDDR7 bus (1,792 GB/s peak).
+    bus_bytes = (cc >= 120 && vram_total >= 80'000'000'000ULL) ? 64.0 : 48.0;
   }
   double pin_gbps = 14.0;
   if (cc > 0 && cc <= 62) pin_gbps = 8.5;
   else if (cc <= 75) pin_gbps = 12.5;
   else if (cc <= 86) pin_gbps = (vram_total >= 20'000'000'000ULL && vram_total < 36'000'000'000ULL) ? 17.5 : 14.0;
   else if (cc <= 89) pin_gbps = (vram_total >= 20'000'000'000ULL) ? 19.0 : 16.5;
-  else if (cc >= 120) pin_gbps = (vram_total < 10'000'000'000ULL) ? 18.0 : 26.0;
+  else if (cc >= 120) pin_gbps = (vram_total < 10'000'000'000ULL) ? 24.0 : 28.0;
   return std::max(120.0, bus_bytes * pin_gbps * 0.88);
+}
+
+// True when device is Grace Blackwell DGX Spark GB10 (sm_121a integrated 128 GB LPDDR5X UMA).
+inline constexpr bool is_blackwell_uma(int cc_major, int cc_minor, bool integrated = false) {
+  return (cc_major == 12 && cc_minor == 1) || (cc_major == 12 && integrated);
+}
+
+// True when host-to-device PCIe link is PCIe Gen5 x16 class (>= 42 GB/s measured).
+inline constexpr bool is_pcie_gen5_link(double link_gbs) {
+  return link_gbs >= 42.0;
 }
 
 // Unified analytical fallback hit-rate curve h(fv) = fv^0.58 when measured routing popularity points are not provided.

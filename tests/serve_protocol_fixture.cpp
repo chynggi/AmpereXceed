@@ -2,15 +2,19 @@
 #include "core/parse_util.h"
 #include "serve/anthropic.h"
 #include "serve/backend.h"
+#include "serve/bundle_discovery.h"
 #include "serve/chat_template.h"
 #include "serve/cli.h"
 #include "serve/grammar.h"
 #include "serve/http_server.h"
+#include "serve/logprobs.h"
 #include "serve/ollama.h"
 #include "serve/openai.h"
 #include "serve/prefix_disk_cache.h"
+#include "serve/remote_image.h"
 #include "serve/sched.h"
 #include "serve/selection_opts.h"
+#include "serve/think_tracker.h"
 #include "serve/tokenizer.h"
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
@@ -92,7 +96,7 @@ vx::serve::VocabData make_test_vocab(const std::string& tmpl) {
 }
 
 // Deterministic scripted backend: emits an exact sequence of token IDs one token per decode step.
-struct ScriptedBackend final : vx::serve::Backend {
+struct ScriptedBackend : vx::serve::Backend {
   vx::serve::BackendInfo bi;
   mutable std::mutex mu;
   std::vector<int32_t> script;
@@ -103,6 +107,8 @@ struct ScriptedBackend final : vx::serve::Backend {
   std::shared_ptr<const vx::spec::Grammar> last_grammar;
   vx::serve::BackendStats st;
   bool throw_fault = false;
+  int decode_delay_ms = 0;
+  std::atomic<int> decode_calls{0};
 
   explicit ScriptedBackend(int32_t n_vocab, int32_t eos_id) {
     bi.name = "scripted-mock";
@@ -170,8 +176,15 @@ struct ScriptedBackend final : vx::serve::Backend {
   }
 
   void decode(std::vector<vx::serve::DecodeItem>& items) override {
+    int delay_ms = 0;
+    {
+      std::lock_guard lk(mu);
+      delay_ms = decode_delay_ms;
+    }
+    if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     std::lock_guard lk(mu);
     ++st.windows;
+    decode_calls.fetch_add(1, std::memory_order_release);
     for (auto& it : items) {
       ++st.decode_rows;
       if (it.cfg && it.cfg->grammar) last_grammar = it.cfg->grammar;
@@ -6514,6 +6527,1113 @@ void test_v080_codex_r1_regressions() {
   }
 }
 
+void test_v040_usability_suite() {
+  namespace fs = std::filesystem;
+
+  // 1) Shared bundle_discovery, cache list/rm, TOML/JSON config, Levenshtein + parse_serve_argv
+  {
+    const fs::path tmp = fs::temp_directory_path() / "vx_v040_usability_disc";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    const fs::path d_gguf = tmp / "qwen-split";
+    const fs::path d_fitq = tmp / "muse-fitq";
+    fs::create_directories(d_gguf, ec);
+    fs::create_directories(d_fitq, ec);
+    auto write_min_gguf = [](const fs::path& p, size_t total_size = 24) {
+      std::ofstream f(p, std::ios::binary);
+      const uint32_t ver = 3;
+      const uint64_t zero = 0;
+      f.write("GGUF", 4);
+      f.write(reinterpret_cast<const char*>(&ver), 4);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      if (total_size > 24) {
+        std::string pad(total_size - 24, '\0');
+        f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+      }
+    };
+    {
+      write_min_gguf(d_gguf / "qwen-Q4_K_M-00001-of-00002.gguf", 1000);
+      write_min_gguf(d_gguf / "qwen-Q4_K_M-00002-of-00002.gguf", 1500);
+      std::ofstream(d_gguf / "qwen-mtp.vxd", std::ios::binary) << std::string(128, 'M');
+      std::ofstream(d_gguf / "qwen-mmproj.gguf", std::ios::binary) << std::string(256, 'V');
+      std::ofstream(d_fitq / "muse-FITQ_T3P5.fitq", std::ios::binary) << std::string(2048, 'F');
+    }
+
+    const auto b1 = vx::serve::discover_serve_bundle(d_gguf, false, false);
+    check(b1.model_path.filename() == "qwen-Q4_K_M-00001-of-00002.gguf" && b1.shard_count == 2 && b1.total_bytes == 2500,
+          "v040: discover_serve_bundle resolves split GGUF shard 1 and sums bytes");
+    check(b1.drafter_path.filename() == "qwen-mtp.vxd" && b1.vision_path.filename() == "qwen-mmproj.gguf",
+          "v040: discover_serve_bundle finds sibling .vxd drafter and mmproj");
+    const auto b1_no = vx::serve::discover_serve_bundle(d_gguf, true, true);
+    check(b1_no.drafter_path.empty() && b1_no.vision_path.empty(),
+          "v040: discover_serve_bundle respects no_drafter and no_vision");
+    const auto b2 = vx::serve::discover_serve_bundle(d_fitq, false, false);
+    check(b2.is_fitq && b2.model_path.filename() == "muse-FITQ_T3P5.fitq",
+          "v040: discover_serve_bundle detects .fitq");
+
+    const auto scanned = vx::serve::scan_serve_models_dir(tmp);
+    check(scanned.size() == 2, "v040: scan_serve_models_dir discovers 2 distinct bundles");
+
+    const auto listed = vx::serve::list_cached_serve_models({}, tmp);
+    check(listed.size() == 2, "v040: list_cached_serve_models finds 2 cached models");
+    std::string removed_id, rm_err;
+    check(!vx::serve::remove_cached_serve_model("muse", removed_id, rm_err, tmp),
+          "v040: remove_cached_serve_model refuses fuzzy substring 'muse'");
+    check(vx::serve::remove_cached_serve_model("muse-FITQ_T3P5", removed_id, rm_err, tmp) &&
+              removed_id == "muse-fitq/muse-FITQ_T3P5",
+          "v040: remove_cached_serve_model deletes unique bare match and reports stable subdir-qualified ID");
+    check(vx::serve::list_cached_serve_models({}, tmp).size() == 1,
+          "v040: 1 cached model remains after remove");
+
+    // TOML + JSON config loading + parse_serve_argv integration (`--config`, `--ctx auto`, `--cors-origin`, `--alias`, typo hint)
+    const fs::path cfg_toml = tmp / "vx.toml";
+    const fs::path cfg_json = tmp / "vx.json";
+    {
+      std::ofstream(cfg_toml, std::ios::binary)
+          << "[serve]\nport = 8123\ncors_origin = \"https://ui.local\"\nctx = \"auto\"\nalias = \"cfg-model\"\n";
+      std::ofstream(cfg_json, std::ios::binary)
+          << R"({"host":"127.0.0.1","port":8124,"no_vision":true,"models_dir":"./m"})";
+    }
+    std::map<std::string, std::string> kv;
+    std::string cerr;
+    check(vx::serve::load_serve_config_file(cfg_toml, kv, cerr) && kv["port"] == "8123" && kv["cors-origin"] == "https://ui.local",
+          "v040: load_serve_config_file parses TOML");
+    check(vx::serve::load_serve_config_file(cfg_json, kv, cerr) && kv["port"] == "8124" && kv["no-vision"] == "true",
+          "v040: load_serve_config_file parses JSON");
+
+    auto run_parse = [](std::vector<std::string> args) {
+      std::vector<char*> ptrs;
+      for (auto& s : args) ptrs.push_back(s.data());
+      return vx::serve::parse_serve_argv(static_cast<int>(ptrs.size()), ptrs.data(), 0);
+    };
+    const auto parsed = run_parse({"--config", cfg_toml.string(), "--port", "9001"});
+    check(parsed.at("port") == "9001" && parsed.at("cors-allow-origin") == "https://ui.local" &&
+              parsed.at("model-id") == "cfg-model" && parsed.at("ctx-auto") == "1" && !parsed.count("ctx"),
+          "v040: parse_serve_argv loads --config, CLI overrides config, normalizes --ctx auto / --cors-origin / --alias");
+
+    bool saw_typo_hint = false;
+    try {
+      (void)run_parse({"--prot", "8080"});
+    } catch (const std::exception& e) {
+      saw_typo_hint = std::string(e.what()).find("did you mean '--port'") != std::string::npos;
+    }
+    check(saw_typo_hint, "v040: parse_serve_argv emits Levenshtein did-you-mean hint for unknown flag");
+    fs::remove_all(tmp, ec);
+  }
+
+  // 2) Live HTTP server tests:
+  //    - Async early startup (/health -> 503 {"status":"loading"} -> publish_api -> 200 {"status":"ok"})
+  //    - Content-negotiated GET / (HTML WebUI vs "Ollama is running") + unconditional GET /ui
+  //    - OpenAI Responses API: POST /v1/responses (non-stream + SSE + reasoning + tool_calls + previous_response_id + store:false), GET/DELETE /v1/responses/{id}
+  //    - Ollama /api/embed (single + batch + dimensions) and /api/embeddings
+  //    - Router Mode: multi-model catalog on /v1/models & /api/tags, POST /v1/models/load & /v1/models/unload, --cors-origin
+  {
+    const std::string tmpl_src =
+        "{%- for m in messages -%}"
+        "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+        "{%- endfor -%}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    auto vd = make_test_vocab(tmpl_src);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+
+    struct EmbedScriptedBackend final : ScriptedBackend {
+      using ScriptedBackend::ScriptedBackend;
+      bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+        out.assign(8, 0.0f);
+        double n2 = 0.0;
+        for (size_t i = 0; i < out.size(); ++i) {
+          out[i] = static_cast<float>((tokens.empty() ? 1 : tokens[i % tokens.size()]) + static_cast<int>(i) + 1);
+          n2 += static_cast<double>(out[i]) * static_cast<double>(out[i]);
+        }
+        const float inv = (n2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(n2)) : 1.0f;
+        for (float& v : out) v *= inv;
+        return true;
+      }
+    };
+    EmbedScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.max_active = 4;
+    sc.park_slots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+
+    vx::serve::ApiConfig ac;
+    ac.model_id = "qwen4-usability";
+    ac.thinking_default = true;
+    ac.reuse = false;
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.cors_allow_origin = "*";
+    hc.threads = 8;
+
+    // Start server in async loading state (nullptr Api*)
+    vx::serve::HttpServer svr(static_cast<vx::serve::Api*>(nullptr), hc);
+    svr.set_loading_state(true, "qwen4-usability");
+    svr.set_model_catalog({
+        vx::serve::HttpModelEntry{"qwen4-usability", vx::serve::ModelMeta{}, false},
+        vx::serve::HttpModelEntry{"gemma4-31b-local", vx::serve::ModelMeta{}, false},
+    });
+    svr.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+      const auto j = json::parse(body);
+      const std::string target = j.value("model", "");
+      if (target.empty()) return vx::serve::HttpReply{400, "application/json", R"({"error":{"message":"model required"}})"};
+      publish(&api);
+      return vx::serve::HttpReply{200, "application/json", json{{"status", "loaded"}, {"model", target}, {"loaded", true}}.dump()};
+    });
+    svr.set_unload_handler([&](std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+      publish(nullptr);
+      return vx::serve::HttpReply{200, "application/json", R"({"status":"unloaded","loaded":false})"};
+    });
+    svr.start();
+
+    httplib::Client cli("127.0.0.1", svr.port());
+    cli.set_read_timeout(10);
+
+    // 2a. Early loading state -> /health returns 503 {"status":"loading","model":"qwen4-usability"}
+    {
+      auto r = cli.Get("/health");
+      check(r && r->status == 503, "v040: /health returns 503 while loading");
+      const json hj = json::parse(r->body);
+      check(hj["status"] == "loading" && hj["model"] == "qwen4-usability", "v040: /health loading payload matches");
+      check(r->get_header_value("Access-Control-Allow-Origin") == "*", "v040: default CORS header is '*'");
+    }
+
+    // 2b. Content-negotiated GET / (HTML vs Ollama plain text) + unconditional GET /ui
+    {
+      auto r_plain = cli.Get("/");
+      check(r_plain && r_plain->status == 200 && r_plain->body == "Ollama is running",
+            "v040: GET / without text/html returns Ollama plain text");
+      auto r_html = cli.Get("/", httplib::Headers{{"Accept", "text/html,application/xhtml+xml"}});
+      check(r_html && r_html->status == 200 &&
+                r_html->get_header_value("Content-Type").find("text/html") != std::string::npos &&
+                r_html->body.find("CUDAXceed WebUI") != std::string::npos &&
+                r_html->body.find("I18N") != std::string::npos,
+            "v040: GET / with Accept: text/html serves CUDAXceed bilingual WebUI");
+      auto r_ui = cli.Get("/ui");
+      check(r_ui && r_ui->status == 200 &&
+                r_ui->get_header_value("Content-Type").find("text/html") != std::string::npos &&
+                r_ui->body.find("CUDAXceed WebUI") != std::string::npos &&
+                r_ui->body.find("editingState") != std::string::npos &&
+                r_ui->body.find("editBanner") != std::string::npos &&
+                r_ui->body.find("clearEditMode") != std::string::npos &&
+                r_ui->body.find("Browser storage is full") != std::string::npos &&
+                r_ui->body.find("chats.slice(0, 40)") == std::string::npos,
+            "v040: GET /ui serves R2/R12 hardened CUDAXceed WebUI with editingState + #editBanner + storage-full warning");
+    }
+
+    // 2c. Publish active API -> /health becomes 200 ok; /v1/models & /api/tags list full multi-model catalog
+    svr.publish_api(&api);
+    {
+      auto r_h = cli.Get("/health");
+      check(r_h && r_h->status == 200 && json::parse(r_h->body)["status"] == "ok",
+            "v040: /health flips to 200 ok after publish_api");
+      auto r_m = cli.Get("/v1/models");
+      check(r_m && r_m->status == 200, "v040: GET /v1/models -> 200");
+      const json mj = json::parse(r_m->body);
+      check(mj["data"].size() == 2 && mj["data"][0]["loaded"] == true && mj["data"][1]["loaded"] == false,
+            "v040: /v1/models lists full catalog with loaded state");
+      auto r_t = cli.Get("/api/tags");
+      check(r_t && r_t->status == 200 && json::parse(r_t->body)["models"].size() == 2,
+            "v040: /api/tags lists all catalog models");
+    }
+
+    // 2d. OpenAI Responses API: non-stream + previous_response_id + GET + DELETE + store:false + SSE
+    {
+      auto t1 = tok.encode("<think>step1</think>Answer One", true);
+      t1.push_back(tok.data().eos);
+      backend.set_script(t1);
+      auto r1 = cli.Post("/v1/responses",
+                         R"({"model":"qwen4-usability","instructions":"Be concise.","input":"First question","temperature":0})",
+                         "application/json");
+      check(r1 && r1->status == 200, "v040: POST /v1/responses non-stream -> 200");
+      const json j1 = json::parse(r1->body);
+      const std::string id1 = j1["id"].get<std::string>();
+      check(j1["object"] == "response" && j1["status"] == "completed" && j1["output_text"] == "Answer One",
+            "v040: /v1/responses returns canonical object + output_text");
+
+      // GET /v1/responses/{id}
+      auto rg = cli.Get(("/v1/responses/" + id1).c_str());
+      check(rg && rg->status == 200 && json::parse(rg->body)["id"] == id1,
+            "v040: GET /v1/responses/{id} retrieves stored response");
+
+      // Multi-turn continuation via previous_response_id
+      auto t2 = tok.encode("Answer Two", true);
+      t2.push_back(tok.data().eos);
+      backend.set_script(t2);
+      auto r2 = cli.Post("/v1/responses",
+                         json{{"model", "qwen4-usability"}, {"previous_response_id", id1}, {"input", "Follow up"}, {"temperature", 0}}.dump(),
+                         "application/json");
+      check(r2 && r2->status == 200, "v040: POST /v1/responses with previous_response_id -> 200");
+      const json j2 = json::parse(r2->body);
+      check(j2["previous_response_id"] == id1 && j2["output_text"] == "Answer Two",
+            "v040: previous_response_id echoes and continues turn");
+
+      // Unknown previous_response_id -> 400
+      auto r_bad_prev = cli.Post("/v1/responses",
+                                 R"({"model":"qwen4-usability","previous_response_id":"resp_nonexistent","input":"hi"})",
+                                 "application/json");
+      check(r_bad_prev && r_bad_prev->status == 400, "v040: unknown previous_response_id -> 400");
+
+      // DELETE /v1/responses/{id} -> 200 then GET -> 404
+      auto rd = cli.Delete(("/v1/responses/" + id1).c_str());
+      check(rd && rd->status == 200 && json::parse(rd->body)["deleted"] == true,
+            "v040: DELETE /v1/responses/{id} returns deleted=true");
+      auto rg404 = cli.Get(("/v1/responses/" + id1).c_str());
+      check(rg404 && rg404->status == 404, "v040: GET deleted response returns 404");
+
+      // store: false does not persist
+      auto t3 = tok.encode("Ephemeral", true);
+      t3.push_back(tok.data().eos);
+      backend.set_script(t3);
+      auto r3 = cli.Post("/v1/responses",
+                         R"({"model":"qwen4-usability","input":"temp","store":false,"temperature":0})",
+                         "application/json");
+      check(r3 && r3->status == 200, "v040: store:false -> 200");
+      const std::string id3 = json::parse(r3->body)["id"].get<std::string>();
+      auto rg3 = cli.Get(("/v1/responses/" + id3).c_str());
+      check(rg3 && rg3->status == 404, "v040: store:false response is not persisted");
+
+      // Streaming SSE /v1/responses with reasoning + text + tool_call
+      const std::string s_script =
+          "<think>plan</think>Hi\n<tool_call>\n<function=lookup>\n<parameter=q>\ntest\n</parameter>\n</function>\n</tool_call>";
+      auto ts = tok.encode(s_script, true);
+      ts.push_back(tok.data().eos);
+      backend.set_script(ts);
+      const json sreq = {
+          {"model", "qwen4-usability"},
+          {"input", "run tool"},
+          {"stream", true},
+          {"temperature", 0},
+          {"tools", json::array({json{{"type", "function"}, {"name", "lookup"},
+                                      {"parameters", {{"type", "object"}, {"properties", {{"q", {{"type", "string"}}}}}}}}})},
+      };
+      auto rs = cli.Post("/v1/responses", sreq.dump(), "application/json");
+      check(rs && rs->status == 200, "v040: POST /v1/responses stream=true -> 200");
+      check(rs->body.find("event: response.created\n") != std::string::npos &&
+                rs->body.find("event: response.reasoning_summary_text.delta\n") != std::string::npos &&
+                rs->body.find("event: response.output_text.delta\n") != std::string::npos &&
+                rs->body.find("event: response.function_call_arguments.delta\n") != std::string::npos &&
+                rs->body.find("event: response.completed\n") != std::string::npos,
+            "v040: /v1/responses SSE emits full lifecycle events");
+
+      // R12: Responses SSE persists stored record BEFORE emitting response.completed (0ms immediate GET + previous_response_id)
+      const size_t ev_pos = rs->body.find("event: response.completed\ndata: ");
+      check(ev_pos != std::string::npos, "v040-r12: found response.completed SSE event payload");
+      const size_t line_start = ev_pos + std::strlen("event: response.completed\ndata: ");
+      const size_t line_end = rs->body.find('\n', line_start);
+      const json comp_ev = json::parse(rs->body.substr(line_start, line_end - line_start));
+      const std::string sse_resp_id = comp_ev["response"]["id"].get<std::string>();
+      auto r_imm = cli.Get(("/v1/responses/" + sse_resp_id).c_str());
+      check(r_imm && r_imm->status == 200 && json::parse(r_imm->body)["id"] == sse_resp_id,
+            "v040-r12: immediate GET /v1/responses/{id} succeeds right after SSE response.completed");
+      auto t_follow = tok.encode("Continued", true);
+      t_follow.push_back(tok.data().eos);
+      backend.set_script(t_follow);
+      auto r_follow = cli.Post("/v1/responses",
+                               json{{"model", "qwen4-usability"},
+                                    {"previous_response_id", sse_resp_id},
+                                    {"input", "next turn"},
+                                    {"temperature", 0}}.dump(),
+                               "application/json");
+      check(r_follow && r_follow->status == 200 && json::parse(r_follow->body)["output_text"] == "Continued",
+            "v040-r12: immediate previous_response_id continuation succeeds right after SSE response.completed");
+    }
+
+    // 2e. Ollama /api/embed (single + batch + dimensions) & /api/embeddings
+    {
+      auto re1 = cli.Post("/api/embed", R"({"model":"qwen4-usability","input":["hello","world"],"dimensions":4})", "application/json");
+      check(re1 && re1->status == 200, "v040: POST /api/embed batch -> 200");
+      const json ej1 = json::parse(re1->body);
+      check(ej1["embeddings"].is_array() && ej1["embeddings"].size() == 2 && ej1["embeddings"][0].size() == 4,
+            "v040: /api/embed returns 2 vectors truncated to dimensions=4");
+
+      auto re2 = cli.Post("/api/embeddings", R"({"model":"qwen4-usability","prompt":"hello"})", "application/json");
+      check(re2 && re2->status == 200, "v040: POST /api/embeddings -> 200");
+      const json ej2 = json::parse(re2->body);
+      check(ej2["embedding"].is_array() && ej2["embedding"].size() == 8,
+            "v040: /api/embeddings returns 8-dim vector");
+    }
+
+    // 2f. Router Mode POST /v1/models/unload -> /health 200 loaded:false -> POST /v1/models/load -> /health 200 ok
+    {
+      auto ru = cli.Post("/v1/models/unload", "{}", "application/json");
+      check(ru && ru->status == 200 && json::parse(ru->body)["loaded"] == false,
+            "v040: POST /v1/models/unload -> 200 unloaded");
+      auto rh_un = cli.Get("/health");
+      check(rh_un && rh_un->status == 200 && json::parse(rh_un->body)["loaded"] == false,
+            "v040: /health reports 200 loaded=false in idle Router Mode");
+      auto rl = cli.Post("/v1/models/load", R"({"model":"qwen4-usability"})", "application/json");
+      check(rl && rl->status == 200 && json::parse(rl->body)["loaded"] == true,
+            "v040: POST /v1/models/load reloads model");
+      auto rh_re = cli.Get("/health");
+      check(rh_re && rh_re->status == 200 && json::parse(rh_re->body)["status"] == "ok",
+            "v040: /health is 200 ok after reload");
+    }
+
+    sched.stop();
+    svr.stop();
+  }
+
+  // 3) Part B Codex R1-R12 Hardening Regressions:
+  //    - bundle_discovery: incomplete split rejection, (stem, total) coexistence + invariant shard-1 stem IDs,
+  //      bare m.gguf vs split m.gguf-00001-of-00002 ambiguous rm refusal, trailing-slash/`.`, repo-slug conflict refusal,
+  //      multi-model subdir single-model deletion + empty subdir pruning.
+  {
+    const fs::path rtmp = fs::temp_directory_path() / "vx_v040_r12_hardening";
+    std::error_code ec;
+    fs::remove_all(rtmp, ec);
+    fs::create_directories(rtmp / "org__demo", ec);
+    fs::create_directories(rtmp / "org__multi", ec);
+    auto write_min_gguf = [](const fs::path& p, size_t total_size = 24) {
+      std::ofstream f(p, std::ios::binary);
+      const uint32_t ver = 3;
+      const uint64_t zero = 0;
+      f.write("GGUF", 4);
+      f.write(reinterpret_cast<const char*>(&ver), 4);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      if (total_size > 24) {
+        std::string pad(total_size - 24, '\0');
+        f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+      }
+    };
+    {
+      // Incomplete split (missing shard 2) must be rejected
+      write_min_gguf(rtmp / "broken-00001-of-00002.gguf");
+      // Coexisting (coex, 2) and (coex, 3) split groups
+      write_min_gguf(rtmp / "coex-00001-of-00002.gguf");
+      write_min_gguf(rtmp / "coex-00002-of-00002.gguf");
+      write_min_gguf(rtmp / "coex-00001-of-00003.gguf");
+      write_min_gguf(rtmp / "coex-00002-of-00003.gguf");
+      write_min_gguf(rtmp / "coex-00003-of-00003.gguf");
+      // Single m.gguf + split m.gguf-00001-of-00002.gguf collision
+      write_min_gguf(rtmp / "m.gguf");
+      write_min_gguf(rtmp / "m.gguf-00001-of-00002.gguf");
+      write_min_gguf(rtmp / "m.gguf-00002-of-00002.gguf");
+      // Repo-slug vs root model conflict
+      write_min_gguf(rtmp / "org__demo.gguf");
+      write_min_gguf(rtmp / "org__demo" / "inner.gguf");
+      // Multi-model subdir
+      write_min_gguf(rtmp / "org__multi" / "a.gguf");
+      std::ofstream(rtmp / "org__multi" / "a.gguf.vx_rev", std::ios::binary) << "revA";
+      write_min_gguf(rtmp / "org__multi" / "b.gguf");
+    }
+
+    check(vx::serve::discover_serve_bundle(rtmp / "broken-00001-of-00002.gguf").model_path.empty(),
+          "v040-r12: discover_serve_bundle rejects incomplete split GGUF");
+    const auto scanned = vx::serve::scan_serve_models_dir(rtmp);
+    auto has_id = [&](std::string_view id) {
+      return std::any_of(scanned.begin(), scanned.end(), [&](const auto& b) { return b.model_id == id; });
+    };
+    check(!has_id("broken-00001-of-00002") && !has_id("broken"),
+          "v040-r12: scan_serve_models_dir rejects incomplete split GGUF");
+    check(has_id("coex-00001-of-00002") && has_id("coex-00001-of-00003"),
+          "v040-r12: coexisting (stem, 2) and (stem, 3) split groups get distinct invariant shard-1 IDs");
+
+    std::string rem_id, rem_err;
+    check(!vx::serve::remove_cached_serve_model("m.gguf", rem_id, rem_err, rtmp) &&
+              rem_err.find("ambiguous") != std::string::npos,
+          "v040-r12: remove_cached_serve_model refuses ambiguous bare m.gguf colliding with split short stem");
+    check(!vx::serve::remove_cached_serve_model("org__demo", rem_id, rem_err, rtmp) &&
+              rem_err.find("hf:org/repo") != std::string::npos,
+          "v040-r12: remove_cached_serve_model refuses bare org__demo colliding with repo dir and root model");
+    check(vx::serve::remove_cached_serve_model("hf:org/demo", rem_id, rem_err, rtmp) &&
+              !fs::exists(rtmp / "org__demo", ec) && fs::exists(rtmp / "org__demo.gguf", ec),
+          "v040-r12: explicit hf:org/demo removes repo dir without touching root org__demo.gguf");
+
+    const fs::path trailing_slash = rtmp / "";
+    const fs::path dot_root = rtmp / ".";
+    check(vx::serve::remove_cached_serve_model("coex-00001-of-00002", rem_id, rem_err, trailing_slash) &&
+              !fs::exists(rtmp / "coex-00001-of-00002.gguf", ec) &&
+              !fs::exists(rtmp / "coex-00002-of-00002.gguf", ec) &&
+              fs::exists(rtmp / "coex-00001-of-00003.gguf", ec),
+          "v040-r12: trailing-slash remove deletes only target (stem, 2) split shards");
+    const auto after_del = vx::serve::scan_serve_models_dir(rtmp);
+    check(std::any_of(after_del.begin(), after_del.end(),
+                      [](const auto& b) { return b.model_id == "coex-00001-of-00003"; }),
+          "v040-r12: sibling split retains invariant shard-1 stem ID after deletion");
+
+    check(vx::serve::remove_cached_serve_model("a", rem_id, rem_err, dot_root) &&
+              !fs::exists(rtmp / "org__multi" / "a.gguf", ec) &&
+              !fs::exists(rtmp / "org__multi" / "a.gguf.vx_rev", ec) &&
+              fs::exists(rtmp / "org__multi" / "b.gguf", ec),
+          "v040-r12: removing single model in multi-model subdir preserves sibling and cleans .vx_rev");
+    check(vx::serve::remove_cached_serve_model("org__multi/b", rem_id, rem_err, rtmp) &&
+              !fs::exists(rtmp / "org__multi", ec),
+          "v040-r12: removing last model in subdir prunes empty directory");
+
+    fs::remove_all(rtmp, ec);
+  }
+
+  // 4) Part B Codex R12: Initial startup load serialization under swap_mu with concurrent /v1/models/load
+  {
+    const std::string tmpl_src = "{%- for m in messages -%}{{ m['content'] }}{%- endfor -%}";
+    auto vd = make_test_vocab(tmpl_src);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.max_active = 2;
+    sc.park_slots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "init-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.threads = 4;
+
+    vx::serve::HttpServer svr(static_cast<vx::serve::Api*>(nullptr), hc);
+    svr.set_loading_state(true, "init-model");
+    std::atomic<bool> init_done{false};
+    std::atomic<bool> swap_saw_init_done{false};
+    svr.set_swap_handler([&](const std::string&, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+      swap_saw_init_done.store(init_done.load(std::memory_order_acquire), std::memory_order_release);
+      publish(&api);
+      return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","loaded":true,"model":"second-model"})"};
+    });
+    svr.start();
+
+    std::string init_err;
+    std::thread init_th([&]() {
+      (void)svr.load_initial_api(
+          "init-model",
+          [&]() -> vx::serve::Api* {
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            init_done.store(true, std::memory_order_release);
+            return &api;
+          },
+          init_err);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    httplib::Client cli_h("127.0.0.1", svr.port());
+    cli_h.set_read_timeout(10);
+    auto r_h = cli_h.Get("/health");
+    check(r_h && r_h->status == 503 && json::parse(r_h->body)["status"] == "loading",
+          "v040-r12: /health returns 503 loading while load_initial_api is active");
+
+    // Fire concurrent /v1/models/load while load_initial_api holds swap_mu -> must serialize strictly after init_done!
+    auto r_l = cli_h.Post("/v1/models/load", R"({"model":"second-model"})", "application/json");
+    init_th.join();
+    check(r_l && r_l->status == 200 && swap_saw_init_done.load(),
+          "v040-r12: /v1/models/load serializes cleanly behind load_initial_api under swap_mu");
+
+    sched.stop();
+    svr.stop();
+  }
+
+  // 5) Codex R1 P0/P1 Hardening Regressions (Part B):
+  //    - P0-1: Cache-external symlink/junction deletion guard in bundle_discovery
+  //    - AXD P0-2: Stable directory-qualified IDs in scan_serve_models_dir + bare rm ambiguity
+  //    - P1-6: Single-model unload refused (501) when no swap_fn is registered
+  //    - P1-8: /v1/responses validates model (404 unknown without unloading live model) & records actual runtime model_id
+  //    - P1-9: HttpServer shutdown during initial load + waiting /v1/models/load finishes cleanly with zero deadlock
+  //    - P1-10: Unified WebUI auto-loads unloaded model before chat + multi-tab localStorage sync
+  //    - P1-16: parallel_tool_calls:false enforces <=1 tool call + interleaved Text A -> Tool -> Text B in Responses SSE
+  {
+    // 5a. P0-1 & AXD P0-2 in bundle_discovery
+    const fs::path p0tmp = fs::temp_directory_path() / "vx_codex_r1_partb_disc";
+    const fs::path cache_d = p0tmp / "cache";
+    const fs::path outside_d = p0tmp / "outside_secret";
+    std::error_code ec;
+    fs::remove_all(p0tmp, ec);
+    fs::create_directories(cache_d, ec);
+    fs::create_directories(outside_d, ec);
+    auto write_min_gguf = [](const fs::path& p) {
+      std::ofstream f(p, std::ios::binary);
+      const uint32_t ver = 3;
+      const uint64_t zero = 0;
+      f.write("GGUF", 4);
+      f.write(reinterpret_cast<const char*>(&ver), 4);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+      f.write(reinterpret_cast<const char*>(&zero), 8);
+    };
+    write_min_gguf(outside_d / "secret.gguf");
+    const fs::path link_repo = cache_d / "ext__repo";
+    bool link_ok = false;
+#if defined(_WIN32)
+    {
+      const std::string cmd = "cmd /c mklink /J \"" + vx::platform::path_to_utf8(link_repo) + "\" \"" +
+                              vx::platform::path_to_utf8(outside_d) + "\" >NUL 2>&1";
+      link_ok = (std::system(cmd.c_str()) == 0);
+    }
+#else
+    fs::create_directory_symlink(outside_d, link_repo, ec);
+    link_ok = !ec;
+#endif
+    if (link_ok) {
+      std::string rid, rerr;
+      check(!vx::serve::remove_cached_serve_model("hf:ext/repo", rid, rerr, cache_d) &&
+                fs::exists(outside_d / "secret.gguf", ec),
+            "P0-1(serve): remove_cached_serve_model(hf:ext/repo) refuses cache-external symlink/junction");
+      check(!vx::serve::remove_cached_serve_model("ext__repo/secret", rid, rerr, cache_d) &&
+                fs::exists(outside_d / "secret.gguf", ec),
+            "P0-1(serve): remove_cached_serve_model refuses file inside cache-external symlink/junction");
+      fs::remove(link_repo, ec);
+    }
+
+    fs::create_directories(cache_d / "b__repo", ec);
+    write_min_gguf(cache_d / "b__repo" / "m.gguf");
+    const auto s1 = vx::serve::scan_serve_models_dir(cache_d);
+    check(s1.size() == 1 && s1[0].model_id == "b__repo/m",
+          "AXD P0-2(serve): lone subdir model gets stable ID 'b__repo/m'");
+    fs::create_directories(cache_d / "a__repo", ec);
+    write_min_gguf(cache_d / "a__repo" / "m.gguf");
+    const auto s2 = vx::serve::scan_serve_models_dir(cache_d);
+    check(s2.size() == 2 &&
+              std::any_of(s2.begin(), s2.end(), [](const auto& b) { return b.model_id == "a__repo/m"; }) &&
+              std::any_of(s2.begin(), s2.end(), [](const auto& b) { return b.model_id == "b__repo/m"; }),
+          "AXD P0-2(serve): adding a__repo/m.gguf keeps b__repo/m ID invariant");
+    std::string rid, rerr;
+    check(!vx::serve::remove_cached_serve_model("m", rid, rerr, cache_d) &&
+              rerr.find("ambiguous") != std::string::npos,
+          "AXD P0-2(serve): bare rm 'm' refuses when ambiguous across subdirs");
+    write_min_gguf(cache_d / "m.gguf");
+    check(vx::serve::remove_cached_serve_model("m", rid, rerr, cache_d) && rid == "m" &&
+              !fs::exists(cache_d / "m.gguf", ec) &&
+              fs::exists(cache_d / "a__repo" / "m.gguf", ec) &&
+              fs::exists(cache_d / "b__repo" / "m.gguf", ec),
+          "AXD P0-2(serve): bare rm 'm' deletes ONLY exact root match");
+    fs::remove_all(p0tmp, ec);
+
+    // 5b. P1-6 (unload without swap_fn -> 501), P1-8 (/v1/responses unknown model 404 + actual model_id),
+    //     P1-10 (WebUI auto-load + multi-tab sync), P1-16 (parallel_tool_calls:false + interleaved Text A -> Tool -> Text B)
+    const std::string tmpl_src =
+        "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}<|im_start|>assistant\n";
+    auto vd = make_test_vocab(tmpl_src);
+    vx::serve::Tokenizer tok(vd);
+    vx::serve::ChatTemplate tmpl(tmpl_src, "", "<|im_end|>");
+    auto trie = make_trie(tok);
+    ScriptedBackend backend(tok.n_vocab(), tok.data().eos);
+    vx::serve::SchedConfig sc;
+    sc.max_active = 2;
+    sc.park_slots = 0;
+    vx::serve::Scheduler sched(backend, sc);
+    vx::serve::ApiConfig ac;
+    ac.model_id = "actual-runtime-model";
+    vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+    vx::serve::HttpConfig hc;
+    hc.host = "127.0.0.1";
+    hc.port = 0;
+    hc.threads = 4;
+    vx::serve::HttpServer svr(&api, hc);
+    // Register unload WITHOUT swap_fn -> must refuse 501 (P1-6)
+    svr.set_unload_handler([](std::function<void(vx::serve::Api*)>) -> vx::serve::HttpReply {
+      return vx::serve::HttpReply{200, "application/json", R"({"status":"unloaded"})"};
+    });
+    svr.start();
+    httplib::Client cli("127.0.0.1", svr.port());
+    cli.set_read_timeout(10);
+
+    auto r_un501 = cli.Post("/v1/models/unload", "{}", "application/json");
+    check(r_un501 && r_un501->status == 501,
+          "P1-6(serve): POST /v1/models/unload returns 501 when swap_fn is absent");
+
+    // P1-8: unknown model on /v1/responses (non-stream + stream) -> 404 without unloading active model
+    auto r_unk1 = cli.Post("/v1/responses", R"({"model":"wrong-model","input":"hi"})", "application/json");
+    auto r_unk2 = cli.Post("/v1/responses", R"({"model":"wrong-model","input":"hi","stream":true})", "application/json");
+    check(r_unk1 && r_unk1->status == 404 && r_unk2 && r_unk2->status == 404,
+          "P1-8(serve): /v1/responses rejects unknown model with 404 (stream & non-stream)");
+    auto r_ok_health = cli.Get("/health");
+    check(r_ok_health && r_ok_health->status == 200,
+          "P1-8(serve): live model remains healthy after unknown /v1/responses model request");
+
+    // P1-8: omitted model returns actual runtime model_id in non-stream and stream
+    auto tok_hi = tok.encode("Hello", true);
+    tok_hi.push_back(tok.data().eos);
+    backend.set_script(tok_hi);
+    auto r_def = cli.Post("/v1/responses", R"({"input":"hi","temperature":0})", "application/json");
+    check(r_def && r_def->status == 200 && json::parse(r_def->body)["model"] == "actual-runtime-model",
+          "P1-8(serve): /v1/responses non-stream reports actual runtime model_id");
+
+    // P1-16: parallel_tool_calls:false enforces <=1 tool call even under non-strict tool_choice=auto
+    auto tok_2tc = tok.encode(
+        "<tool_call>\n<function=lookup>\n<parameter=q>\nfirst\n</parameter>\n</function>\n</tool_call>\n"
+        "<tool_call>\n<function=lookup>\n<parameter=q>\nsecond\n</parameter>\n</function>\n</tool_call>",
+        true);
+    tok_2tc.push_back(tok.data().eos);
+    backend.set_script(tok_2tc);
+    const json p_req = {
+        {"model", "actual-runtime-model"},
+        {"messages", {{{"role", "user"}, {"content", "call tools"}}}},
+        {"parallel_tool_calls", false},
+        {"temperature", 0},
+        {"tools", json::array({json{{"type", "function"},
+                                    {"function", {{"name", "lookup"}, {"parameters", {{"type", "object"}, {"properties", {{"q", {{"type", "string"}}}}}}}}}}})},
+    };
+    auto r_np = cli.Post("/v1/chat/completions", p_req.dump(), "application/json");
+    check(r_np && r_np->status == 200 && json::parse(r_np->body)["choices"][0]["message"]["tool_calls"].size() == 1,
+          "P1-16(serve): parallel_tool_calls=false limits non-strict auto tool calls to at most 1");
+
+    // P1-16: Interleaved Text A -> Tool call -> Text B in /v1/responses SSE produces distinct message IDs & per-segment text
+    auto tok_il = tok.encode(
+        "PartA<tool_call>\n<function=lookup>\n<parameter=q>\nx\n</parameter>\n</function>\n</tool_call>PartB",
+        true);
+    tok_il.push_back(tok.data().eos);
+    backend.set_script(tok_il);
+    const json il_req = {
+        {"model", "actual-runtime-model"},
+        {"input", "interleave"},
+        {"stream", true},
+        {"temperature", 0},
+        {"tools", json::array({json{{"type", "function"}, {"name", "lookup"},
+                                    {"parameters", {{"type", "object"}, {"properties", {{"q", {{"type", "string"}}}}}}}}})},
+    };
+    auto r_il = cli.Post("/v1/responses", il_req.dump(), "application/json");
+    check(r_il && r_il->status == 200, "P1-16(serve): interleaved /v1/responses stream -> 200");
+    {
+      const size_t pos = r_il->body.find("event: response.completed\ndata: ");
+      check(pos != std::string::npos, "P1-16(serve): interleaved stream ends with response.completed");
+      const size_t ls = pos + std::strlen("event: response.completed\ndata: ");
+      const size_t le = r_il->body.find('\n', ls);
+      const json ev = json::parse(r_il->body.substr(ls, le - ls));
+      const json& out = ev["response"]["output"];
+      check(ev["response"]["model"] == "actual-runtime-model" && out.is_array() && out.size() == 3 &&
+                out[0]["type"] == "message" && out[0]["content"][0]["text"] == "PartA" &&
+                out[1]["type"] == "function_call" &&
+                out[2]["type"] == "message" && out[2]["content"][0]["text"] == "PartB" &&
+                out[0]["id"] != out[2]["id"],
+            "P1-16(serve): interleaved Text A -> Tool -> Text B produces distinct message IDs & per-segment text");
+    }
+
+    // P1-10 + R3 P0-1/P0-2/P1-5: Unified WebUI includes Web Lock serialization, message tombstones, zero text-length heuristic
+    auto r_ui = cli.Get("/ui");
+    check(r_ui && r_ui->status == 200 &&
+              r_ui->body.find("loadedModels") != std::string::npos &&
+              r_ui->body.find("needsLoad") != std::string::npos &&
+              r_ui->body.find("cx_chat_migrated_v2") != std::string::npos &&
+              r_ui->body.find("withStorageLock") != std::string::npos &&
+              r_ui->body.find("navigator.locks") != std::string::npos &&
+              r_ui->body.find("deletedMsgIds") != std::string::npos &&
+              r_ui->body.find("parentUserMsgId") != std::string::npos &&
+              r_ui->body.find("sameChatContent") != std::string::npos &&
+              r_ui->body.find("Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0") != std::string::npos &&
+              r_ui->body.find("parsedMaxTok >= 1") != std::string::npos &&
+              r_ui->body.find("replaceMsgId") != std::string::npos &&
+              r_ui->body.find("sawDone && sawFinishReason") != std::string::npos &&
+              r_ui->body.find("hasFinalOutput") != std::string::npos &&
+              r_ui->body.find("buildEffectiveChat") != std::string::npos &&
+              r_ui->body.find("sendingPending") != std::string::npos &&
+              r_ui->body.find("activeSendToken") != std::string::npos &&
+              r_ui->body.find("baseDiskRev") != std::string::npos &&
+              r_ui->body.find("chatDrafts") != std::string::npos &&
+              r_ui->body.find("storageWarnBanner") != std::string::npos &&
+              r_ui->body.find("recoveredDraftBanner") != std::string::npos &&
+              r_ui->body.find("recoveredDrafts") != std::string::npos &&
+              r_ui->body.find("_saveFailed") != std::string::npos &&
+              r_ui->body.find("draftEpoch") != std::string::npos &&
+              r_ui->body.find("showEditConflictBanner") != std::string::npos &&
+              r_ui->body.find("edit_conflict") != std::string::npos &&
+              r_ui->body.find("pinnedChatId") != std::string::npos &&
+              r_ui->body.find("cm.text.length > ex.text.length") == std::string::npos &&
+              r_ui->body.find("chosenModel !== \"default\"") == std::string::npos,
+          "R3/R4/R5 + BX WebUI(serve): Unified WebUI includes Web Lock serialization, tombstones, final-output Regen guard, _dirty merge, send guard, draftEpoch, foreign-edit block, and quota fallback");
+
+    // R2 Hygiene #9 + R3 P1-4: Default HttpConfig CORS is disabled (""), SAME-ORIGIN browser POSTs SUCCEED (200)
+    // without emitting ACAO, while CROSS-ORIGIN browser POSTs are BLOCKED (403 forbidden_origin)!
+    {
+      vx::serve::HttpConfig default_hc;
+      default_hc.host = "127.0.0.1";
+      default_hc.port = 0;
+      check(default_hc.cors_allow_origin.empty(),
+            "R2 Hygiene #9: default HttpConfig::cors_allow_origin is empty per SECURITY.md");
+
+      vx::serve::HttpServer svr_same(api, default_hc);
+      svr_same.set_model_catalog({vx::serve::HttpModelEntry{"actual-runtime-model", vx::serve::ModelMeta{}, true}});
+      svr_same.set_swap_handler([&](const std::string&, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        publish(&api);
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded","model":"actual-runtime-model","loaded":true})"};
+      });
+      svr_same.start();
+
+      httplib::Client cs("127.0.0.1", svr_same.port());
+      cs.set_read_timeout(10);
+      const std::string same_origin = "http://127.0.0.1:" + std::to_string(svr_same.port());
+      const httplib::Headers h_same = {{"Origin", same_origin}};
+
+      auto ru_def = cs.Get("/ui");
+      check(ru_def && ru_def->status == 200, "R3 P1-4: default server GET /ui -> 200");
+      auto rm_def = cs.Get("/v1/models", h_same);
+      check(rm_def && rm_def->status == 200 && rm_def->get_header_value("Access-Control-Allow-Origin").empty(),
+            "R3 P1-4: same-origin GET /v1/models -> 200 without Access-Control-Allow-Origin");
+      auto rload_same = cs.Post("/v1/models/load", h_same, R"({"model":"actual-runtime-model"})", "application/json");
+      check(rload_same && rload_same->status == 200 && rload_same->get_header_value("Access-Control-Allow-Origin").empty(),
+            "R3 P1-4: same-origin POST /v1/models/load -> 200 under default cors_allow_origin=\"\"");
+
+      auto chat_toks = tok.encode("SameOriginOK", true);
+      chat_toks.push_back(tok.data().eos);
+      backend.set_script(chat_toks);
+      auto rchat_same = cs.Post("/v1/chat/completions", h_same,
+                                R"({"model":"actual-runtime-model","messages":[{"role":"user","content":"hi"}],"temperature":0})",
+                                "application/json");
+      check(rchat_same && rchat_same->status == 200 && rchat_same->get_header_value("Access-Control-Allow-Origin").empty(),
+            "R3 P1-4: same-origin POST /v1/chat/completions -> 200 under default cors_allow_origin=\"\"");
+
+      // Cross-origin, wrong-port, and null origins MUST still be rejected with 403 forbidden_origin!
+      auto r_evil = cs.Post("/v1/chat/completions", httplib::Headers{{"Origin", "http://evil.example"}},
+                            R"({"model":"actual-runtime-model","messages":[{"role":"user","content":"hi"}]})",
+                            "application/json");
+      check(r_evil && r_evil->status == 403 && r_evil->body.find("forbidden_origin") != std::string::npos,
+            "R3 P1-4: cross-origin http://evil.example rejected with 403 forbidden_origin");
+      auto r_port = cs.Post("/v1/chat/completions", httplib::Headers{{"Origin", "http://127.0.0.1:9"}},
+                            R"({"model":"actual-runtime-model","messages":[{"role":"user","content":"hi"}]})",
+                            "application/json");
+      check(r_port && r_port->status == 403 && r_port->body.find("forbidden_origin") != std::string::npos,
+            "R3 P1-4: mismatched-port localhost Origin rejected with 403 forbidden_origin");
+      auto r_null = cs.Post("/v1/models/load", httplib::Headers{{"Origin", "null"}},
+                            R"({"model":"actual-runtime-model"})", "application/json");
+      check(r_null && r_null->status == 403 && r_null->body.find("forbidden_origin") != std::string::npos,
+            "R3 P1-4: Origin: null rejected with 403 forbidden_origin");
+
+      svr_same.stop();
+
+      svr.set_model_catalog({vx::serve::HttpModelEntry{"other-model", vx::serve::ModelMeta{}, false}});
+      auto rm = cli.Get("/v1/models");
+      check(rm && rm->status == 200, "R2 Hygiene #9: GET /v1/models active-not-in-catalog -> 200");
+      const json mj = json::parse(rm->body);
+      check(mj["data"].is_array() && mj["data"].size() == 2 && mj["data"][0].is_object() &&
+                mj["data"][0]["id"] == "actual-runtime-model" && mj["data"][0]["loaded"] == true,
+            "R2 Hygiene #9: active model not in catalog inserts a single valid JSON object at data[0]");
+    }
+
+    sched.stop();
+    svr.stop();
+
+    // 5d. Codex R2 P1-4 + P1-5:
+    //     - Concurrent streaming /v1/responses on Api A + auto-swap to DISTINCT Api B waits for stream A to complete!
+    //     - Server-lifetime ResponseStore survives A -> B -> A swaps (with destroyed & recreated Api A2) and partitions by model_id!
+    //     - Cancelled /v1/responses SSE stream emits response.incomplete (reason=cancelled), NEVER response.completed, and is NOT stored!
+    {
+      vx::serve::SchedConfig sc2;
+      sc2.max_active = 4;
+      sc2.park_slots = 0;
+
+      auto be_a = std::make_unique<ScriptedBackend>(tok.n_vocab(), tok.data().eos);
+      be_a->decode_delay_ms = 12;
+      auto s_toks = tok.encode("StreamA_01 StreamA_02 StreamA_03 StreamA_04 END_A", true);
+      s_toks.push_back(tok.data().eos);
+      be_a->set_script(s_toks);
+      auto sched_a = std::make_unique<vx::serve::Scheduler>(*be_a, sc2);
+      vx::serve::ApiConfig ac_a;
+      ac_a.model_id = "model-a";
+      ac_a.thinking_default = false;
+      ac_a.reuse = false;
+      auto api_a = std::make_unique<vx::serve::Api>(*sched_a, tok, &tmpl, trie, ac_a);
+
+      auto be_b = std::make_unique<ScriptedBackend>(tok.n_vocab(), tok.data().eos);
+      auto b_toks = tok.encode("ReplyFromModelB", true);
+      b_toks.push_back(tok.data().eos);
+      be_b->set_script(b_toks);
+      auto sched_b = std::make_unique<vx::serve::Scheduler>(*be_b, sc2);
+      vx::serve::ApiConfig ac_b;
+      ac_b.model_id = "model-b";
+      ac_b.thinking_default = false;
+      ac_b.reuse = false;
+      auto api_b = std::make_unique<vx::serve::Api>(*sched_b, tok, &tmpl, trie, ac_b);
+
+      std::unique_ptr<ScriptedBackend> be_a2;
+      std::unique_ptr<vx::serve::Scheduler> sched_a2;
+      std::unique_ptr<vx::serve::Api> api_a2;
+
+      vx::serve::HttpConfig hc2;
+      hc2.host = "127.0.0.1";
+      hc2.port = 0;
+      hc2.threads = 8;
+      vx::serve::HttpServer svr_r2(*api_a, hc2);
+      svr_r2.set_model_catalog({
+          vx::serve::HttpModelEntry{"model-a", vx::serve::ModelMeta{}, true},
+          vx::serve::HttpModelEntry{"model-b", vx::serve::ModelMeta{}, false},
+      });
+      std::atomic<bool> swap_tore_down_a{false};
+      svr_r2.set_swap_handler([&](const std::string& body, std::function<void(vx::serve::Api*)> publish) -> vx::serve::HttpReply {
+        const auto j = json::parse(body);
+        const std::string target = j.value("model", "");
+        if (target == "model-b") {
+          // publish(nullptr) MUST block until active stream on model-a completes!
+          publish(nullptr);
+          if (sched_a) sched_a->stop();
+          api_a.reset();
+          sched_a.reset();
+          be_a.reset();
+          swap_tore_down_a.store(true, std::memory_order_release);
+          publish(api_b.get());
+          return vx::serve::HttpReply{200, "application/json", R"({"status":"swapped","model":"model-b","loaded":true})"};
+        }
+        if (target == "model-a") {
+          publish(nullptr);
+          be_a2 = std::make_unique<ScriptedBackend>(tok.n_vocab(), tok.data().eos);
+          auto a2_toks = tok.encode("ContinuedOnModelA2", true);
+          a2_toks.push_back(tok.data().eos);
+          be_a2->set_script(a2_toks);
+          sched_a2 = std::make_unique<vx::serve::Scheduler>(*be_a2, sc2);
+          api_a2 = std::make_unique<vx::serve::Api>(*sched_a2, tok, &tmpl, trie, ac_a);
+          publish(api_a2.get());
+          return vx::serve::HttpReply{200, "application/json", R"({"status":"swapped","model":"model-a","loaded":true})"};
+        }
+        return vx::serve::HttpReply{404, "application/json", R"({"error":{"message":"unknown model"}})"};
+      });
+      svr_r2.start();
+
+      // Thread 1: long streaming /v1/responses on model-a (store=true)
+      std::string stream_a_body;
+      int stream_a_status = 0;
+      std::thread t_stream_a([&]() {
+        httplib::Client ca("127.0.0.1", svr_r2.port());
+        ca.set_read_timeout(10);
+        auto r = ca.Post("/v1/responses",
+                         R"({"model":"model-a","input":"say long text","stream":true,"store":true,"temperature":0})",
+                         "application/json");
+        if (r) {
+          stream_a_status = r->status;
+          stream_a_body = r->body;
+        }
+      });
+
+      // Wait until model-a is actively mid-stream before issuing concurrent auto-swap to model-b!
+      for (int i = 0; i < 200 && be_a && be_a->decode_calls.load(std::memory_order_acquire) < 2; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      httplib::Client cb("127.0.0.1", svr_r2.port());
+      cb.set_read_timeout(10);
+      auto r_b = cb.Post("/v1/responses",
+                         R"({"model":"model-b","input":"hello B","temperature":0})",
+                         "application/json");
+      t_stream_a.join();
+
+      check(stream_a_status == 200 &&
+                stream_a_body.find("END_A") != std::string::npos &&
+                stream_a_body.find("event: response.completed\n") != std::string::npos &&
+                stream_a_body.find("event: response.incomplete\n") == std::string::npos,
+            "R2 P1-4: concurrent auto-swap waits for active stream on model-a to finish cleanly with response.completed");
+      check(r_b && r_b->status == 200 && json::parse(r_b->body)["model"] == "model-b" &&
+                json::parse(r_b->body)["output_text"] == "ReplyFromModelB" && swap_tore_down_a.load(),
+            "R2 P1-4: after stream A finishes, swap cleanly activates distinct Api model-b");
+
+      // Extract response ID saved by model-a before model-a was destroyed!
+      const size_t cpos = stream_a_body.find("event: response.completed\ndata: ");
+      check(cpos != std::string::npos, "R2 P1-5: found response.completed payload from model-a");
+      const size_t cls = cpos + std::strlen("event: response.completed\ndata: ");
+      const size_t cle = stream_a_body.find('\n', cls);
+      const std::string id_a = json::parse(stream_a_body.substr(cls, cle - cls))["response"]["id"].get<std::string>();
+
+      // While model-b is active, cross-model previous_response_id must be rejected with 400!
+      auto r_cross = cb.Post("/v1/responses",
+                             json{{"model", "model-b"}, {"previous_response_id", id_a}, {"input", "wrong model"}}.dump(),
+                             "application/json");
+      check(r_cross && r_cross->status == 400,
+            "R2 P1-5: previous_response_id from model-a is rejected on model-b (model_id partition)");
+
+      // Swap back to a BRAND-NEW Api instance for model-a (api_a2) -> GET and previous_response_id MUST SUCCEED!
+      auto r_get_a = cb.Get(("/v1/responses/" + id_a).c_str());
+      check(r_get_a && r_get_a->status == 200 && json::parse(r_get_a->body)["id"] == id_a,
+            "R2 P1-5: GET /v1/responses/{id} survives model-a destruction across swap to model-b");
+      auto r_cont_a2 = cb.Post("/v1/responses",
+                               json{{"model", "model-a"},
+                                    {"previous_response_id", id_a},
+                                    {"input", "follow up after swap back"},
+                                    {"temperature", 0}}.dump(),
+                               "application/json");
+      check(r_cont_a2 && r_cont_a2->status == 200 &&
+                json::parse(r_cont_a2->body)["model"] == "model-a" &&
+                json::parse(r_cont_a2->body)["previous_response_id"] == id_a &&
+                json::parse(r_cont_a2->body)["output_text"] == "ContinuedOnModelA2",
+            "R2 P1-5: A -> B -> A swap into brand-new Api instance preserves previous_response_id history");
+
+      // P1-4 Cancelled streaming /v1/responses: cancel mid-stream via POST /v1/cancel!
+      be_a2->decode_delay_ms = 25;
+      auto slow_cancel_toks = tok.encode("One Two Three Four Five Six Seven Eight Nine Ten Eleven Twelve", true);
+      slow_cancel_toks.push_back(tok.data().eos);
+      be_a2->set_script(slow_cancel_toks);
+      be_a2->decode_calls.store(0, std::memory_order_release);
+
+      std::string cancel_body;
+      int cancel_status = 0;
+      std::atomic<uint64_t> cancel_req_id{0};
+      std::thread t_cancel_stream([&]() {
+        httplib::Client cc("127.0.0.1", svr_r2.port());
+        cc.set_read_timeout(10);
+        httplib::Request creq;
+        creq.method = "POST";
+        creq.path = "/v1/responses";
+        creq.body = R"({"model":"model-a","input":"long cancel test","stream":true,"store":true,"temperature":0})";
+        creq.headers.emplace("Content-Type", "application/json");
+        creq.response_handler = [&](const httplib::Response& resp) {
+          cancel_status = resp.status;
+          const std::string hdr_rid = resp.get_header_value("X-VX-Request");
+          if (!hdr_rid.empty()) cancel_req_id.store(std::stoull(hdr_rid), std::memory_order_release);
+          return true;
+        };
+        creq.content_receiver = [&](const char* data, size_t len, uint64_t, uint64_t) {
+          cancel_body.append(data, len);
+          return true;
+        };
+        auto r = cc.send(creq);
+        (void)r;
+      });
+      for (int i = 0; i < 200 && (cancel_req_id.load(std::memory_order_acquire) == 0 ||
+                                  be_a2->decode_calls.load(std::memory_order_acquire) < 2);
+           ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      const uint64_t cancel_rid = cancel_req_id.load(std::memory_order_acquire);
+      check(cancel_rid > 0, "R2 P1-4(cancel): captured active X-VX-Request id for mid-stream cancel");
+      auto r_can = cb.Post("/v1/cancel", json{{"request", cancel_rid}}.dump(), "application/json");
+      check(r_can && r_can->status == 200, "R2 P1-4(cancel): POST /v1/cancel -> 200");
+      t_cancel_stream.join();
+
+      check(cancel_status == 200 &&
+                cancel_body.find("event: response.incomplete\n") != std::string::npos &&
+                cancel_body.find("\"reason\":\"cancelled\"") != std::string::npos &&
+                cancel_body.find("event: response.completed\n") == std::string::npos,
+            "R2 P1-4(cancel): cancelled Responses SSE emits response.incomplete (reason=cancelled) and NEVER response.completed");
+      const size_t icpos = cancel_body.find("event: response.incomplete\ndata: ");
+      check(icpos != std::string::npos, "R2 P1-4(cancel): found response.incomplete payload");
+      const size_t icls = icpos + std::strlen("event: response.incomplete\ndata: ");
+      const size_t icle = cancel_body.find('\n', icls);
+      const std::string cancelled_id = json::parse(cancel_body.substr(icls, icle - icls))["response"]["id"].get<std::string>();
+      auto r_get_can = cb.Get(("/v1/responses/" + cancelled_id).c_str());
+      check(r_get_can && r_get_can->status == 404,
+            "R2 P1-4(cancel): cancelled response is NOT persisted as completed in ResponseStore");
+
+      if (sched_a) sched_a->stop();
+      if (sched_b) sched_b->stop();
+      if (sched_a2) sched_a2->stop();
+      svr_r2.stop();
+    }
+
+    // 5c. P1-9: Shutdown deadlock test (state_mu -> swap_mu inversion fixed!)
+    {
+      vx::serve::HttpServer svr_dl(static_cast<vx::serve::Api*>(nullptr), hc);
+      svr_dl.set_loading_state(true, "slow-init");
+      std::mutex gate_mu;
+      std::condition_variable gate_cv;
+      bool release_init = false;
+      std::atomic<bool> in_loader{false};
+      svr_dl.set_swap_handler([](const std::string&, std::function<void(vx::serve::Api*)>) -> vx::serve::HttpReply {
+        return vx::serve::HttpReply{200, "application/json", R"({"status":"loaded"})"};
+      });
+      svr_dl.start();
+
+      std::string dl_err;
+      std::thread t_init([&]() {
+        (void)svr_dl.load_initial_api(
+            "slow-init",
+            [&]() -> vx::serve::Api* {
+              in_loader.store(true, std::memory_order_release);
+              std::unique_lock lk(gate_mu);
+              gate_cv.wait_for(lk, std::chrono::seconds(5), [&]() { return release_init; });
+              return nullptr;
+            },
+            dl_err);
+      });
+      while (!in_loader.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+
+      std::atomic<int> load_status{0};
+      std::thread t_load([&]() {
+        httplib::Client c2("127.0.0.1", svr_dl.port());
+        c2.set_read_timeout(5);
+        auto r = c2.Post("/v1/models/load", R"({"model":"other"})", "application/json");
+        load_status.store(r ? r->status : -1, std::memory_order_release);
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+      // Trigger stop() while t_init holds swap_mu and t_load is blocked on load_cv inside wait_for_initial_load_and_lock_swap!
+      // Previously this caused a hard ABBA deadlock (state_mu -> swap_mu vs swap_mu -> state_mu)!
+      std::thread t_stop([&]() { svr_dl.stop(); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      {
+        std::lock_guard lk(gate_mu);
+        release_init = true;
+      }
+      gate_cv.notify_all();
+      t_init.join();
+      t_load.join();
+      t_stop.join();
+      check(load_status.load() == 503 || load_status.load() == -1,
+            "P1-9(serve): shutdown during active load_initial_api + queued /v1/models/load completes without deadlock");
+    }
+  }
+}
+
+void test_v100_wave2_serve_convergence() {
+  // 1. PR #58 logprobs.h token_logprob exactness, tie-break, and floor clamping
+  {
+    const float logits[4] = {1.0f, 3.0f, 3.0f, -1e9f};
+    const auto lp = vx::serve::token_logprob(logits, 4, 1, 3);
+    check(lp.token == 1, "logprobs: chosen token id preserved");
+    check(lp.top.size() == 3, "logprobs: top_k returns 3 entries");
+    check(lp.top[0].first == 1 && lp.top[1].first == 2 && lp.top[2].first == 0,
+          "logprobs: descending logit order with lowest-id tie-break");
+    check(std::fabs(lp.logprob - lp.top[0].second) < 1e-6f, "logprobs: chosen matches top[0]");
+    check(lp.logprob < 0.0f && lp.logprob > -1.0f, "logprobs: finite negative log-probability");
+    const auto lp_empty = vx::serve::token_logprob(nullptr, 0, 0, 5);
+    check(lp_empty.logprob == vx::serve::kLogprobFloor && lp_empty.top.empty(),
+          "logprobs: null/empty returns kLogprobFloor");
+  }
+  // 2. remote_image.h strict SSRF validation (loopback, metadata, userinfo, file://, disabled)
+  {
+    std::vector<uint8_t> out_img;
+    std::string img_err;
+    int http_st = 0;
+    check(!vx::serve::fetch_remote_image_ssrf_safe("file:///etc/passwd", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks file:// scheme");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://user:pass@8.8.8.8/a.png", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks credentialed URL");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://127.0.0.1:8080/a.png", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks IPv4 loopback");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://169.254.169.254/latest/meta-data", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks cloud metadata link-local");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("http://[::1]/a.png", 1024, out_img, img_err, &http_st) && http_st == 400,
+          "remote_image: blocks IPv6 loopback");
+    check(!vx::serve::fetch_remote_image_ssrf_safe("https://8.8.8.8/a.png", 1024, out_img, img_err, &http_st, false) && http_st == 400,
+          "remote_image: respects allow_remote=false");
+  }
+  // 3. think_tracker.h fenced code block & mid-think guard
+  {
+    vx::serve::ThinkFenceTracker tt;
+    tt.reset(/*in_reasoning=*/false, /*enable_tool_tracking=*/false, /*mistral_dialect=*/false);
+    check(tt.can_reenter_after(), "think_tracker: clean state allows think entry");
+    tt.feed_content("```python\nprint('<think>')\n");
+    check(!tt.can_reenter_after(), "think_tracker: inside fenced code block suppresses think re-entry");
+    tt.feed_content("```\n");
+    check(tt.can_reenter_after(), "think_tracker: closing fence restores think re-entry");
+  }
+  // 4. Hardened multi-root scan_serve_models_dirs deterministic disambiguation
+  {
+    const auto root = std::filesystem::temp_directory_path() / "vx_wave2_multiroot_test";
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto d1 = root / "alpha";
+    const auto d2 = root / "beta";
+    std::filesystem::create_directories(d1, ec);
+    std::filesystem::create_directories(d2, ec);
+    // Write minimal valid GGUF magic headers in both roots with colliding filename
+    auto write_min_gguf = [](const std::filesystem::path& p) {
+      std::ofstream f(p, std::ios::binary);
+      const uint32_t hdr[6] = {0x46554747u, 3u, 0u, 0u, 0u, 0u};
+      f.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+    };
+    write_min_gguf(d1 / "dup-q4.gguf");
+    write_min_gguf(d2 / "dup-q4.gguf");
+    const auto found = vx::serve::scan_serve_models_dirs({d1, d2}, true, true);
+    check(found.size() == 2, "bundle_discovery: multi-root scan retains both colliding bundles");
+    check(found[0].model_id != found[1].model_id, "bundle_discovery: colliding IDs across roots are deterministically disambiguated");
+    std::filesystem::remove_all(root, ec);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -6548,6 +7668,8 @@ int main() {
     test_v070_gemma4_spm_and_serve_protocol();
     test_v080_production_completeness();
     test_v080_codex_r1_regressions();
+    test_v040_usability_suite();
+    test_v100_wave2_serve_convergence();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

@@ -926,7 +926,7 @@ __global__ void __launch_bounds__(kThreads, (R_CAP <= 8) ? 4 : 3)
             if (S == 1) {
               int sg = 0, lo = 0;
               seg_of(a, r, sg, lo);
-              ep.store(a, sg, lo, tok, v);
+              ep_store_compact(ep, a, sg, lo, tok, v);
             } else {
               ws[(static_cast<int64_t>(s) * R_CAP + tok) * a.total_rows + r] = v;
             }
@@ -951,7 +951,7 @@ __global__ void __launch_bounds__(kThreads, (R_CAP <= 8) ? 4 : 3)
           for (int k = 0; k < S; ++k) v += __ldcg(ws + (static_cast<int64_t>(k) * R_CAP + tok) * a.total_rows + r);
           int sg = 0, lo = 0;
           seg_of(a, r, sg, lo);
-          ep.store(a, sg, lo, tok, v);
+          ep_store_compact(ep, a, sg, lo, tok, v);
         }
         if (threadIdx.x == 0) tc2v3::g_tc2_cnt[slot][ct] = 0u;
       }
@@ -2046,7 +2046,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
               if (S == 1) {
                 int sg = 0, lo = 0;
                 seg_of(a, r, sg, lo);
-                ep.store(a, sg, lo, tok, out_v[p][i]);
+                ep_store_compact(ep, a, sg, lo, tok, out_v[p][i]);
               } else {
                 ws[(static_cast<int64_t>(s) * kRowCap + tok) * a.total_rows + r] = out_v[p][i];
               }
@@ -2092,7 +2092,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
           for (int k = 0; k < S; ++k) v += __ldcg(ws + (static_cast<int64_t>(k) * kRowCap + tok) * a.total_rows + r);
           int sg = 0, lo = 0;
           seg_of(a, r, sg, lo);
-          ep.store(a, sg, lo, tok, v);
+          ep_store_compact(ep, a, sg, lo, tok, v);
         }
         if (threadIdx.x == 0) tc2v3::g_tc2_cnt[slot][ct] = 0u;
       }

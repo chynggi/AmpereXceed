@@ -56,10 +56,15 @@ struct Mistral5Config {
   bool trace_layers = false;        // print per-layer L2 norms and s0_head4 (also via VX_M5_TRACE=1)
 };
 
-// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break).
+// Exact per-row Top-K (val, token_id) pairs extracted directly on GPU (descending val, lowest-id tie-break),
+// plus optional exact global FP64 softmax statistics across all vocab shards when temperature > 0.
 struct TopKRow {
   std::vector<int32_t> ids;
   std::vector<float> vals;
+  double z_sum = 0.0;
+  float max_scaled = -1e38f;
+  int32_t total_valid = -1;  // >= 0 when total finite allowed count across all shards is known
+  bool has_z_sum = false;
 };
 
 // Per-slot isolated FIFO ring for out-of-shortlist Q4 draft LM tail candidates (snapshot/restore preserves cursor).
@@ -390,5 +395,12 @@ int run_cli_kcheck(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
 
 // Synthetic Ampere Mistral 5 kernel verification (called by `vx gpu-kcheck --synthetic`).
 int run_synthetic_kcheck(int dev);
+
+// Fast persistent-pool AVX2/F16C host-pinned AllReduce helpers (in-place into bufs[0]).
+void m5_host_allreduce_f16(uint16_t* const* bufs, int world, int64_t n_elems, int max_threads);
+void m5_host_allreduce_f32(float* const* bufs, int world, int64_t n_elems, int max_threads);
+
+// Single-GPU simulated-4-rank loopback synthetic kernel check for Mistral 5 fused LL8/LL16 RowBar collectives.
+int run_m5_synthetic_kcheck(int device);
 
 }  // namespace vx::mistral5

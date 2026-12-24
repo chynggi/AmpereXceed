@@ -26,6 +26,7 @@
 #include "gpu/arch_policy.cuh"
 #include "kern/dense_tc2_dispatch.cuh"
 #include "kern/dense_ops.cuh"
+#include "multi/collective_policy.h"
 
 namespace vx::arch::ampere {
 
@@ -147,8 +148,9 @@ inline void pack_q8_to_q8s_up(const uint8_t* q8, uint8_t* q8s, int M, int K) {
 //              uint2 Q8S weight loads (rel-L2 ~4-9e-7, 0 spill, 6-12x faster than scalar Q8_0!).
 //   - Also compatible with multi-GPU fused allreduce_inject_ss4 (pre_ss=true -> skips hc_ss4_hyp4s).
 // =================================================================================================
-__device__ float g_q8s_ss4[kQ8sSlots][16 * 4 * 10];
-static __device__ float g_q8s_ss4_ffn[kQ8sSlots][16 * 4 * 10];
+inline constexpr int kQ8sSs4MaxRows = vx::multi::kSs4MaxRows;
+__device__ float g_q8s_ss4[kQ8sSlots][kQ8sSs4MaxRows * 4 * 10];
+static __device__ float g_q8s_ss4_ffn[kQ8sSlots][kQ8sSs4MaxRows * 4 * 10];
 static __device__ float g_q8s_ws[kQ8sSlots][40 * 16 * 320];
 static __device__ unsigned g_q8s_cnt[kQ8sSlots][8];
 // Parallel 8-way K-split workspace for HC inject rows (eliminates 4-CTA tail straggler across R=2..16).
@@ -176,7 +178,7 @@ inline float* hc_q8s_ffn_ss4_ptr(int slot) {
     base = reinterpret_cast<uintptr_t>(p);
     s_base[dev].store(base, std::memory_order_relaxed);
   }
-  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * (16 * 4 * 10);
+  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * (kQ8sSs4MaxRows * 4 * 10);
 }
 
 inline float* hc_q8s_ss4_ptr(int slot) {
@@ -193,7 +195,7 @@ inline float* hc_q8s_ss4_ptr(int slot) {
     base = reinterpret_cast<uintptr_t>(p);
     s_base[dev].store(base, std::memory_order_relaxed);
   }
-  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * (16 * 4 * 10);
+  return reinterpret_cast<float*>(base) + static_cast<size_t>(slot) * (kQ8sSs4MaxRows * 4 * 10);
 }
 
 inline bool hc_q8s_r1_dp4a_on() {

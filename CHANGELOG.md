@@ -4,6 +4,24 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [1.0.0] - 2026-12-24 — Ecosystem Convergence Release (AmpereXceed · SSOT Sync)
+
+### English
+
+- Synced 1:1 from **CUDAXceed v1.0.0 SSOT** with active `fork/profile.cmake` (`ampere;portable` arch packs, `VX_CUDA_ARCH=80-real;86-real`).
+- Preserves all Ampere FITQ 1.0 + AVX-VNNI + Mistral 5 Waves 1–6 + Pixtral Vision + Gemma 4 SigLIP/Q4 FWHT optimizations, while absorbing **DeepSeek-V4.1**, **Hyper Waves 1A–2** (`st.release.sys`/`ld.acquire.sys` LL8/LL16, zero-spill `audit_ptxas_spills.py`), **#51 topology advisor**, **PR #63 sparse skip-cuBLAS**, **PR #58 `logprobs`**, and `/v1/embeddings`.
+- Includes the unified **Dense/VLM v1.0.0** engine (`vx dense`) with INT4 TC prefill, 82-SM Split-K, `fitq1_tp2_backend.cu`, `DP=2 DFlash-2`, WDDM commit guard, and clean 3-language WebUI (`~97.8 KB`).
+- Verified on Linux GCC 13.3 `-Werror` (**27/27 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+
+### 한국어
+
+- **CUDAXceed v1.0.0 SSOT**에서 `fork/profile.cmake`(`ampere;portable` 팩, `VX_CUDA_ARCH=80-real;86-real`)로 1:1 동기화했습니다.
+- 기존 Ampere FITQ 1.0 + AVX-VNNI + Mistral 5 Waves 1–6 + Pixtral Vision + Gemma 4 SigLIP/Q4 FWHT 최적화를 100% 보존하면서 **DeepSeek-V4.1**, **Hyper Waves 1A–2**(`st.release.sys`/`ld.acquire.sys` LL8/LL16, zero-spill `audit_ptxas_spills.py`), **#51 토폴로지 어드바이저**, **PR #63 sparse skip-cuBLAS**, **PR #58 `logprobs`**, `/v1/embeddings`를 흡수했습니다.
+- INT4 TC 프리필, 82-SM Split-K, `fitq1_tp2_backend.cu`, `DP=2 DFlash-2`, WDDM 커밋 가드 및 경량 3개국어 WebUI가 통합된 **Dense/VLM v1.0.0**(`vx dense`)을 포함합니다.
+- Linux GCC 13.3 `-Werror` **27/27 CTest PASS**(경고 0건)를 통과했으며, 정식 `v1.0.0` 태그·배포 전 저용량/고용량 Vast.ai 실측 벤치마크를 진행할 예정입니다.
+
+---
+
 ## [0.7.3] - 2026-12-23
 
 ### English — Mistral 5 Ampere `sm_86` Waves 1–6: Flash-422B & Nano-95B Kernels, AVX-VNNI, Prompt-Seeded LRU + `MissBurstBudget`, Zero-Copy Mapped GPU↔CPU Handoff & WDDM Offload Tuning (PR #52, PR #53)

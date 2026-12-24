@@ -403,8 +403,13 @@
       if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         E->hc3_active = true;
         if (E->cfg.sel.mode != kern::Mode::Exact) E->record_lossy("hc3-int8");
+        const bool allow_fused_gu_swiglu =
+            (E->cfg.sel.mode == kern::Mode::Default || E->cfg.sel.lossless_preset) &&
+            !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
-                          hc3_sc[cells ? 1 : 0], st, layer, all_vram, skip_prep, &s2_canon[cells ? 1 : 0]);
+                          hc3_sc[cells ? 1 : 0], st, layer, all_vram, skip_prep, &s2_canon[cells ? 1 : 0],
+                          false, nullptr, nullptr, nullptr, nullptr,
+                          allow_fused_gu_swiglu, std::max(1, E->cfg.ep_world));
         ck();
         return;
       }
@@ -737,7 +742,9 @@
   // deadlocking s7_ple_wait_copy_kernel before the calling thread reaches ple_finish()) and when PLE is
   // already RAM-resident (E->ple_reader == nullptr, <5 us memcpy).
   bool s7_late_ple_on() const {
-    return !wddm_driver && vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 && E->ple_reader != nullptr && E->d_ple_tab == nullptr && h_in_dev != nullptr;
+    return !wddm_driver && vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 &&
+           (E->ple_reader != nullptr || E->ple_tab != nullptr) && E->d_ple_tab == nullptr &&
+           (h_ple_stage_dev[0] != nullptr || h_in_dev != nullptr);
   }
 
   void main_input(int R) {
@@ -762,8 +769,10 @@
   void main_ple(int R) {
     h6_offer = nullptr; s2_hc_prenormed = false;  // PLE changes hyper before HC; a prior U/partial is no longer valid
     if (s7_late_ple_on()) {
+      const uint8_t* s0 = h_ple_stage_dev[0] ? h_ple_stage_dev[0] : (h_in_dev + lay.ple);
+      const uint8_t* s1 = h_ple_stage_dev[1] ? h_ple_stage_dev[1] : s0;
       s7_ple_wait_copy_kernel<<<1, 256, 0, st>>>(
-          d_hdr, ple_ready_dev, h_in_dev + lay.ple, d_in + lay.ple, lay.ple_stride, ple_timeout_dev);
+          d_hdr, ple_ready_dev, s0, s1, d_in + lay.ple, lay.ple_stride, ple_timeout_dev);
       ck();
     }
     if (E->d_ple_tab != nullptr) {
@@ -1541,11 +1550,30 @@
       ck();
     }
     const int c16 = (E->sel_stride + 15) / 16;
+    static const bool env_tree_splitk_fused = [] {
+      const char* s_ev = std::getenv("VX_PAGED_SPLITK_FUSED");
+      return !s_ev || !*s_ev || std::atoi(s_ev) != 0;
+    }();
+    const bool tree_q4_qjl = (pools.kv_mode == KvMode::Q4 && (pools.k_qjl != nullptr || s.k_qjl != nullptr));
+    const auto tree_sp_plan = vx::spec::plan_paged_attn_splitk(
+        gpu::s7track::tp_stage_topology(*E), R, ad.kv_heads, E->sel_stride, a2_chunks,
+        E->cfg.sel.mode == Mode::Default, E->cfg.sel.lossless_preset,
+        E->cfg.sel.require_batch_invariance, E->cfg.sel.verify, env_tree_splitk_fused);
     if (attn2 && attn_mtp && sc.mtp_attn_c16 && R * c16 <= max_rows_all * a2_chunks) {
       sd::launch_tree_qsa_attn2_part<16>(dim3(c16, ad.kv_heads, R), st, d_hdr, d_rows, slots, d_trow, d_anc, pools, ql, q_out, sel,
                                          n_sel, E->sel_stride, ad, c16, a2_o, a2_ml, s);
       ck();
       sd::tree_qsa_attn2_combine_kernel<16><<<dim3(ad.q_heads, R), 256, 0, st>>>(d_hdr, qg, n_sel, ad, c16, a2_o, a2_ml, att);
+    } else if (attn2 && !attn_mtp && tree_sp_plan.use_inplace_reduce && a2_split_done != nullptr && !tree_q4_qjl) {
+      if (fold && shrt) {
+        sd::launch_tree_qsa_attn2_splitk_fused<true>(
+            R, tree_sp_plan.n_splits, tree_sp_plan.row_group, st, d_hdr, d_rows, slots, d_trow, d_anc, pools, ql,
+            q_out, qg, sel, n_sel, E->sel_stride, ad, a2_chunks, a2_o, a2_ml, a2_split_done, att, s);
+      } else {
+        sd::launch_tree_qsa_attn2_splitk_fused<false>(
+            R, tree_sp_plan.n_splits, tree_sp_plan.row_group, st, d_hdr, d_rows, slots, d_trow, d_anc, pools, ql,
+            q_out, qg, sel, n_sel, E->sel_stride, ad, a2_chunks, a2_o, a2_ml, a2_split_done, att, s);
+      }
     } else if (fold && shrt) {
       sd::launch_tree_qsa_attn2_part<kern::dense::kQsaChunk, true, 2>(
           dim3(a2_chunks, ad.kv_heads, R), st, d_hdr, d_rows, slots, d_trow, d_anc, pools, ql, q_out, sel, n_sel, E->sel_stride, ad, a2_chunks, a2_o, a2_ml, s);

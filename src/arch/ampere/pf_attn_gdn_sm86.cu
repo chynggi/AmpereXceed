@@ -258,7 +258,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_sm86_kernel(QsaSm86Pa
   }
   __syncthreads();
 
-  const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.max_pages;
+  const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.bt_stride;
   const int64_t base_off = kv_base_off(qp, j);
   const int64_t sstep = static_cast<int64_t>(qp.kv_heads) * HD;
   const int pmask = qp.page - 1;
@@ -628,7 +628,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_sm86_kernel(QsaSm8
     const int n1 = paired ? qp.n_sel[rB] : 0;
     const int32_t* tok0 = qp.sel + static_cast<int64_t>(rA) * qp.sel_stride;
     const int32_t* tok1 = paired ? (qp.sel + static_cast<int64_t>(rB) * qp.sel_stride) : nullptr;
-    const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.max_pages;
+    const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.bt_stride;
 
     // 25-cycle warp-0 parallel branchless deduplicated sorted merge
     auto emit_union_chunk_w0 = [&](int slot) {
@@ -1203,7 +1203,7 @@ __global__ void __launch_bounds__(256, 1) pf_qsa_sparse_union_br4_sm86_kernel(Qs
         (r2 >= 0) ? (qp.sel + static_cast<int64_t>(r2) * qp.sel_stride) : nullptr,
         (r3 >= 0) ? (qp.sel + static_cast<int64_t>(r3) * qp.sel_stride) : nullptr,
     };
-    const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.max_pages;
+    const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.bt_stride;
 
     auto emit_union4_w0 = [&](int slot) {
       constexpr int kInf = 0x7fffffff;
@@ -1720,7 +1720,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_fa2_dense_int8_sm86_kernel(QsaS
   }
   __syncthreads();
 
-  const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.max_pages;
+  const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.bt_stride;
   const int64_t base_off = kv_base_off(qp, j);
   const int64_t sstep = static_cast<int64_t>(qp.kv_heads) * HD;
   const int pmask = qp.page - 1;
@@ -2053,7 +2053,7 @@ __global__ void __launch_bounds__(128, 2) pf_qsa_sparse_union_int8_sm86_kernel(Q
     const int n1 = paired ? qp.n_sel[rB] : 0;
     const int32_t* tok0 = qp.sel + static_cast<int64_t>(rA) * qp.sel_stride;
     const int32_t* tok1 = paired ? (qp.sel + static_cast<int64_t>(rB) * qp.sel_stride) : nullptr;
-    const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.max_pages;
+    const int32_t* bt = qp.block_table + rs.kv_table + qp.ql * qp.bt_stride;
 
     auto emit_union_chunk_w0 = [&](int slot) {
       constexpr int kInf = 0x7fffffff;

@@ -37,6 +37,7 @@ struct QsaSm86Params {
   int hd = 0;
   int page = 0;
   int max_pages = 0;
+  int bt_stride = 0;  // 0 when Pools::bt_collapsed_2d != 0, else max_pages
   const float* q = nullptr;
   const float* qg = nullptr;
   const int32_t* sel = nullptr;

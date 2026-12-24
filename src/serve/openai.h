@@ -28,6 +28,10 @@ namespace vx::serve {
 class Tokenizer;
 class ChatTemplate;
 class VocabTrie;
+class ResponseStore;
+
+// Creates a server-lifetime Responses API LRU store (shared across model hot-swaps, partitioned by model_id).
+std::shared_ptr<ResponseStore> make_response_store();
 
 // Rejects JSON payloads that exceed nesting depth, per-object key count, total object keys, or total JSON node limits
 // before ordered_json DOM construction (prevents O(n^2) ordered_map CPU amplification on wide shallow objects).
@@ -69,6 +73,8 @@ struct ApiConfig {
   int penalty_last_n = 64;          // server-default penalty lookback window (-1 = full history)
   // Optional path validator for runtime `POST /v1/lora` {"action":"load","path":...} (enforces --swap-dir / host policy).
   std::function<bool(const std::string& path, std::string& err_out)> validate_lora_path;
+  // Optional server-lifetime Responses API state store (shared across hot-swaps; null creates a private per-Api store).
+  std::shared_ptr<ResponseStore> response_store;
 };
 
 struct HttpReply {
@@ -88,6 +94,8 @@ class EventQueue {
   bool pop(std::string& ev, int timeout_ms, bool& timed_out);
   void client_gone() { gone_.store(true, std::memory_order_release); }
   bool gone() const { return gone_.load(std::memory_order_acquire); }
+  void mark_cancelled() { cancelled_.store(true, std::memory_order_release); }
+  bool cancelled() const { return cancelled_.load(std::memory_order_acquire); }
   bool overflowed() const { return overflowed_.load(std::memory_order_acquire); }
 
  private:
@@ -98,6 +106,7 @@ class EventQueue {
   size_t max_queued_bytes_ = kDefaultMaxQueuedBytes;
   bool closed_ = false;
   std::atomic<bool> gone_{false};
+  std::atomic<bool> cancelled_{false};
   std::atomic<bool> overflowed_{false};
 };
 
@@ -114,9 +123,18 @@ class Api {
     std::shared_ptr<const std::atomic<int64_t>> reused_tokens;  // populated by Sink::on_admit() before first token
     std::vector<uint64_t> requests = {};   // all scheduler request ids when n > 1 or multi-prompt
   };
+  struct ResponsesResult {
+    HttpReply reply;                                          // non-streaming reply, or an error
+    std::shared_ptr<EventQueue> stream;                       // set for streaming: pull OpenAI SSE payloads
+    std::function<std::string(const std::string&)> sse_chunk; // OpenAI SSE payload -> Responses SSE event frame(s)
+    uint64_t request = 0;                                     // scheduler request id
+  };
   Result chat(const std::string& body, std::function<bool()> is_closed = {});
   Result completions(const std::string& body, std::function<bool()> is_closed = {});
-  HttpReply embeddings(const std::string& body);
+  ResponsesResult responses(const std::string& body, std::function<bool()> is_closed = {});
+  HttpReply response_get(const std::string& id) const;
+  HttpReply response_delete(const std::string& id);
+  HttpReply embeddings(const std::string& body, std::function<bool()> is_closed = {});
   HttpReply health() const;
   HttpReply models() const;
   HttpReply model_by_id(const std::string& id) const;
@@ -138,10 +156,14 @@ class Api {
   const std::string& model_id() const;
   ModelMeta model_meta() const;
   bool sleeping() const;
+  void set_response_store(std::shared_ptr<ResponseStore> store);
 
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+HttpReply response_get_from_store(ResponseStore& store, const std::string& id);
+HttpReply response_delete_from_store(ResponseStore& store, const std::string& id);
 
 }  // namespace vx::serve

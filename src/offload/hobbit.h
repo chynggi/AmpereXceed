@@ -109,9 +109,9 @@ inline int64_t q4_0_blob_bytes(int H, int ff) {
   return 2 * static_cast<int64_t>(ff) * q4_0_row_bytes(H) + static_cast<int64_t>(H) * q4_0_row_bytes(ff);
 }
 
-// Rotated-basis trellis/lattice (FITQ 58..63) and lane-interleaved internal formats (48..57) are skipped.
+// Rotated-basis trellis/lattice (FITQ 58..63, VTQ 64..69) and lane-interleaved internal formats (48..57) are skipped.
 inline bool is_internal_or_rotated_type(uint32_t t) noexcept {
-  return t >= static_cast<uint32_t>(GgmlType::IQ3_XXS_L4) && t <= static_cast<uint32_t>(GgmlType::FITQ_T5);
+  return t >= static_cast<uint32_t>(GgmlType::IQ3_XXS_L4) && t <= static_cast<uint32_t>(GgmlType::VTQ_T5);
 }
 
 // Returns true if converting an expert blob of `(src_t_gu, src_t_down)` to a Q4_0 shadow saves >= 15% bandwidth.

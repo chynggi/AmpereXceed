@@ -36,6 +36,10 @@
 #include "quant/nl3.h"
 #include "quant/nl4.h"
 #include "quant/nvfp4.h"
+#if defined(CX_ARCH_PACK_BLACKWELL)
+#include "arch/blackwell/bw_common_sm120.cuh"
+#include "arch/blackwell/bw_moe_kernels_sm120.h"
+#endif
 
 namespace vx::gpu {
 
@@ -4397,6 +4401,157 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       std::puts("skip pf-hc-ext-cache (cuBLAS unavailable or disabled)");
     }
   }
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  {
+    int bw_maj = 0, bw_minr = 0;
+    (void)cudaDeviceGetAttribute(&bw_maj, cudaDevAttrComputeCapabilityMajor, device);
+    (void)cudaDeviceGetAttribute(&bw_minr, cudaDevAttrComputeCapabilityMinor, device);
+    const int bw_cc = bw_maj * 10 + bw_minr;
+    if (vx::arch::blackwell::is_blackwell_sm12x(bw_cc)) {
+      std::mt19937 bw_rng(0xB1AC120Au);
+      std::normal_distribution<float> bw_nd(0.f, 0.7f);
+      const int M = 128, K = 512, n_tok = 48;
+      std::vector<float> hx(static_cast<size_t>(n_tok) * K);
+      for (auto& v : hx) v = bw_nd(bw_rng);
+      float* dx = dev_copy(hx.data(), hx.size() * sizeof(float));
+      float* dy = nullptr;
+      VX_CK(cudaMalloc(&dy, static_cast<size_t>(n_tok) * M * sizeof(float)));
+
+      const int kg = K / 16;
+      __half *dxh = nullptr, *dxl = nullptr;
+      float *dxs = nullptr, *dxsum = nullptr;
+      VX_CK(cudaMalloc(&dxh, static_cast<size_t>(n_tok) * K * sizeof(__half)));
+      VX_CK(cudaMalloc(&dxl, static_cast<size_t>(n_tok) * K * sizeof(__half)));
+      VX_CK(cudaMalloc(&dxs, static_cast<size_t>(n_tok) * sizeof(float)));
+      VX_CK(cudaMalloc(&dxsum, static_cast<size_t>(n_tok) * kg * sizeof(float)));
+      pf_prep_x_kernel<<<static_cast<unsigned>(n_tok), 256>>>(dx, K, K, n_tok, dxh, dxl, dxs, dxsum);
+      std::vector<int32_t> hord(static_cast<size_t>(n_tok));
+      std::iota(hord.begin(), hord.end(), 0);
+      int32_t* dord = dev_copy(hord.data(), hord.size() * sizeof(int32_t));
+
+      for (int ftype : {static_cast<int>(T_GGML_NVFP4), static_cast<int>(T_MXFP4), static_cast<int>(T_NVFP4)}) {
+        const auto info = ggml_type_info(static_cast<uint32_t>(ftype));
+        const int64_t rb = static_cast<int64_t>(*ggml_tensor_bytes(static_cast<uint32_t>(ftype), K));
+        std::vector<uint8_t> hw(static_cast<size_t>(M) * static_cast<size_t>(rb));
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = static_cast<uint8_t>(bw_rng() & 0xffu);
+        const size_t bb = info->block_bytes;
+        for (int r = 0; r < M; ++r) {
+          for (size_t off = 0; off < static_cast<size_t>(rb); off += bb) {
+            uint8_t* b = hw.data() + static_cast<size_t>(r) * static_cast<size_t>(rb) + off;
+            if (ftype == T_GGML_NVFP4) {
+              for (int s = 0; s < 4; ++s) b[s] = static_cast<uint8_t>(0x34u + ((r * 7 + off + s) & 0x0fu));
+            } else if (ftype == T_MXFP4) {
+              b[0] = static_cast<uint8_t>(124u + ((r + off) & 3u));
+            } else {
+              // T_NVFP4 uses signed FP8 E4M3FN scales; test both signs while excluding NaN (0x7F / 0xFF).
+              b[0] = static_cast<uint8_t>((0x28u + ((r * 13 + off) & 0x1fu)) | (((r + off) & 1u) << 7));
+              b[1] = static_cast<uint8_t>((0x28u + ((r * 7 + off + 3) & 0x1fu)) | (((r + off + 1) & 1u) << 7));
+            }
+          }
+        }
+        std::vector<float> w_ref(static_cast<size_t>(M) * K);
+        for (int r = 0; r < M; ++r) {
+          quant::dequant_row(static_cast<uint32_t>(ftype),
+                             hw.data() + static_cast<size_t>(r) * static_cast<size_t>(rb),
+                             w_ref.data() + static_cast<size_t>(r) * K, K);
+        }
+        std::vector<double> y_ref(static_cast<size_t>(n_tok) * M, 0.0);
+        for (int t = 0; t < n_tok; ++t) {
+          for (int m = 0; m < M; ++m) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k)
+              acc += static_cast<double>(hx[static_cast<size_t>(t) * K + k]) *
+                     static_cast<double>(w_ref[static_cast<size_t>(m) * K + k]);
+            y_ref[static_cast<size_t>(t) * M + m] = acc;
+          }
+        }
+        uint8_t* dw = dev_copy(hw.data(), hw.size());
+
+        auto eval_rel_l2 = [&](const std::vector<float>& got, int rows_n) {
+          double num = 0.0, den = 0.0;
+          for (int t = 0; t < rows_n; ++t) {
+            for (int m = 0; m < M; ++m) {
+              const double r = y_ref[static_cast<size_t>(t) * M + m];
+              const double d = static_cast<double>(got[static_cast<size_t>(t) * M + m]) - r;
+              num += d * d;
+              den += r * r;
+            }
+          }
+          return std::sqrt(num / std::max(den, 1e-30));
+        };
+
+        PfGemmArgs ad{};
+        ad.w = dw;
+        ad.row_bytes = rb;
+        ad.M = M;
+        ad.K = K;
+        ad.n_tok = n_tok;
+        ad.raw_x = dx;
+        ad.raw_ldx = K;
+        ad.y = dy;
+        ad.ldy = M;
+        ad.mode = PF_OUT_STORE;
+        std::vector<float> hgot(static_cast<size_t>(n_tok) * M);
+        double rel_1t = 1.0, rel_2t = 1.0;
+        VX_CK(cudaMemset(dy, 0, hgot.size() * sizeof(float)));
+        const bool ok1 = vx::arch::blackwell::bw_try_launch_pf_ggml(ftype, false, false, ad, dim3(1, 1), nullptr, bw_cc, false);
+        if (ok1) {
+          VX_CK(cudaMemcpy(hgot.data(), dy, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          rel_1t = eval_rel_l2(hgot, n_tok);
+        }
+        VX_CK(cudaMemset(dy, 0, hgot.size() * sizeof(float)));
+        const bool ok2 = vx::arch::blackwell::bw_try_launch_pf_ggml(ftype, true, false, ad, dim3(1, 1), nullptr, bw_cc, false);
+        if (ok2) {
+          VX_CK(cudaMemcpy(hgot.data(), dy, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          rel_2t = eval_rel_l2(hgot, n_tok);
+        }
+
+        PfTile htl{reinterpret_cast<uint64_t>(dw), 0, n_tok};
+        int32_t hnt[2] = {1, n_tok};
+        PfTile* dtl = dev_copy(&htl, sizeof(htl));
+        int32_t* dnt = dev_copy(hnt, sizeof(hnt));
+        PfGemmArgs am{};
+        am.row_bytes = rb;
+        am.M = M;
+        am.K = K;
+        am.xh = dxh;
+        am.xl = dxl;
+        am.xs = dxs;
+        am.xsum = dxsum;
+        am.tiles = dtl;
+        am.n_tiles = dnt;
+        am.order = dord;
+        am.pos_x = 1;
+        am.pos_o = 1;
+        am.hilo = 1;
+        am.y = dy;
+        am.ldy = M;
+        am.mode = PF_OUT_STORE;
+        double rel_moe = 1.0;
+        VX_CK(cudaMemset(dy, 0, hgot.size() * sizeof(float)));
+        const bool okm = vx::arch::blackwell::bw_try_launch_pf_ggml(ftype, true, false, am, dim3(1, 1), nullptr, bw_cc, true);
+        if (okm) {
+          VX_CK(cudaMemcpy(hgot.data(), dy, hgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          rel_moe = eval_rel_l2(hgot, n_tok);
+        }
+        ck.line(ok1 && ok2 && okm && rel_1t < 0.15 && rel_2t < 0.02 && rel_moe < 0.025,
+                std::format("bw-sm12x-fp4 {:10} m16n8k64 rel-L2: dense-1T {:.3e}, dense-2T {:.3e}, moe-pfx4-2T {:.3e}",
+                            ggml_type_name(static_cast<uint32_t>(ftype)), rel_1t, rel_2t, rel_moe));
+        cudaFree(dtl);
+        cudaFree(dnt);
+        cudaFree(dw);
+      }
+      cudaFree(dord);
+      cudaFree(dxh);
+      cudaFree(dxl);
+      cudaFree(dxs);
+      cudaFree(dxsum);
+      cudaFree(dy);
+      cudaFree(dx);
+    }
+  }
+#endif
+
   check_tc2_16816(ck, device, timing);
   VX_CK(cudaDeviceSynchronize());
   std::printf("kernel check: %d failure(s)\n", ck.fails);

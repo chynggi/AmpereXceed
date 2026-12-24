@@ -105,6 +105,7 @@ struct TreePolicy {
   float relax_r = 0.f;                          // relaxation parameter for closed-loop acceptance gain
   double row_scale = 1.0;                       // MTP-2: regime-aware marginal row cost scale for DepthRule
   int32_t burst_max_nodes = 0;                  // E-1: adaptive R=4 -> R=8 burst cap for deterministic chains when path_q >= burst_path_q
+  bool draft_pinned = false;                    // true when user explicitly pinned --draft (disables adaptive DFlash2 K shrinking)
   double burst_path_q = 1.0;                    // E-1: cumulative confidence threshold at max_depth to unlock burst_max_nodes
   float burst_q_conf = 0.f;                     // E-1: per-step confidence floor for burst nodes past max_depth
   double d2_qconf = -1.0;                       // depth-1 per-step confidence floor override (< 0 = off)
@@ -116,9 +117,15 @@ struct TreePolicy {
   float l1_w3_conf = -99.f;                     // per-policy L1 wave-3 confidence override (<= -50 = unset)
   double l1_relax_g_scale = -1.0;               // per-policy L1 relaxed root scale override (< 0 = unset)
   int l1_relax_g_rank = -1;                     // per-policy L1 relaxed root rank override (< 0 = unset)
+  int32_t hard_max_draft = -1;                  // optional hard ceiling on drafted tokens (< 0 = unbounded)
   bool chain() const { return kind == ProposalMode::Deterministic && branch == 1; }
   std::string describe() const;
 };
+
+inline int clamp_draft_cap(int cap, const TreePolicy& pol) {
+  if (pol.hard_max_draft >= 0) cap = std::min<int>(cap, pol.hard_max_draft);
+  return std::max(0, cap);
+}
 
 // Drafter candidates per node an engine reads back (SpecConfig::draft_topk) for the policies it will serve: a chain uses
 // only the best candidate and its q, a deterministic tree its `branch` best, a sampled tree keeps `cap`; no drafting

@@ -113,7 +113,8 @@ void pf_ampere_q8_imma_set_ext_protected(int dev, bool protect);
 bool pf_tpep_try_gdn_conv_ampere(int dev, int cc_major, const exec::WindowHeader* hdr, const exec::Row* rows,
                                  const int32_t* gfirst, const exec::RequestSlot* slots, kern::Pools p, int gl,
                                  const float* qkv, const float* conv_w, kern::Dims d, int n_rows,
-                                 float* conv_out, cudaStream_t s);
+                                 float* conv_out, cudaStream_t s, unsigned* gch_flag = nullptr,
+                                 unsigned force_flag = 0u);
 
 // Patch 15e 16B-aligned Split-Q8_0 (Q8S) Volta TC GEMM (bit-identical to pf_gemm_kernel<T_Q8_0>)
 void pf_launch_hc_q8s(const kern::PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s);
@@ -122,12 +123,13 @@ bool pf_hc_up_q8s_f16_out(int dev, const kern::PfGemmArgs& a, __half* y_f16, cud
 bool pf_hc_up_mix_q8s_f16_fused(int dev, const exec::WindowHeader* hdr, const kern::PfGemmArgs& a,
                                 const __half* normed_f16, kern::Dims d, float* mixed, cudaStream_t s);
 
-// TP-4 GDN chunked TC recurrence for (HK=4, HV=12, CC=2560) and native Ampere 2-stage m16n8k16 GDN
+// TP-4 GDN chunked TC recurrence for (HK=4, HV=12, CC=2560) and native Ampere 2-stage m16n8k16 GDN (CH=32/64 + fused backup)
 void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
                             const kern::PfGroup* groups, const exec::RequestSlot* slots, kern::Pools p, int gl,
                             const float* conv_out, const float* a_in, const float* b_in,
                             const float* A, const float* dt_bias, kern::Dims d, float* o_out,
-                            int gch_min, unsigned* flag, int max_group_rows = 0);
+                            int gch_min, unsigned* flag, int max_group_rows = 0,
+                            float* gdn_state_bak = nullptr, bool allow_ch64 = true, unsigned force_ov = 0u);
 
 // Native Ampere QSA Prefill Attention (FA2 dense causal for pos < 2048 + coalesced cp.async sparse for pos >= 2048)
 bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_dense_causal, int n_rows, cudaStream_t s,

@@ -182,6 +182,7 @@ struct Pools {
   int n_gdn = 36, n_qsa = 12;
   int window_blocks = 0;        // > 0: only score the last window_blocks indexer blocks (MTP prefill window)
   KvMode kv_mode = kDefaultKvMode;
+  uint8_t bt_collapsed_2d = 0;  // Wave 2 (Pillar 5D): 0 = 3D [max_req][n_qsa][max_pages], 1 = 2D [max_req][max_pages]
   // Multimodal 3D interleaved M-RoPE (Qwen4 / Qwen3-VL): zero-overhead when mrope_pos == nullptr and slot_rope_delta[req] == 0.
   const int32_t* slot_rope_delta = nullptr;  // [max_slots] per-request decode RoPE offset
   const int32_t* mrope_pos = nullptr;        // optional [3 * mrope_len] (T, H, W) during multimodal prefill
@@ -218,6 +219,18 @@ struct Pools {
   __host__ __device__ __forceinline__ uint32_t* k_qjl_tier(bool is_ram) const { return is_ram ? k_qjl_ram : k_qjl; }
   __host__ __device__ __forceinline__ int k_elem_bytes() const { return kv_k_bytes(kv_mode); }
   __host__ __device__ __forceinline__ int v_elem_bytes() const { return kv_v_bytes(kv_mode); }
+  __host__ __device__ __forceinline__ int bt_stride(int max_pages) const {
+    return bt_collapsed_2d ? 0 : max_pages;
+  }
+  __host__ __device__ __forceinline__ int bt_layers(int nq) const {
+    return (nq > 0 && bt_collapsed_2d) ? 1 : nq;
+  }
+  __host__ __device__ __forceinline__ int bt_off(int32_t kv_table, int ql, int max_pages) const {
+    return kv_table + (bt_collapsed_2d ? 0 : ql * max_pages);
+  }
+  __host__ __device__ __forceinline__ const int32_t* bt_row(int32_t kv_table, int ql, int max_pages) const {
+    return block_table + bt_off(kv_table, ql, max_pages);
+  }
 };
 
 __device__ __forceinline__ int64_t kv_index(const Dims& d, const Pools& p, int ql, int page_id, int t_in_page, int head) {
@@ -1546,7 +1559,7 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     __syncthreads();
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
     rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pos / d.page]);
     bool is_ram = false;
     const int64_t k = kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
     if constexpr (KvTypes<KM>::k_is_int8) {
@@ -1592,7 +1605,7 @@ __global__ void __launch_bounds__(256) qsa_prep_kernel(const WindowHeader* hdr, 
     const int start = pos - (d.ix_ratio - 1);
     rope_smem_mrope(x, d.rot, start, row.req, p, inv_freq, fast_fp32);
     const int blk = pos / d.ix_ratio;
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[start / d.page]);
     const int per_page = d.page / d.ix_ratio;
     if (i < d.ix_dim) p.pooled[((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + blk % per_page) * d.ix_dim + i] = x[i];
   }
@@ -1641,7 +1654,7 @@ inline void launch_qsa_prep(dim3 grid, cudaStream_t st, const WindowHeader* hdr,
   if (b >= n_blocks) return;
   const RequestSlot rs = slots[row.req];
   const int per_page = d.page / d.ix_ratio;
-  const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+  const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
   const float4 k4 = *reinterpret_cast<const float4*>(
       p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim + 4 * lane);
   float s = 0.f;
@@ -2268,7 +2281,7 @@ __global__ void __launch_bounds__(256) qsa_attn_kernel(const WindowHeader* hdr, 
   const bool has_ram = (p.n_ram_pages > 0);
   for (int t = w; t < n; t += 8) {
     const int ti = tok[t];
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[ti / d.page]);
     bool is_ram = false;
     const int64_t k_base = has_ram ? kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram)
                                    : kv_index(d, p, ql, page_id, ti % d.page, j);
@@ -2323,7 +2336,7 @@ __global__ void __launch_bounds__(256) qsa_attn_kernel(const WindowHeader* hdr, 
 #pragma unroll 4
   for (int t = 0; t < n; ++t) {
     const int ti = tok[t];
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[ti / d.page]);
     bool is_ram = false;
     const int64_t v_base = (has_ram ? kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram)
                                     : kv_index(d, p, ql, page_id, ti % d.page, j)) + tid;

@@ -37,6 +37,18 @@ struct GpuHooks {
   // Pairwise NVLink/PCIe topology probe for multi-GPU DP replica island grouping
   probe::MultiGpuProbe (*probe_multi_topology)(const std::vector<int>& devs, const std::vector<probe::GpuInfo>& inventory,
                                                const std::vector<double>& solo_h2d_gbs) = nullptr;
+  // DeepSeek-V4.1 (`deepseek_v41`) multi-format (VTQ GGUF / Raw HF Safetensors / `.vxds`) GPU backend factory
+  std::unique_ptr<Backend> (*make_ds41_backend)(
+      const std::string& model_path,
+      const std::vector<int32_t>& eos_tokens,
+      const std::map<std::string, std::string>& opt,
+      std::string& notes) = nullptr;
+  // Universal Dense / VLM (`Xceed-Dense`: GGUF + FITQ 1.0) GPU backend factory
+  std::unique_ptr<Backend> (*make_dense_backend)(
+      const std::string& model_path,
+      const std::vector<int32_t>& eos_tokens,
+      const std::map<std::string, std::string>& opt,
+      std::string& notes) = nullptr;
 };
 
 // Partition `devs` into `n_rep` equal-sized DP replica groups while preserving NVLink islands intact.
