@@ -1,6 +1,7 @@
 #pragma once
 #include "kern/dense_gemv_dec.cuh"
 #include "kern/fitq_dense_gemv.cuh"
+#include "kern/vtq_dense_gemv.cuh"
 
 namespace vx::kern::dense {
 
@@ -248,7 +249,8 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
         if (o0 + i < a.total_rows && t < n) {
           int s, lo;
           seg_of(a, o0 + i, s, lo);
-          ep.store(a, s, lo, t, v);
+          if constexpr (WideMinB<F, T, RW>::value >= 2) ep_store_compact(ep, a, s, lo, t, v);
+          else ep.store(a, s, lo, t, v);
         }
       }
     } else {
@@ -266,7 +268,8 @@ __global__ void __launch_bounds__(256, WideMinB<F, T, RW>::value)
           for (int k = 1; k < KS; ++k) v += part[((rg * KS + k) * RW + i) * T + t];
           int s, lo;
           seg_of(a, o, s, lo);
-          ep.store(a, s, lo, t, v);
+          if constexpr (WideMinB<F, T, RW>::value >= 2) ep_store_compact(ep, a, s, lo, t, v);
+          else ep.store(a, s, lo, t, v);
         }
       }
       __syncthreads();  // part[] is reused by the next row group
@@ -512,7 +515,7 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
         for (int tt = 0; tt < T; ++tt)
           if (tt == lane) v = acc[tt];
-        if (o0 < a.total_rows && lane < n) ep.store(a, s_w, lo_w, lane, v);
+        if (o0 < a.total_rows && lane < n) ep_store_compact(ep, a, s_w, lo_w, lane, v);
       }
     } else {
       if (lane == 0) {
@@ -525,7 +528,7 @@ __global__ void __launch_bounds__(256, 2)
           float v = part[(rg * KS + 0) * T + lane];
 #pragma unroll
           for (int k = 1; k < KS; ++k) v += part[(rg * KS + k) * T + lane];
-          ep.store(a, s_w, lo_w, lane, v);
+          ep_store_compact(ep, a, s_w, lo_w, lane, v);
         }
       }
       __syncthreads();
@@ -601,6 +604,12 @@ inline void launch_gemv2_ep_impl(int type, const GemvArgs& a, int T, const EP& e
     case T_FITQ_T3P5: fitq_k::launch_fitq_gemv2<T_FITQ_T3P5, EP>(a, T, st, ep); break;
     case T_FITQ_T4: fitq_k::launch_fitq_gemv2<T_FITQ_T4, EP>(a, T, st, ep); break;
     case T_FITQ_T5: fitq_k::launch_fitq_gemv2<T_FITQ_T5, EP>(a, T, st, ep); break;
+    case T_VTQ_T2: vtq_k::launch_vtq_gemv2<T_VTQ_T2, EP>(a, T, st, ep); break;
+    case T_VTQ_T2P5: vtq_k::launch_vtq_gemv2<T_VTQ_T2P5, EP>(a, T, st, ep); break;
+    case T_VTQ_T3: vtq_k::launch_vtq_gemv2<T_VTQ_T3, EP>(a, T, st, ep); break;
+    case T_VTQ_T3P5: vtq_k::launch_vtq_gemv2<T_VTQ_T3P5, EP>(a, T, st, ep); break;
+    case T_VTQ_T4: vtq_k::launch_vtq_gemv2<T_VTQ_T4, EP>(a, T, st, ep); break;
+    case T_VTQ_T5: vtq_k::launch_vtq_gemv2<T_VTQ_T5, EP>(a, T, st, ep); break;
     default: vx::fail("launch_gemv2_ep: no gemv2 kernel with an output stage for ggml type {} (K {}, rows {})", type, a.ncols, a.total_rows);
   }
 }

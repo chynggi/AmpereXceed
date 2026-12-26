@@ -37,6 +37,9 @@
 
 #include "core/error.h"
 #include "gemma4/gemma4_engine.h"
+#if defined(CX_ENABLE_HY4)
+#include "hy4/hy4_backend.h"
+#endif
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -432,6 +435,8 @@ int cmd_stage_plan(const std::vector<std::string>& pos, const Opt& o) {
     fail("stage-plan is for qwen4exp PP splits; for mistral5 use `vx plan` or `vx run`/`vx serve` with --stages D0,D1,.. (native TP+EP)");
   if (mb.hp.is_gemma4())
     fail("stage-plan is for qwen4exp PP splits; for gemma4 use `vx plan` or `vx run`/`vx serve` with --stages D0,D1,.. (native TP+EP)");
+  if (mb.hp.is_hy4())
+    fail("stage-plan is for qwen4exp PP splits; for hy_v4_flash use `vx plan` or `vx run`/`vx serve` with --gpus D0,D1,.. (native TP+EP)");
   std::vector<probe::PairTopologyInfo> pairs;
   const bool is_what_if = has(o, "what-if");
   const auto cards = is_what_if ? what_if_cards(get(o, "what-if")) : cards_of(get(o, "cards"), &pairs);
@@ -503,6 +508,8 @@ int cmd_stage_trial(const std::vector<std::string>& pos, const Opt& o) {
     fail("stage-trial is for qwen4exp PP splits; for mistral5 use `vx run` or `vx serve` with --stages D0,D1,.. (native TP+EP)");
   if (mb.hp.is_gemma4())
     fail("stage-trial is for qwen4exp PP splits; for gemma4 use `vx run` or `vx serve` with --stages D0,D1,.. (native TP+EP)");
+  if (mb.hp.is_hy4())
+    fail("stage-trial is for qwen4exp PP splits; for hy_v4_flash use `vx run` or `vx serve` with --gpus D0,D1,.. (native TP+EP)");
   std::vector<Seq> seqs;
   size_t longest = 0;
   for (const auto& f : split(get(o, "prompts"), ',')) {
@@ -618,14 +625,24 @@ int cmd_kcheck(const std::vector<std::string>& pos, const Opt& o) {
     const int f_q = gpu::kernel_check(mf, mb, dev, rows, has(o, "timing"));
     const int f_m5 = mistral5::run_synthetic_kcheck(dev);
     std::printf("mistral5 synthetic kernel check: %d failure(s)\n", f_m5);
+    const int f_m5_col = mistral5::run_m5_synthetic_kcheck(dev);
+    std::printf("mistral5 vtq_mod synthetic collective check: %d failure(s)\n", f_m5_col);
     const int f_g4 = gemma4::run_synthetic_kcheck(dev);
     std::printf("gemma4 synthetic kernel check: %d failure(s)\n", f_g4);
-    return (f_q == 0 && f_m5 == 0 && f_g4 == 0) ? 0 : 2;
+    int f_hy4 = 0;
+#if defined(CX_ENABLE_HY4)
+    f_hy4 = hy4::run_cli_kcheck(dev);
+    std::printf("hy4-synth kernel check: %d failure(s)\n", f_hy4);
+#endif
+    return (f_q == 0 && f_m5 == 0 && f_m5_col == 0 && f_g4 == 0 && f_hy4 == 0) ? 0 : 2;
   }
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
   if (mb.hp.is_gemma4()) return gemma4::run_cli_kcheck(mf, mb, o);
+#if defined(CX_ENABLE_HY4)
+  if (mb.hp.is_hy4()) return hy4::run_cli_kcheck(dev);
+#endif
   return gpu::kernel_check(mf, mb, dev, rows, has(o, "timing")) == 0 ? 0 : 2;
 }
 
@@ -727,10 +744,16 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
       c.ple_direct_mode = get(o, "ple-direct", "1") != "0" ? 1 : 0;
       c.ple_direct = c.ple_direct_mode != 0;
     }
-    c.ple_cache_explicit = has(o, "ple-cache-gb");
-    c.ple_cache_gb = parse_strict_double(get(o, "ple-cache-gb", "0.5"), "--ple-cache-gb");
-    if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
-      fail("--ple-cache-gb {}: expected in [0, 1000000]", c.ple_cache_gb);
+    const std::string ple_cache_raw = get(o, "ple-cache-gb", "auto");
+    if (ple_cache_raw == "auto" || ple_cache_raw == "AUTO") {
+      c.ple_cache_gb = 0.5;
+      c.ple_cache_explicit = false;
+    } else {
+      c.ple_cache_explicit = has(o, "ple-cache-gb");
+      c.ple_cache_gb = parse_strict_double(ple_cache_raw, "--ple-cache-gb");
+      if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
+        fail("--ple-cache-gb {}: expected in [0, 1000000] or 'auto'", c.ple_cache_gb);
+    }
     c.ple_io_threads = parse_strict_int(get(o, "ple-io-threads", "16"), "--ple-io-threads");
     if (c.ple_io_threads < 1) fail("--ple-io-threads {}: expected >= 1", c.ple_io_threads);
     c.drop_file_cache = has(o, "drop-file-cache");
@@ -803,10 +826,15 @@ gpu::Config run_config(const Opt& o, size_t slots, size_t ctx_default) {
 }
 
 int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
-  if (pos.empty() || (!has(o, "prompts") && !has(o, "prompts-list")))
+  if (pos.empty())
     fail("usage: vx run <model.gguf> --prompts FILE[,FILE..] | --prompts-list FILE [options] (see src/cli/vx_gpu_cmd.cpp)");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
+#if defined(CX_ENABLE_HY4)
+  if (mb.hp.is_hy4()) return hy4::run_cli_run(mf, mb, o);
+#endif
+  if (!has(o, "prompts") && !has(o, "prompts-list"))
+    fail("usage: vx run <model.gguf> --prompts FILE[,FILE..] | --prompts-list FILE [options] (see src/cli/vx_gpu_cmd.cpp)");
   if (mb.hp.is_mistral5()) return mistral5::run_cli_run(mf, mb, o);
   if (mb.hp.is_gemma4()) return gemma4::run_cli_run(mf, mb, o);
   std::vector<Seq> seqs;
@@ -1116,16 +1144,14 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
 
 int cmd_split(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty())
-    fail("usage: vx split <model.gguf> [--stages auto|0,1,..] [--split auto|B1,B2,..] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]");
+    fail("usage: vx split <model.gguf> [--stages auto|0,1,..] [--split auto|B1,B2,..] [--parallel|--gpu-mode auto|pp|split|tp_ep|hybrid|peer] [--gpu-share 70:30] [--kv f16|k32|f32|i8]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   Opt eff = o;
   if (!has(eff, "stages")) eff["stages"] = has(eff, "cards") ? get(eff, "cards") : "auto";
   const gpu::Config c = run_config(eff, 4, 4096);
   const multi::PipelineConfig pc = multi::pipeline_from_options(eff, c, mf, mb);
-  const char* mode_s = pc.mode == multi::ParallelMode::TpEp ? "tp_ep"
-                     : pc.mode == multi::ParallelMode::Hybrid ? "hybrid"
-                     : "pp";
+  const char* mode_s = multi::parallel_mode_name(pc.mode);
   std::printf("split: mode=%s link=%s stages=%zu\n", mode_s, pc.link.c_str(), pc.stages.size());
   for (size_t k = 0; k < pc.stages.size(); ++k) {
     const auto& s = pc.stages[k];

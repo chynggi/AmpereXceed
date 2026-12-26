@@ -78,6 +78,7 @@ class MockBackend final : public Backend {
     info_.page_tokens = std::max(1, c_.page_tokens);
     info_.radix_cache = (c_.kv_pool_pages >= 0);
     info_.exact_prompt_reuse_only = c_.exact_prompt_reuse_only;
+    info_.logprobs = c_.logprobs;
     slots_.resize(static_cast<size_t>(c_.max_slots));
     if (c_.kv_pool_pages >= 0) {
       page_ref_.assign(static_cast<size_t>(c_.kv_pool_pages), 0);
@@ -691,6 +692,9 @@ class MockBackend final : public Backend {
     for (int k = 0; k < 24; ++k) {  // a few likely tokens (ordinary text range), one clearly ahead
       const int32_t t = static_cast<int32_t>(mix64(h + static_cast<uint64_t>(k)) % static_cast<uint64_t>(std::min(c_.n_vocab, 150000)));
       z[static_cast<size_t>(t)] += k == 0 ? 9.f : 6.f - 0.2f * static_cast<float>(k);
+    }
+    for (int32_t b : c_.avoid_tokens) {
+      if (b >= 0 && b < c_.n_vocab) z[static_cast<size_t>(b)] -= 30.f;
     }
     for (int32_t e : c_.eos) z[static_cast<size_t>(e)] = c_.eos_after >= 0 && s.generated >= c_.eos_after ? 40.f : -4.f;
   }

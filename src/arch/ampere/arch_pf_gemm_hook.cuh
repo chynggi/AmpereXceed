@@ -32,7 +32,7 @@ bool pf_tpep_is_bucketed_ntiles(const int32_t* n_tiles);
 bool pf_tpep_is_t64_ntiles(const int32_t* n_tiles);
 }  // namespace vx::gpu
 
-namespace vx::arch {
+namespace vx::arch::ampere_pf {
 using namespace vx::kern;
 
 namespace ampere_pf_detail {
@@ -1356,4 +1356,4 @@ inline bool try_launch_pf_kcheck_t64(uint32_t type, vx::kern::PfGemmArgs a, dim3
   }
 }
 
-}  // namespace vx::arch
+}  // namespace vx::arch::ampere_pf

@@ -25,9 +25,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <type_traits>
 
 #include "core/error.h"
 #include "kern/fitq_kernels.cuh"
+#include "kern/vtq_kernels.cuh"
 #include "kern/gemv.cuh"
 
 namespace vx::kern::dense {
@@ -800,6 +802,72 @@ struct EpCombine {
 #pragma unroll
     for (int k = 0; k < kEpHC; ++k) hp[k * H] = hv[k] + y * iv[k];
   }
+  // Zero-stack compact combine for register-constrained wide/TC2 kernels (eliminates stack frames on sm_86).
+  __device__ __forceinline__ void store_compact(const GemvArgs& a, int s, int lo, int t, float v) const {
+    const float shared = epilogue(a.seg[s].epi, v);
+    float y = 0.f;
+    const int base = t * n_used;
+#pragma unroll 1
+    for (int k = 0; k < n_used; ++k) {
+      const int idx = base + k;
+      y += __ldg(wts + idx) * __ldg(dbuf + static_cast<int64_t>(idx) * H + lo);
+    }
+    y += __ldg(sg + t) * shared;
+    float* hp = hyper + static_cast<int64_t>(t) * HCH + lo;
+#pragma unroll
+    for (int k = 0; k < kEpHC; ++k) {
+      hp[k * H] = hp[k * H] + y * __ldg(inj + t * kEpHC + k);
+    }
+  }
+};
+
+template <class EP>
+__device__ __forceinline__ void ep_store_compact(const EP& ep, const GemvArgs& a, int s, int lo, int t, float v) {
+  if constexpr (std::is_same_v<EP, EpCombine>) {
+    ep.store_compact(a, s, lo, t, v);
+  } else {
+    ep.store(a, s, lo, t, v);
+  }
+}
+
+// Release-ordered LL8 packet write (payload word first, then system-scope release sequence tag).
+__device__ __forceinline__ void ep_st_ll8_pkt(uint2* p, uint2 v) {
+  uint32_t* u = reinterpret_cast<uint32_t*>(p);
+  asm volatile("st.global.u32 [%0], %1;" ::"l"(u), "r"(v.x) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+#else
+  asm volatile("membar.sys;\n\tst.volatile.global.u32 [%0], %1;" ::"l"(u + 1), "r"(v.y) : "memory");
+#endif
+}
+
+// Direct-PUSH LL16-F16 epilogue: packs clamped FP16 + seq directly into peers' LL8/LL16 rings
+// from the GEMV epilogue (zero ybuf HBM write, zero __threadfence_system(), bit-symmetric FP16 across ranks).
+struct EpDirectPushLL16 {
+  uint2* const* peer_ll8;    // device pointer to TpEpView::peer_ll8[0]
+  const uint32_t* host_flag; // device pointer to &TpEpView::host (if !=0, write only self slot)
+  int rank, world, H, sync_id;
+  size_t stride_u2;
+  __device__ __forceinline__ void store(const GemvArgs& a, int s, int lo, int t, float v) const {
+    const float val = epilogue(a.seg[s].epi, v);
+    const float vc = isfinite(val) ? fminf(65504.0f, fmaxf(-65504.0f, val)) : 0.0f;
+    const uint32_t h16 = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(vc)));
+    const uint32_t ep = a.hdr ? a.hdr->epoch : 0u;
+    const uint32_t seq = ((ep & 0x3fffffu) << 10) | static_cast<uint32_t>((sync_id + 1) & 0x3ff);
+    const int slot = sync_id & 3;
+    const size_t off = (static_cast<size_t>(slot) * static_cast<size_t>(world) + static_cast<size_t>(rank)) * stride_u2 +
+                       static_cast<size_t>(t) * static_cast<size_t>(H) + static_cast<size_t>(lo);
+    const uint2 pkt = make_uint2(h16, seq);
+    if (host_flag && *host_flag != 0u) {
+      uint2* dst = peer_ll8[rank];
+      if (dst) ep_st_ll8_pkt(dst + off, pkt);
+    } else {
+      for (int p = 0; p < world; ++p) {
+        uint2* dst = peer_ll8[p];
+        if (dst) ep_st_ll8_pkt(dst + off, pkt);
+      }
+    }
+  }
 };
 
 // segment of output row o (rows concatenated in segment order)
@@ -970,6 +1038,28 @@ template <> struct Unit<T_GGML_NVFP4> {
     const uint8_t* b = row + 36 * (u >> 1);
     const int half = u & 1;
     const uint32_t sw = ld16_al2(b + 2 * half);
+#if VX_ARCH_HAS_HW_FP4_CVT
+    const uint32_t sc_h2_u = ::vx::gpu::cvt_ue4m3x2_to_f16x2_u32(static_cast<uint16_t>(sw));
+    const float2 sc2 = __half22float2(*reinterpret_cast<const __half2*>(&sc_h2_u));
+    const float sc[2] = {sc2.x, sc2.y};
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      const float s_val = sc[sub];
+      const uint2 q2 = ld8_unal(b + 4 + 16 * half + 8 * sub);
+      const uint32_t qw[2] = {q2.x, q2.y};
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const uint32_t w4 = qw[k];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint32_t h2_u = ::vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((w4 >> (8 * j)) & 0xffu));
+          const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&h2_u));
+          w[16 * sub + 4 * k + j] = __fmul_rn(s_val, fv.x);
+          w[16 * sub + 8 + 4 * k + j] = __fmul_rn(s_val, fv.y);
+        }
+      }
+    }
+#else
     const float sc[2] = {quant::nvfp::ue4m3_to_f32_half(static_cast<uint8_t>(sw & 0xffu)),
                          quant::nvfp::ue4m3_to_f32_half(static_cast<uint8_t>(sw >> 8))};
     const Iq4Table t = nvfp4_table();
@@ -988,6 +1078,7 @@ template <> struct Unit<T_GGML_NVFP4> {
         }
       }
     }
+#endif
   }
 };
 template <> struct Unit<T_Q1_0> {
@@ -1424,6 +1515,7 @@ inline bool gemv2_supported(int type, int ncols) {
     case T_GGML_NVFP4: return ncols % 64 == 0;
     case T_Q1_0: return ncols % 128 == 0;
     case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5:
+    case T_VTQ_T2: case T_VTQ_T2P5: case T_VTQ_T3: case T_VTQ_T3P5: case T_VTQ_T4: case T_VTQ_T5:
       return ncols % 128 == 0;
     case T_NVFP4: return ncols % 32 == 0 && (ncols % 512 != 0 || (ncols / 32 * 18) % 4 == 0);
     case T_NVFP3: return ncols % 32 == 0 && (ncols % 512 != 0 || (ncols / 32 * 14) % 4 == 0);

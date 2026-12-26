@@ -18,8 +18,6 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
-#include <list>
-#include <mutex>
 #include <queue>
 
 #include <nlohmann/json.hpp>
@@ -49,7 +47,7 @@ enum : uint8_t {
   kLetterLower = 6,  // Ll
 };
 
-enum class PreKind : uint8_t { Qwen35, Tekken, TekkenNum3, Gemma4Spm };
+enum class PreKind : uint8_t { Qwen35, Tekken, TekkenNum3, Gemma4Spm, HyV4 };
 
 constexpr std::string_view kSpmSpace = "\xE2\x96\x81";  // U+2581 '▁'
 
@@ -68,7 +66,7 @@ int parse_hex_byte_token(std::string_view tok) {
   return -1;
 }
 
-constexpr uint16_t kFlagNumber = 0x0002, kFlagLetter = 0x0004, kFlagMark = 0x0010;  // llama.cpp unicode_cpt_flags
+constexpr uint16_t kFlagNumber = 0x0002, kFlagLetter = 0x0004, kFlagMark = 0x0010, kFlagPunct = 0x0020, kFlagSymbol = 0x0040;  // llama.cpp unicode_cpt_flags
 
 struct CpRange {
   uint32_t first, last;
@@ -174,7 +172,34 @@ const uint8_t* class_table() {
   return table.data();
 }
 
+const uint8_t* punct_sym_table() {
+  static const std::vector<uint8_t> table = [] {
+    std::vector<uint8_t> t(MAX_CODEPOINTS, 0);
+    const auto* r = unicode_ranges_flags.begin();
+    for (size_t i = 0; i + 1 < unicode_ranges_flags.size(); ++i) {
+      const uint16_t f = r[i].second;
+      if (f & (kFlagPunct | kFlagSymbol)) {
+        const uint32_t end = std::min<uint32_t>(r[i + 1].first, MAX_CODEPOINTS);
+        if (r[i].first < end) std::fill(t.begin() + r[i].first, t.begin() + end, uint8_t{1});
+      }
+    }
+    return t;
+  }();
+  return table.data();
+}
+
 inline bool is_lm(uint8_t k) { return k >= kMark; }
+inline bool is_letter(uint8_t k) { return k >= kLetterOther; }
+inline bool is_hy4_cjk_kana(uint32_t c) {
+  return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF);
+}
+inline bool is_ascii_punct(uint32_t c) {
+  return (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) ||
+         (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E);
+}
+inline bool is_ascii_alpha(uint32_t c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
 inline bool is_tekken_lead(uint32_t c, uint8_t k) { return c != '\r' && c != '\n' && k != kNum && k < kLetterOther; }
 inline bool is_tekken_upper(uint8_t k) { return k == kLetterUpper || k == kLetterOther || k == kMark; }
 inline bool is_tekken_lower(uint8_t k) { return k == kLetterLower || k == kLetterOther || k == kMark; }
@@ -478,6 +503,125 @@ void split_tekken(const uint32_t* cp, size_t n, const uint8_t* cls, bool num3, F
   }
 }
 
+// The Tencent Hy4.1-flash (hy_v4) 3-stage Isolated pre-tokenizer over code points cp[0, n):
+//   Stage 1 (Isolated): \p{N}{1,3}
+//   Stage 2 (Isolated): [\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+
+//   Stage 3 (Isolated):
+//     1 [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
+//     2 [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+//     3  ?[\p{P}\p{S}]+[\r\n]*
+//     4 \s*[\r\n]+
+//     5 \s+(?!\S)
+//     6 \s+
+// Matches HuggingFace `tokenizers` Sequence([Split(num, Isolated), Split(cjk, Isolated), Split(main, Isolated), ByteLevel]).
+template <class F>
+void split_hy_v4_stage3(const uint32_t* cp, size_t a, size_t b, const uint8_t* cls, const uint8_t* ps, F&& piece) {
+  size_t i = a;
+  size_t unmatch_beg = a;
+  auto flush_unmatch = [&](size_t pos) {
+    if (pos > unmatch_beg) {
+      piece(unmatch_beg, pos);
+      unmatch_beg = pos;
+    }
+  };
+  while (i < b) {
+    const uint32_t c = cp[i];
+    const uint8_t k = cls[c];
+    const bool is_ps = (c < MAX_CODEPOINTS) && (ps[c] != 0);
+    size_t e = 0;
+
+    // Alt 1: ASCII punctuation followed by 1+ ASCII letters (e.g. "'s", "!test", "_qux", "@foo", ".bar")
+    if (is_ascii_punct(c) && i + 1 < b && is_ascii_alpha(cp[i + 1])) {
+      size_t j = i + 2;
+      while (j < b && is_ascii_alpha(cp[j])) ++j;
+      e = j;
+    }
+    // Alt 2: [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+    if (!e && c != '\r' && c != '\n' && !is_letter(k) && !is_ps) {
+      if (i + 1 < b && is_lm(cls[cp[i + 1]])) {
+        size_t j = i + 2;
+        while (j < b && is_lm(cls[cp[j]])) ++j;
+        e = j;
+      }
+    }
+    if (!e && is_lm(k)) {
+      size_t j = i + 1;
+      while (j < b && is_lm(cls[cp[j]])) ++j;
+      e = j;
+    }
+    // Alt 3:  ?[\p{P}\p{S}]+[\r\n]*
+    if (!e) {
+      size_t j = i;
+      if (c == ' ' && i + 1 < b && cp[i + 1] < MAX_CODEPOINTS && ps[cp[i + 1]] != 0) j = i + 1;
+      if (cp[j] < MAX_CODEPOINTS && ps[cp[j]] != 0) {
+        while (j < b && cp[j] < MAX_CODEPOINTS && ps[cp[j]] != 0) ++j;
+        while (j < b && (cp[j] == '\r' || cp[j] == '\n')) ++j;
+        e = j;
+      }
+    }
+    // Alt 4/5/6: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (!e && k == kSpace) {
+      size_t j = i, nl = 0;
+      for (; j < b && cls[cp[j]] == kSpace; ++j)
+        if (cp[j] == '\r' || cp[j] == '\n') nl = j + 1;
+      if (nl)
+        e = nl;
+      else if (j - i >= 2 && j < b)
+        e = j - 1;
+      else
+        e = j;
+    }
+
+    if (e > i) {
+      flush_unmatch(i);
+      piece(i, e);
+      i = e;
+      unmatch_beg = e;
+    } else {
+      ++i;
+    }
+  }
+  flush_unmatch(b);
+}
+
+template <class F>
+void split_hy_v4_stage2(const uint32_t* cp, size_t a, size_t b, const uint8_t* cls, const uint8_t* ps, F&& piece) {
+  size_t i = a;
+  size_t gap_beg = a;
+  while (i < b) {
+    if (is_hy4_cjk_kana(cp[i])) {
+      if (i > gap_beg) split_hy_v4_stage3(cp, gap_beg, i, cls, ps, piece);
+      size_t j = i + 1;
+      while (j < b && is_hy4_cjk_kana(cp[j])) ++j;
+      piece(i, j);
+      i = j;
+      gap_beg = j;
+    } else {
+      ++i;
+    }
+  }
+  if (b > gap_beg) split_hy_v4_stage3(cp, gap_beg, b, cls, ps, piece);
+}
+
+template <class F>
+void split_hy_v4(const uint32_t* cp, size_t n, const uint8_t* cls, const uint8_t* ps, F&& piece) {
+  size_t i = 0;
+  size_t gap_beg = 0;
+  while (i < n) {
+    if (cls[cp[i]] == kNum) {
+      if (i > gap_beg) split_hy_v4_stage2(cp, gap_beg, i, cls, ps, piece);
+      size_t j = i + 1;
+      while (j < n && (j - i) < 3 && cls[cp[j]] == kNum) ++j;
+      piece(i, j);
+      i = j;
+      gap_beg = j;
+    } else {
+      ++i;
+    }
+  }
+  if (n > gap_beg) split_hy_v4_stage2(cp, gap_beg, n, cls, ps, piece);
+}
+
 // Decodes text for the pre-tokenizer into s.cp / s.off (byte offset of each code point, plus the end). An invalid byte
 // becomes U+DC80 + (byte - 0x80), one byte at a time - Python's surrogateescape - so it is "other" (D) as the reference
 // would see it, and keeps its own byte for BPE.
@@ -514,6 +658,9 @@ void split_text(std::string_view text, const uint8_t* cls, PreKind pre, Scratch&
       break;
     case PreKind::Gemma4Spm:
       if (!s.cp.empty()) emit(0, s.cp.size());
+      break;
+    case PreKind::HyV4:
+      split_hy_v4(s.cp.data(), s.cp.size(), cls, punct_sym_table(), emit);
       break;
   }
 }
@@ -552,31 +699,6 @@ struct Tokenizer::Impl {
   const uint8_t* cls = class_table();
 
   static constexpr size_t kScanMax = 64;  // words up to this many bytes use the scan, longer ones the heap (Strata HEAP_MIN)
-  static constexpr size_t kSegLruMinBytes = 64;
-  static constexpr size_t kSegLruMaxEntryBytes = 16384;
-  static constexpr size_t kSegLruMaxEntries = 256;
-  static constexpr size_t kSegLruMaxTotalBytes = 2u << 20;  // 2 MiB cap
-
-  struct SegLruEntry {
-    uint64_t hash = 0;
-    bool prepend_space = false;
-    std::string text;
-    std::vector<int32_t> tokens;
-    size_t mem_bytes = 0;
-  };
-  mutable std::mutex seg_lru_mu;
-  mutable std::list<SegLruEntry> seg_lru_list;
-  mutable std::unordered_map<uint64_t, std::list<SegLruEntry>::iterator> seg_lru_map;
-  mutable size_t seg_lru_bytes = 0;
-
-  static uint64_t seg_hash(std::string_view s, bool prepend_space) noexcept {
-    uint64_t h = prepend_space ? 0xCBF29CE484222325ULL : 0x84222325CBF29CE4ULL;
-    for (unsigned char c : s) {
-      h ^= static_cast<uint64_t>(c);
-      h *= 0x100000001B3ULL;
-    }
-    return h;
-  }
 
   int32_t find(std::string_view s) const {
     const auto it = ids.find(s);
@@ -915,53 +1037,12 @@ struct Tokenizer::Impl {
 
   void encode_plain(std::string_view text, std::vector<int32_t>& out, Scratch& s, bool at_start = false) const {
     if (text.empty()) return;
-    const bool prepend = is_spm && at_start && v.add_space_prefix;
-    const bool cacheable = (text.size() >= kSegLruMinBytes && text.size() <= kSegLruMaxEntryBytes);
-    uint64_t h = 0;
-    if (cacheable) {
-      h = seg_hash(text, prepend);
-      std::lock_guard<std::mutex> lk(seg_lru_mu);
-      const auto it = seg_lru_map.find(h);
-      if (it != seg_lru_map.end() && it->second->prepend_space == prepend && it->second->text == text) {
-        if (it->second != seg_lru_list.begin()) {
-          seg_lru_list.splice(seg_lru_list.begin(), seg_lru_list, it->second);
-        }
-        out.insert(out.end(), it->second->tokens.begin(), it->second->tokens.end());
-        return;
-      }
-    }
-    const size_t out_before = out.size();
     if (is_spm) {
-      encode_spm_plain(text, prepend, out);
-    } else {
-      const auto* p = reinterpret_cast<const unsigned char*>(text.data());
-      split_text(text, cls, pre, s, [&](size_t a, size_t b) { bpe(p + a, b - a, out, s); });
+      encode_spm_plain(text, at_start && v.add_space_prefix, out);
+      return;
     }
-    if (cacheable) {
-      SegLruEntry entry;
-      entry.hash = h;
-      entry.prepend_space = prepend;
-      entry.text.assign(text.data(), text.size());
-      entry.tokens.assign(out.begin() + static_cast<std::ptrdiff_t>(out_before), out.end());
-      entry.mem_bytes = entry.text.size() + entry.tokens.size() * sizeof(int32_t) + sizeof(SegLruEntry);
-      std::lock_guard<std::mutex> lk(seg_lru_mu);
-      const auto prev = seg_lru_map.find(h);
-      if (prev != seg_lru_map.end()) {
-        seg_lru_bytes -= prev->second->mem_bytes;
-        seg_lru_list.erase(prev->second);
-        seg_lru_map.erase(prev);
-      }
-      while (!seg_lru_list.empty() &&
-             (seg_lru_list.size() >= kSegLruMaxEntries || seg_lru_bytes + entry.mem_bytes > kSegLruMaxTotalBytes)) {
-        const auto back_it = std::prev(seg_lru_list.end());
-        seg_lru_bytes -= back_it->mem_bytes;
-        seg_lru_map.erase(back_it->hash);
-        seg_lru_list.erase(back_it);
-      }
-      seg_lru_bytes += entry.mem_bytes;
-      seg_lru_list.push_front(std::move(entry));
-      seg_lru_map[h] = seg_lru_list.begin();
-    }
+    const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+    split_text(text, cls, pre, s, [&](size_t a, size_t b) { bpe(p + a, b - a, out, s); });
   }
 };
 
@@ -979,8 +1060,10 @@ Tokenizer::Tokenizer(VocabData v) : impl_(std::make_unique<Impl>()) {
       m.pre = PreKind::Tekken;
     } else if (d.pre == "tekken-num3") {
       m.pre = PreKind::TekkenNum3;
+    } else if (d.pre == "hy_v4" || d.pre == "hy4" || d.pre == "hy_v4_flash") {
+      m.pre = PreKind::HyV4;
     } else {
-      fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/qwen2/default/tekken/tekken-num3/gemma4 only)", d.pre);
+      fail("tokenizer: pre-tokenizer '{}' is not implemented (qwen35/qwen4/qwen2/default/tekken/tekken-num3/gemma4/hy_v4 only)", d.pre);
     }
   } else {
     fail("tokenizer: model '{}' is not supported (gpt2/llama/gemma4 only)", d.model);
@@ -1326,7 +1409,14 @@ std::string StreamDecoder::flush() {
 // ---------------------------------------------------------------- loading
 namespace {
 
+VocabData load_vocab_hf_tokenizer_json_impl(const fs::path& tok_json_path, const fs::path& folder_dir,
+                                            const fitq::FitqFile* fitq_verify);
+
 VocabData load_vocab_dir_impl(const fs::path& dir, const fitq::FitqFile* fitq_verify) {
+  std::error_code ec;
+  if (!fs::is_regular_file(dir / "vocab.json", ec) && fs::is_regular_file(dir / "tokenizer.json", ec)) {
+    return load_vocab_hf_tokenizer_json_impl(dir / "tokenizer.json", dir, fitq_verify);
+  }
   using nlohmann::json;
   auto verify_if_fitq = [&](std::string_view fname) {
     if (fitq_verify) fitq_verify->verify_used_source_file(fname);
@@ -1640,6 +1730,12 @@ VocabData load_vocab_hf_tokenizer_json_impl(const fs::path& tok_json_path, const
 
   v.model = (mtype == "BPE" && is_byte_level) ? "gpt2" : "llama";
   v.pre = (v.model == "gpt2") ? "qwen35" : "gemma4";
+  if (v.model == "gpt2" && j.contains("pre_tokenizer")) {
+    const std::string pt_dump = j["pre_tokenizer"].dump();
+    if (pt_dump.find("u4e00") != std::string::npos || pt_dump.find("\xE4\xB8\x80-\xE9\xBE\xA5") != std::string::npos) {
+      v.pre = "hy_v4";
+    }
+  }
   v.add_space_prefix = false;
   auto check_metaspace_prefix = [&](const json& pt) {
     if (!pt.is_object() || pt.value("type", std::string{}) != "Metaspace") return;
@@ -1720,6 +1816,14 @@ VocabData load_vocab_hf_tokenizer_json_impl(const fs::path& tok_json_path, const
       else if ((content == "<eos>" || content == "<turn|>") && v.eos < 0) v.eos = static_cast<int32_t>(id);
       else if (content == "<pad>" && v.pad < 0) v.pad = static_cast<int32_t>(id);
       else if (content == "<unk>" && v.unk < 0) v.unk = static_cast<int32_t>(id);
+      else if (content == "<\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>") {
+        if (v.bos < 0) v.bos = static_cast<int32_t>(id);
+        if (v.model == "gpt2") v.pre = "hy_v4";
+      } else if (content == "<\xEF\xBD\x9C" "hy_end:opensource\xEF\xBD\x9C>" && v.eos < 0) {
+        v.eos = static_cast<int32_t>(id);
+      } else if (content == "<\xEF\xBD\x9C" "hy_pad:opensource\xEF\xBD\x9C>" && v.pad < 0) {
+        v.pad = static_cast<int32_t>(id);
+      }
     }
   }
 
@@ -1862,6 +1966,7 @@ VocabData load_vocab_gguf(const gguf::ModelFiles& mf) {
   std::string arch;
   str("general.architecture", arch);
   if ((arch == "gemma4" || arch == "gemma4_text") && v.pre == "qwen35") v.pre = "gemma4";
+  if ((arch == "hy_v4_flash" || arch == "hy_v4_next_dfly") && v.pre == "qwen35") v.pre = "hy_v4";
   v.tokens = strings("tokenizer.ggml.tokens", true)->strings;
   const bool is_spm_model = (v.model == "llama" || v.model == "gemma4" || v.pre == "gemma4");
   const bool merges_required = !(v.pre == "tekken" || v.pre == "tekken-num3" || is_spm_model);
@@ -1895,7 +2000,7 @@ VocabData load_vocab_gguf(const gguf::ModelFiles& mf) {
 }
 
 std::unique_ptr<ChatTemplate> make_fallback_chat_template(
-    const Tokenizer& tok, bool is_mistral5, bool is_gemma4) {
+    const Tokenizer& tok, bool is_mistral5, bool is_gemma4, bool is_hy4) {
   const auto& d = tok.data();
   const std::string bos = d.bos >= 0 ? tok.token_bytes(d.bos) : "";
   const std::string eos = d.eos >= 0 ? tok.token_bytes(d.eos) : "";
@@ -1904,6 +2009,8 @@ std::unique_ptr<ChatTemplate> make_fallback_chat_template(
   const bool use_gemma4 = !use_mistral &&
                           (is_gemma4 ||
                            (tok.find("<|turn>") >= 0 && tok.find("<|im_start|>") < 0));
+  const bool use_hy4 = !use_mistral && !use_gemma4 &&
+                       (is_hy4 || tok.find("<\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>") >= 0);
   static constexpr const char* kFallbackChatMl =
       "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}"
       "{% if add_generation_prompt %}<|im_start|>assistant\n"
@@ -1912,7 +2019,7 @@ std::unique_ptr<ChatTemplate> make_fallback_chat_template(
   static constexpr const char* kFallbackMistral =
       "{{- bos_token }}"
       "{% for message in messages %}"
-      "{% if message['role'] == 'system' %}[SYSTEM_PROMPT]{{ message['content'] }}[/SYSTEM_PROMPT]"
+      "{% if message['role'] in ['system', 'developer'] %}[SYSTEM_PROMPT]{{ message['content'] }}[/SYSTEM_PROMPT]"
       "{% elif message['role'] == 'user' %}[INST]{{ message['content'] }}[/INST]"
       "{% elif message['role'] == 'assistant' %}{{ message['content'] }}{{ eos_token }}"
       "{% endif %}"
@@ -1931,13 +2038,24 @@ std::unique_ptr<ChatTemplate> make_fallback_chat_template(
       "{%- if add_generation_prompt %}<|turn>model\n"
       "{%- if enable_thinking is defined and not enable_thinking %}<|channel>thought\n<channel|>{%- endif %}"
       "{%- endif %}";
+  static constexpr const char* kFallbackHy4 =
+      "{%- for message in messages %}"
+      "<\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>{{ message['role'] }}<\xEF\xBD\x9C" "hy_middle:opensource\xEF\xBD\x9C>"
+      "{{ message['content'] }}<\xEF\xBD\x9C" "hy_end:opensource\xEF\xBD\x9C>"
+      "{%- endfor %}"
+      "{%- if add_generation_prompt %}"
+      "<\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>assistant<\xEF\xBD\x9C" "hy_middle:opensource\xEF\xBD\x9C>"
+      "{%- if (reasoning_effort is defined and reasoning_effort == 'no_think') or (enable_thinking is defined and not enable_thinking) %}"
+      "<think:opensource>\n\n</think:opensource>\n\n"
+      "{%- else %}<think:opensource>\n{%- endif %}"
+      "{%- endif %}";
   return std::make_unique<ChatTemplate>(
-      use_gemma4 ? kFallbackGemma4 : (use_mistral ? kFallbackMistral : kFallbackChatMl), bos, eos);
+      use_hy4 ? kFallbackHy4 : (use_gemma4 ? kFallbackGemma4 : (use_mistral ? kFallbackMistral : kFallbackChatMl)), bos, eos);
 }
 
 std::vector<CliPromptSeq> load_cli_prompt_file(
     const std::string& path, const gguf::ModelFiles* mf, bool raw, bool think,
-    int32_t max_vocab, bool is_mistral5, bool is_gemma4) {
+    int32_t max_vocab, bool is_mistral5, bool is_gemma4, bool is_hy4) {
   auto parse_plain_ids = [](const fs::path& fp, const std::string& label) -> std::vector<int32_t> {
     std::ifstream f(fp);
     if (!f) fail("cannot read prompt file '{}'", label);
@@ -1996,7 +2114,7 @@ std::vector<CliPromptSeq> load_cli_prompt_file(
         const std::string eos = d.eos >= 0 ? lazy_tok->token_bytes(d.eos) : "";
         lazy_tmpl = std::make_unique<ChatTemplate>(d.chat_template, bos, eos);
       } else {
-        lazy_tmpl = make_fallback_chat_template(*lazy_tok, is_mistral5, is_gemma4);
+        lazy_tmpl = make_fallback_chat_template(*lazy_tok, is_mistral5, is_gemma4, is_hy4);
       }
     }
     return *lazy_tok;
@@ -2007,6 +2125,9 @@ std::vector<CliPromptSeq> load_cli_prompt_file(
     if (lazy_tmpl && !raw) {
       nlohmann::ordered_json kw = nlohmann::ordered_json::object();
       if (!think) kw["enable_thinking"] = false;
+      if (is_hy4 || tok.find("<\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>") >= 0) {
+        kw["reasoning_effort"] = think ? "high" : "no_think";
+      }
       const std::string text = lazy_tmpl->render(
           nlohmann::ordered_json::array({nlohmann::ordered_json{{"role", "user"}, {"content", p}}}),
           nlohmann::ordered_json(nullptr), true, kw);

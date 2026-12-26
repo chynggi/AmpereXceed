@@ -5,9 +5,7 @@
 
 namespace vx::arch {
 
-const char* pack_name() { return "ampere"; }
-
-void register_arch_pack_entries(vx::kern::Registry& reg) {
+void register_ampere_pack_entries(vx::kern::Registry& reg) {
   using namespace vx::kern;
   // M4/M4.5: Promote verified single-limb pf_hi prefill to Lossy::DefaultOn for ALL Ampere+ (sm_80+ GPUs:
   // A100, CMP 170HX, RTX 30xx/40xx/50xx, A40/A6000, H100, B200), unlocking 624 TOPS FITQ/Q8 INT8 IMMA,
@@ -56,6 +54,7 @@ void register_arch_pack_entries(vx::kern::Registry& reg) {
       T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_1, T_GGML_NVFP4, T_Q1_0, T_Q2_K, T_Q3_K,
       T_Q8_K, T_IQ1_S, T_IQ1_M, T_TQ1_0, T_TQ2_0,
       T_FITQ_T2, T_FITQ_T2P5, T_FITQ_T3, T_FITQ_T3P5, T_FITQ_T4, T_FITQ_T5,
+      T_VTQ_T2, T_VTQ_T2P5, T_VTQ_T3, T_VTQ_T3P5, T_VTQ_T4, T_VTQ_T5,
       static_cast<int>(lane::kIQ3_XXS_L4), static_cast<int>(lane::kIQ3_S_L4), static_cast<int>(lane::kIQ2_S_L4),
       static_cast<int>(lane::kNL3_32), static_cast<int>(lane::kNL3_16), static_cast<int>(lane::kNL3_8),
       static_cast<int>(lane::kNL4_32), static_cast<int>(lane::kNL4_16)};

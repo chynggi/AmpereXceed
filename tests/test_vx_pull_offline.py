@@ -61,6 +61,12 @@ def main():
         "flash-dmtp-b16",
     ):
         assert key in r.stdout, f"missing preset {key!r} in:\n{r.stdout}"
+    for tier in ("2.2", "2.8", "3.4", "3.7", "4.2", "4.5", "5.1"):
+        preset = f"flash-vtq-{tier}bpw"
+        repo_id = f"karwin7664/VX-P6-Uncensored-VTQ-{tier}bpw"
+        assert any(
+            preset in line and repo_id in line for line in r.stdout.splitlines()
+        ), f"missing {preset} -> {repo_id} on same line in --list:\n{r.stdout}"
 
     model_blob = b"GGUF" + b"VoltaXceed-test-shard-" * 200
     cfg_blob = b'{"model_type":"qwen4_dmtp"}\n'
@@ -232,6 +238,24 @@ def main():
     finally:
         srv.shutdown()
         red_srv.shutdown()
+
+    # Verify committed benchmarks/prompts/SHA256SUMS.txt manifest stays 100% in sync
+    prompts_dir = Path(__file__).resolve().parents[1] / "benchmarks" / "prompts"
+    manifest = prompts_dir / "SHA256SUMS.txt"
+    assert manifest.is_file(), f"missing {manifest}"
+    checked_entries = 0
+    for raw_line in manifest.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        exp_hash, rel_name = line.split(None, 1)
+        rel_name = rel_name.lstrip("*").strip()
+        target_f = prompts_dir / rel_name
+        assert target_f.is_file(), f"SHA256SUMS entry missing on disk: {target_f}"
+        got_hash = sha256_bytes(target_f.read_bytes())
+        assert got_hash == exp_hash, f"SHA256 mismatch for {rel_name}: expected {exp_hash}, got {got_hash}"
+        checked_entries += 1
+    assert checked_entries >= 72, f"unexpectedly few SHA256SUMS entries: {checked_entries}"
 
     print("test_vx_pull_offline: all checks passed")
     return 0

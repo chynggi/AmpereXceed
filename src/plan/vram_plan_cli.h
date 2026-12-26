@@ -14,7 +14,6 @@
 
 #include "core/error.h"
 #include "core/kv_mode.h"
-#include "core/parse_util.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
 #include "plan/ledger.h"
@@ -23,7 +22,6 @@
 #include "probe/probe.h"
 #include "spec/dmtp_policy.h"
 #include "spec/lang_guard.h"
-#include "vision/vision_model.h"
 
 namespace vx::plan {
 
@@ -366,7 +364,7 @@ inline ModelVramPlanResult evaluate_cli_vram_plan(const gguf::ModelFiles& mf,
   const size_t n_cards = cards.size();
   const bool multi = n_cards > 1;
   const bool is_tp_ep = resolve_cli_parallel_is_tp_ep(cli_in.parallel_opt, n_cards) ||
-                        ((mb.hp.is_mistral5() || mb.hp.is_gemma4()) && multi);
+                        ((mb.hp.is_mistral5() || mb.hp.is_gemma4() || mb.hp.is_hy4()) && multi);
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_in.cli_kv, cli_in.cli_kv_was_set);
   ModelVramPlanOptions opts{};
   opts.avail_vram_bytes = min_vram;
@@ -458,33 +456,12 @@ inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>&
     return it == opts.end() ? nullptr : &it->second;
   };
 
-  // Mistral 5 / NemoChonk natively supports embedded FITQ 1.0 and standalone Pixtral mmproj Vision.
-  {
-    const std::string explicit_mm = find_opt("mmproj") ? *find_opt("mmproj") : std::string{};
-    const bool no_vis = find_opt("no-vision") && !is_disabled_tok(*find_opt("no-vision"));
-    const bool strict_lossless = (sel.mode == kern::Mode::Exact || sel.lossless_preset);
-    const char* mode_nm = sel.lossless_preset ? "lossless" : "exact";
-    if (const auto* vq = find_opt("vision-quant")) {
-      const auto parsed = vision::parse_vision_quant(*vq, vision::VisionWeightQuant::FP16);
-      if (strict_lossless && !vision::is_vision_disabled(no_vis, explicit_mm) &&
-          parsed != vision::VisionWeightQuant::FP16) {
-        fail("mistral5: --vision-quant '{}' is lossy and forbidden in --mode {} (use fp16 or --no-vision)",
-             *vq, mode_nm);
-      }
-    } else if (const auto env_vq = platform::env_utf8("VX_VISION_QUANT"); env_vq && !trim_sv(*env_vq).empty()) {
-      const auto parsed = vision::parse_vision_quant(*env_vq, vision::VisionWeightQuant::FP16);
-      if (strict_lossless && !vision::is_vision_disabled(no_vis, explicit_mm) &&
-          parsed != vision::VisionWeightQuant::FP16) {
-        fail("mistral5: VX_VISION_QUANT='{}' is lossy and forbidden in --mode {} (use fp16 or --no-vision)",
-             *env_vq, mode_nm);
-      }
+  if (const auto* mm = find_opt("mmproj")) {
+    if (!is_disabled_tok(*mm)) {
+      fail("mistral5: --mmproj '{}' is not supported on mistral5 models (text-only architecture)", *mm);
     }
-    if (const auto* vmt_s = find_opt("vision-max-tokens"); vmt_s && !vision::is_vision_disabled(no_vis, explicit_mm)) {
-      const int vmt = cli::parse_strict_int(*vmt_s, "--vision-max-tokens");
-      if (vmt < 4 || vmt > 16384) {
-        fail("mistral5: --vision-max-tokens {}: expected in [4, 16384]", vmt);
-      }
-    }
+  } else if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !is_disabled_tok(*env_mm)) {
+    fail("mistral5: VX_MMPROJ='{}' is not supported on mistral5 models (text-only architecture)", *env_mm);
   }
   if (const auto* lr = find_opt("lora")) {
     if (!is_disabled_tok(*lr)) {
@@ -638,6 +615,32 @@ inline void validate_gemma4_cli_opts(const std::map<std::string, std::string>& o
   }
   const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
   validate_arch_kv_mode(model::ArchKind::Gemma4, rkv.mode, "gemma4");
+}
+
+inline void validate_hy4_cli_opts(const std::map<std::string, std::string>& opts,
+                                  const kern::Selection& sel) {
+  auto find_opt = [&](const char* k) -> const std::string* {
+    auto it = opts.find(k);
+    return it == opts.end() ? nullptr : &it->second;
+  };
+  if (const auto* dr = find_opt("draft")) (void)parse_cli_draft_nodes(*dr);
+  else if (const auto* drd = find_opt("draft-depth")) (void)parse_cli_draft_nodes(*drd);
+  std::optional<KvMode> cli_kv;
+  bool cli_kv_was_set = false;
+  if (const auto* kv = find_opt("kv")) {
+    std::string kv_low = *kv;
+    for (char& ch : kv_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (!kv_low.empty() && kv_low != "auto") {
+      cli_kv = parse_kv_mode(kv_low);
+      if (!cli_kv.has_value()) {
+        fail("hy4: unknown --kv mode '{}' (supported: f16, k32, f32, i8, auto)", *kv);
+      }
+      validate_arch_kv_mode(model::ArchKind::HyV4Flash, *cli_kv, "hy4");
+      cli_kv_was_set = true;
+    }
+  }
+  const ResolvedCliKv rkv = resolve_cli_kv_policy(sel, cli_kv, cli_kv_was_set);
+  validate_arch_kv_mode(model::ArchKind::HyV4Flash, rkv.mode, "hy4");
 }
 
 }  // namespace vx::plan

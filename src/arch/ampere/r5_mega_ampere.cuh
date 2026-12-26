@@ -86,7 +86,9 @@ inline int r5_mega_mask_for(bool all_vram) {
     return -1;  // auto: All-VRAM (n_ram == 0) -> 15, S3 hybrid offload (n_ram > 0) -> 0
   }();
   if (env_mask >= 0) return env_mask;
-  (void)all_vram;
+  // On high-SM All-VRAM Blackwell (e.g. RTX 5090, 170 SMs), r5_qsa_mega (bit 3 = 8) eliminates per-layer
+  // QSA launch overhead (-20.5% QSA time, +4.1% R=1 AR), while GDN/MoE/HC mega kernels remain off.
+  if (all_vram && r5_device_cc() >= 120 && r5_device_sms() >= 100) return 8;
   // On 108-SM A100, cudaLaunchCooperativeKernel inside CUDA Graphs imposes full-GPU drain barriers
   // that outweigh launch savings vs non-cooperative CUDA Graph nodes. Keep opt-in via VX_R5_MEGA=<mask>.
   return 0;
@@ -2144,7 +2146,7 @@ __device__ __noinline__ void r5_qsa_phase1_prep(const R5QsaParams* __restrict__ 
       __syncthreads();
       r5_qsa_rmsnorm256(sm->prep.x, p->k_norm, d.eps, sm->prep.sh, tid);
       r5_qsa_rope128(sm->prep.x, d.rot, pos + rdelta, p->inv_freq, p->fast_fp32, tid);
-      const int page_id = vx::kern::page_of(p->P.block_table[rs.kv_table + p->ql * d.max_pages + pos / d.page]);
+      const int page_id = vx::kern::page_of(p->P.bt_row(rs.kv_table, p->ql, d.max_pages)[pos / d.page]);
       bool is_ram = false;
       const int64_t k = vx::kern::kv_index_tier(d, p->P, p->ql, page_id, pos % d.page, j, is_ram);
       const int g64 = warp * 64 + lane;
@@ -2195,7 +2197,7 @@ __device__ __noinline__ void r5_qsa_phase1_prep(const R5QsaParams* __restrict__ 
         const int start = pos - 3;
         r5_qsa_rope128(sm->prep.x, d.rot, start + rdelta, p->inv_freq, p->fast_fp32, tid);
         const int blk = pos >> 2;
-        const int page_id = vx::kern::page_of(p->P.block_table[rs.kv_table + p->ql * d.max_pages + start / d.page]);
+        const int page_id = vx::kern::page_of(p->P.bt_row(rs.kv_table, p->ql, d.max_pages)[start / d.page]);
         const int per_page = d.page >> 2;
         p->P.pooled[((static_cast<int64_t>(p->ql) * p->P.n_pages_total + page_id) * per_page + (blk % per_page)) * 128 + tid] =
             sm->prep.x[tid];
@@ -2218,7 +2220,7 @@ __device__ __noinline__ void r5_qsa_phase2a_scores(const R5QsaParams* __restrict
   const float inv_sq = 1.f / sqrtf(static_cast<float>(d.ix_dim));
 
   for (int b = g_wid; b < n_blocks; b += nwarps) {
-    const int page_id = vx::kern::page_of(p->P.block_table[rs.kv_table + p->ql * d.max_pages + (b << 2) / d.page]);
+    const int page_id = vx::kern::page_of(p->P.bt_row(rs.kv_table, p->ql, d.max_pages)[(b << 2) / d.page]);
     const float4 k4 = *reinterpret_cast<const float4*>(
         p->P.pooled + ((static_cast<int64_t>(p->ql) * p->P.n_pages_total + page_id) * per_page + (b % per_page)) * 128 + 4 * lane);
     float s = 0.f;
@@ -2404,7 +2406,7 @@ __device__ __noinline__ void r5_qsa_phase3_attn_part(const R5QsaParams* __restri
     const int nt = min(64, n - t0);
     if (tid < nt) {
       const int ti = direct_mode ? (t0 + tid) : p->sel[t0 + tid];
-      const int page_id = vx::kern::page_of(p->P.block_table[rs.kv_table + p->ql * d.max_pages + ti / d.page]);
+      const int page_id = vx::kern::page_of(p->P.bt_row(rs.kv_table, p->ql, d.max_pages)[ti / d.page]);
       bool is_ram = false;
       const int64_t off = vx::kern::kv_index_tier(d, p->P, p->ql, page_id, ti % d.page, j, is_ram);
       sm->attn.koff[tid] = vx::kern::kv_encode_off(off, is_ram);

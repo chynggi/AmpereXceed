@@ -417,10 +417,16 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
     c.ple_direct_mode = get(o, "ple-direct", "1") != "0" ? 1 : 0;
     c.ple_direct = c.ple_direct_mode != 0;
   }
-  c.ple_cache_explicit = has(o, "ple-cache-gb");
-  c.ple_cache_gb = parse_strict_double(get(o, "ple-cache-gb", "0.5"), "--ple-cache-gb");
-  if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
-    fail("--ple-cache-gb {}: expected value in [0, 1e6]", c.ple_cache_gb);
+  const std::string ple_cache_raw = get(o, "ple-cache-gb", "auto");
+  if (ple_cache_raw == "auto" || ple_cache_raw == "AUTO") {
+    c.ple_cache_gb = 0.5;
+    c.ple_cache_explicit = false;
+  } else {
+    c.ple_cache_explicit = has(o, "ple-cache-gb");
+    c.ple_cache_gb = parse_strict_double(ple_cache_raw, "--ple-cache-gb");
+    if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
+      fail("--ple-cache-gb {}: expected value in [0, 1e6] or 'auto'", c.ple_cache_gb);
+  }
   c.ple_io_threads = parse_strict_int(get(o, "ple-qd", "16"), "--ple-qd");  // PLE SSD queue depth (PleTier takes at least 16)
   if (c.ple_io_threads < 1 || c.ple_io_threads > 4096) fail("--ple-qd {}: expected value in [1, 4096]", c.ple_io_threads);
   c.allow_hdd = has(o, "allow-hdd") && get(o, "allow-hdd", "1") != "0";
@@ -613,6 +619,8 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const bool d2_mode_ok = (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) && !c.sel.require_batch_invariance;
   sc.allow_dflash2 = dflash2::enabled() && !has(o, "no-drafter") && get(o, "policies", "") != "none" &&
                      d2_mode_ok && !c.sel.verify;
+  sc.adaptive_draft_k = sc.allow_dflash2 && !has(o, "policies") && !has(o, "draft") &&
+                        d2_mode_ok && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
   if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
     if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";

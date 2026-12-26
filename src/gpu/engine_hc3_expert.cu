@@ -29,13 +29,25 @@ bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_
   const bool gu_nvfp4_dis = (base_gu == T_MXFP4 || base_gu == T_NVFP4) && !nvfp4_on(rows);
   const bool gu_iq4_dis = gu_is_iq4_q4k && !iq4_q4k_on(rows);
   const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && ((gu_mask >> base_gu) & 1ull)) ? gsel : 0;
-  if (gum == 0) return false;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) dev = 0;
   int cc_maj = 7, cc_min = 0;
   (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
   (void)cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
   const int cc = cc_maj * 10 + cc_min;
+#if defined(CX_ARCH_PACK_BLACKWELL)
+  if (vx::arch::blackwell::is_blackwell_sm12x(cc) &&
+      vx::arch::blackwell::bw_hc3_is_native_type(gu_type) &&
+      d.H > 0 && (d.H & 63) == 0 && d.ff > 0 && (d.ff & 63) == 0 &&
+      vx::arch::blackwell::bw_hc3_fp4_active()) {
+    prep_kernel<<<1, 256, 0, s>>>(hdr, cp, cells, d.n_used, sc.groups, x, 0, sc.xq, nullptr);
+    if (vx::arch::blackwell::bw_try_launch_hc3_fp4_gu(
+            gu_type, sc.groups, x, d, slab, hbuf, cells, s, cc, 0.0f)) {
+      return true;
+    }
+  }
+#endif
+  if (gum == 0) return false;
   const int max_bps = (cc >= 80) ? 4 : 3;
   int sms = 80, bps1 = 3, bps2 = 3, bps_g3 = 3, bps_imma = 2;
   if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 80;

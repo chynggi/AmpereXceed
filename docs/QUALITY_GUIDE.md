@@ -1,5 +1,9 @@
 # Generation Quality & Troubleshooting Guide (Foreign-Script Leaks, Garbled Words, Tool Calling)
 
+<p align="center">
+  <strong>English</strong> &nbsp;|&nbsp; <a href="QUALITY_GUIDE.ko.md">한국어</a> &nbsp;|&nbsp; <a href="QUALITY_GUIDE.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="QUALITY_GUIDE.ja.md">日本語</a>
+</p>
+
 Serving Qwen4 / Qwen3.8 locally can produce stray Chinese/Japanese/Cyrillic characters, garbled words (broken Korean syllables or nonsense English), or degraded tool calling.
 
 Below are the exact root causes fixed in **`v0.4.0`** and the verified settings to guarantee clean output.

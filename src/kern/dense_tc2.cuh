@@ -318,7 +318,7 @@ template <> struct Tc2Ok<T_Q6_K> { static constexpr bool value = true; };
 // split scratch: per stream slot (launches on one stream are ordered; different streams get different slots).
 // Counters are zero at module load and reset by the last block of a tile.
 inline constexpr int kTc2WsFloats = 8 * 12288, kTc2MaxTiles = 192;
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
 __device__ float g_tc2_ws[1][1];
 __device__ unsigned g_tc2_cnt[1][1];
 #else
@@ -568,7 +568,7 @@ __global__ void __launch_bounds__(kTc2Threads, (F == 14 && NP == 2) ? 1 : 2) tc2
             if (S == 1) {
               int sg, lo;
               seg_of(a, r, sg, lo);
-              ep.store(a, sg, lo, t, v);
+              ep_store_compact(ep, a, sg, lo, t, v);
             } else {
               ws[(static_cast<int64_t>(s) * 8 + t) * a.total_rows + r] = v;
             }
@@ -590,7 +590,7 @@ __global__ void __launch_bounds__(kTc2Threads, (F == 14 && NP == 2) ? 1 : 2) tc2
           for (int k = 0; k < S; ++k) v += __ldcg(ws + (static_cast<int64_t>(k) * 8 + t) * a.total_rows + r);
           int sg, lo;
           seg_of(a, r, sg, lo);
-          ep.store(a, sg, lo, t, v);
+          ep_store_compact(ep, a, sg, lo, t, v);
         }
         if (threadIdx.x == 0) g_tc2_cnt[slot][ct] = 0u;
       }
@@ -644,7 +644,7 @@ void tc2_release_slot(int dev, cudaStream_t st) noexcept {
 // per shape must come before graph capture) and the resident blocks per SM at that size
 template <int F, int NP, class EP, int PROBE = 0>
 inline int tc2_prepare(size_t smem) {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   (void)smem;
   return 1;
 #else
@@ -671,7 +671,7 @@ inline int tc2_prepare(size_t smem) {
 }
 template <int F, class EP = EpStore, int PROBE = 0>
 inline void tc2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = EP{}) {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   (void)a; (void)T; (void)st; (void)ep;
 #else
   if constexpr (Tc2Ok<F>::value) {

@@ -1,8 +1,0 @@
-# AmpereXceed fork defaults:
-#   - sm_80 (GA100: NVIDIA A100 40/80GB & Fully-Unlocked CMP 170HX 64/80GB)
-#   - sm_86 (GA10x: Consumer RTX 3050..3090 Ti & Workstation RTX A2000..A6000 / A40)
-# Override with -DCX_CUDA_ARCH="80-real" for pure GA100-only binaries or -DCX_NATIVE_ARCH=ON for single-GPU local builds.
-set(CX_ARCH_PACK "ampere" CACHE STRING "Architecture optimization pack under src/arch/<pack>")
-if(CX_ARCH_PACK STREQUAL "ampere" AND NOT DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCHS AND NOT CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH AND (NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "" OR CMAKE_CUDA_ARCHITECTURES STREQUAL "52"))
-  set(CX_CUDA_ARCH "80-real;86-real")
-endif()

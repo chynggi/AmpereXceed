@@ -480,7 +480,7 @@ __global__ void __launch_bounds__(kXThreads, NP <= 2 ? 2 : 1) tx_kernel(const Ge
             if (S == 1) {
               int sg, lo;
               seg_of(a, r, sg, lo);
-              ep.store(a, sg, lo, t, v);
+              ep_store_compact(ep, a, sg, lo, t, v);
             } else {
               constexpr int kWsRow = NP <= 2 ? 8 : 4 * NP;
               ws[(static_cast<int64_t>(s) * kWsRow + t) * a.total_rows + r] = v;
@@ -504,7 +504,7 @@ __global__ void __launch_bounds__(kXThreads, NP <= 2 ? 2 : 1) tx_kernel(const Ge
           for (int k = 0; k < S; ++k) v += __ldcg(ws + (static_cast<int64_t>(k) * kWsRow + t) * a.total_rows + r);
           int sg, lo;
           seg_of(a, r, sg, lo);
-          ep.store(a, sg, lo, t, v);
+          ep_store_compact(ep, a, sg, lo, t, v);
         }
         if (threadIdx.x == 0) tc2v3::g_tc2_cnt[slot][ct] = 0u;
       }
@@ -593,10 +593,15 @@ inline void tx_init_ep_device() {
   if (sm_out <= tc2_max_blk_smem()) (void)tc2v3::tc2_prepare<T_Q6_K, 1, EP>(sm_out);
 }
 
+bool tx_is_sm70();
+
 void tx_init_device() {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   return;
 #else
+#if defined(CX_ARCH_PACK_AMPERE)
+  if (!tx_is_sm70()) return;
+#endif
   static std::mutex mu;
   static std::vector<int> devs;
   int dev = 0;
@@ -666,10 +671,10 @@ inline int tx_cc() {
   s_cc[dev].store(cc, std::memory_order_relaxed);
   return cc;
 }
-inline bool tx_is_sm70() { return tx_cc() == 70; }
-inline bool tx_has_tc() { return tx_cc() >= 70; }
+bool tx_is_sm70() { return tx_cc() == 70; }
+bool tx_has_tc() { return tx_cc() >= 70; }
 bool tx_on() {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   return false;
 #else
   const char* e = std::getenv("VX_TC2_EXT");
@@ -678,7 +683,7 @@ bool tx_on() {
 #endif
 }
 bool l2_txq_on() {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   return false;
 #else
   const char* e = std::getenv("VX_L2_TXQ");
@@ -687,7 +692,7 @@ bool l2_txq_on() {
 #endif
 }
 inline bool tx_r16_on() {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   return false;
 #else
   static const int env = [] {
@@ -758,7 +763,7 @@ inline int tx_tp4_q6k_mode(int K, int M, int R) {
 }
 template <class EP>
 inline bool tx_dispatch_tpl(int type, const GemvArgs& a, int R, const EP& ep, cudaStream_t st) {
-#if defined(CX_ARCH_PACK_AMPERE)
+#if defined(CX_ARCH_PACK_AMPERE) && !defined(CX_ARCH_PACK_VOLTA)
   (void)type; (void)a; (void)R; (void)ep; (void)st;
   return false;
 #else
