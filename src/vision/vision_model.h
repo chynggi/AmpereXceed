@@ -85,8 +85,13 @@ bool has_vision_tensors(const gguf::ModelFiles& mf);
 VisionConfig parse_vision_config(const gguf::ModelFiles& mf);
 
 // Resolves mmproj path: explicit `--mmproj` > `VX_MMPROJ` > auto-discovered `mmproj*.gguf` beside `model_path`.
+// When `expected_llm_hidden > 0` during auto-discovery (or when `explicit_is_auto` is true for an
+// auto-discovered candidate promoted by bundle discovery), skips candidates whose projection_dim does not match.
 // Returns empty string when none is found (and no explicit path was forced). Throws if an explicit path is invalid.
-std::string discover_mmproj_path(const std::string& model_path, const std::string& explicit_mmproj = "");
+std::string discover_mmproj_path(const std::string& model_path,
+                                 const std::string& explicit_mmproj = "",
+                                 int expected_llm_hidden = 0,
+                                 bool explicit_is_auto = false);
 
 struct VisionCacheStats {
   size_t hits = 0;

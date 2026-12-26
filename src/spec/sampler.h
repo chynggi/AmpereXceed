@@ -26,6 +26,8 @@ class Grammar {
   // allowed[t] = 1 if token t may follow in `state` (size = vocabulary)
   virtual void allowed(uint64_t state, std::vector<uint8_t>& allowed) const = 0;
   virtual uint64_t advance(uint64_t state, int32_t token) const = 0;
+  // Vocabulary size bound to this grammar (0 if unknown / dynamic).
+  virtual int32_t vocab_size() const { return 0; }
   // Single-token membership query; implementations may avoid full-vocabulary trie walks.
   virtual bool is_allowed(uint64_t state, int32_t token) const {
     if (token < 0) return false;
@@ -40,6 +42,21 @@ class Grammar {
     (void)out;
     (void)n_vocab;
     return false;
+  }
+  // Packs up to `eff_vocab` allowed-token bits into `dst[0..n_words)` and returns full grammar vocab size.
+  virtual int32_t allowed_bits32(uint64_t state, int32_t eff_vocab, uint32_t* dst, size_t n_words) const {
+    std::vector<uint8_t> ok;
+    allowed(state, ok);
+    const int32_t m_sz = static_cast<int32_t>(ok.size());
+    for (size_t w = 0; w < n_words; ++w) dst[w] = 0u;
+    const int32_t lim = std::min<int32_t>(eff_vocab, m_sz);
+    for (int32_t t = 0; t < lim; ++t) {
+      if (ok[static_cast<size_t>(t)] != 0) {
+        const size_t wi = static_cast<size_t>(t >> 5);
+        if (wi < n_words) dst[wi] |= 1u << (t & 31);
+      }
+    }
+    return m_sz;
   }
   // If exactly one token in [0, vocab) is allowed from `state`, returns its id; otherwise returns -1.
   virtual int32_t unique_allowed_token(uint64_t state) const {

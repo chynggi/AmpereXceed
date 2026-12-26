@@ -20,7 +20,9 @@ struct PfGroup {
 // gfirst[r] = launch-relative first row of r's group.
 [[maybe_unused]] static __global__ void __launch_bounds__(128) pf_gdn_conv_kernel(const WindowHeader* hdr, const Row* rows, const int32_t* gfirst,
                                                           const RequestSlot* slots, Pools p, int gl, const float* qkv,
-                                                          const float* conv_w, Dims d, float* out) {
+                                                          const float* conv_w, Dims d, float* out,
+                                                          unsigned* gch_flag = nullptr, unsigned force_flag = 0u) {
+  if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && gch_flag != nullptr) *gch_flag = force_flag;
   __shared__ float sh[32];
   const int r = blockIdx.y;
   if (r >= hdr->n_rows) return;
@@ -52,7 +54,9 @@ struct PfGroup {
 [[maybe_unused]] static __global__ void __launch_bounds__(128) pf_gdn_conv_tiled_kernel(
     const WindowHeader* hdr, const Row* rows, const int32_t* gfirst,
     const RequestSlot* slots, Pools p, int gl, const float* __restrict__ qkv,
-    const float* __restrict__ conv_w, Dims d, float* __restrict__ out) {
+    const float* __restrict__ conv_w, Dims d, float* __restrict__ out,
+    unsigned* gch_flag = nullptr, unsigned force_flag = 0u) {
+  if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0 && gch_flag != nullptr) *gch_flag = force_flag;
   __shared__ float sh[32];
   const int n_rows = hdr->n_rows;
   const int r0 = static_cast<int>(blockIdx.y) * 16;
@@ -1255,7 +1259,7 @@ __global__ void __launch_bounds__(256) pf_qsa_prep_kernel(const WindowHeader* hd
     __syncthreads();
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
     rope_smem_mrope(x, d.rot, pos, row.req, p, inv_freq, fast_fp32);
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pos / d.page]);
     bool is_ram = false;
     const int64_t k = kv_index_tier(d, p, ql, page_id, pos % d.page, j, is_ram);
     if constexpr (KvTypes<KM>::k_is_int8) {
@@ -1302,7 +1306,7 @@ __global__ void __launch_bounds__(256) pf_qsa_prep_kernel(const WindowHeader* hd
     const int start = pos - (d.ix_ratio - 1);
     rope_smem_mrope(x, d.rot, start, row.req, p, inv_freq, fast_fp32);
     const int blk = pos / d.ix_ratio;
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[start / d.page]);
     const int per_page = d.page / d.ix_ratio;
     if (i < d.ix_dim) p.pooled[((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + blk % per_page) * d.ix_dim + i] = x[i];
   }
@@ -1367,7 +1371,7 @@ __global__ void __launch_bounds__(256) pf_mtp_kv_prep_kernel(const RequestSlot* 
     __syncthreads();
     rmsnorm_smem(x, d.hd, k_norm, d.eps, sh);
     rope_smem_mrope(x, d.rot, pos, slot, p, inv_freq, fast_fp32);
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + pos / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[pos / d.page]);
     bool is_ram = false;
     const int64_t k = kv_index_tier(d, p, ql, page_id, pos % d.page, b, is_ram);
     if constexpr (KvTypes<KM>::k_is_int8) {
@@ -1407,7 +1411,7 @@ __global__ void __launch_bounds__(256) pf_mtp_kv_prep_kernel(const RequestSlot* 
   const int start = pos - (d.ix_ratio - 1);
   rope_smem_mrope(x, d.rot, start, slot, p, inv_freq, fast_fp32);
   const int blk = pos / d.ix_ratio;
-  const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + start / d.page]);
+  const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[start / d.page]);
   const int per_page = d.page / d.ix_ratio;
   if (i < d.ix_dim) p.pooled[((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + blk % per_page) * d.ix_dim + i] = x[i];
 }
@@ -1529,7 +1533,7 @@ __global__ void __launch_bounds__(256) pf_qsa_scores_kernel(const Row* rows, int
     const int bb = u / 32, c4 = u % 32, b = b0 + bb;
     const uint32_t sm_addr = static_cast<uint32_t>(__cvta_generic_to_shared(ks + bb * kPfKS + 4 * c4));
     if (b < nb_tile) {
-      const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+      const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
       const float* g_ptr = p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim + 4 * c4;
       asm volatile("cp.async.cg.shared.global [%0], [%1], 16, 16;\n" :: "r"(sm_addr), "l"(g_ptr));
     } else {
@@ -1549,7 +1553,7 @@ __global__ void __launch_bounds__(256) pf_qsa_scores_kernel(const Row* rows, int
     const int bb = u / 32, c4 = u % 32, b = b0 + bb;
     float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
     if (b < nb_tile) {
-      const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+      const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
       v = *reinterpret_cast<const float4*>(p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim + 4 * c4);
     }
     *reinterpret_cast<float4*>(ks + bb * kPfKS + 4 * c4) = v;
@@ -1626,7 +1630,7 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_kernel(const WindowHeader* hd
   }
   for (int t = w; t < n; t += 8) {
     const int ti = tok[t];
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + ti / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[ti / d.page]);
     bool is_ram = false;
     const int64_t k_base = kv_index_tier(d, p, ql, page_id, ti % d.page, j, is_ram);
     if (lane == 0) {
@@ -1818,7 +1822,7 @@ __global__ void __launch_bounds__(256) pf_qsa_attn_tc_kernel(const WindowHeader*
   const RequestSlot rs = slots[rows[r].req];
   const int n = n_sel[r];
   const int32_t* tok = sel + static_cast<int64_t>(r) * sel_stride;
-  const int32_t* bt = p.block_table + rs.kv_table + ql * d.max_pages;
+  const int32_t* bt = p.bt_row(rs.kv_table, ql, d.max_pages);
   // chunk rows into registers: lane = cell, warp = dims 32 w .. + 31 of its K and V rows (each lane resolves its own
   // cell's slot; the transposed V stores of a warp then hit consecutive halves of one row)
   uint4 pk[4], pv[4];
@@ -2543,6 +2547,36 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
   float y = __ll2float_rn(f) * 1.4551915228366852e-11f;  // 2^-36
   y += sg[r] * shared[k];
   for (int s = 0; s < d.HC; ++s) hyper[static_cast<int64_t>(r) * d.HCH + s * d.H + i] += y * inj[r * d.HC + s];
+}
+
+// Pack #7A: Vectorized float4 MoE combine for Mode::Default 32-bit float atomicAdd (2x smaller L2 footprint, 4x fewer mem insts).
+[[maybe_unused]] static __global__ void pf_combine_f32_kernel(
+    const WindowHeader* hdr, float* yf32, const float* sg, const float* shared,
+    const float* inj, Dims d, float* hyper) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int i4 = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  const int h4 = d.H >> 2;
+  if (r >= hdr->n_rows || i4 >= h4) return;
+  const int64_t k4 = static_cast<int64_t>(r) * h4 + i4;
+  float4* y4p = reinterpret_cast<float4*>(yf32);
+  const float4 yv = y4p[k4];
+  y4p[k4] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const float sgr = sg[r];
+  const float4 shv = reinterpret_cast<const float4*>(shared)[k4];
+  const float y0 = yv.x + sgr * shv.x;
+  const float y1 = yv.y + sgr * shv.y;
+  const float y2 = yv.z + sgr * shv.z;
+  const float y3 = yv.w + sgr * shv.w;
+  float4* hyp4 = reinterpret_cast<float4*>(hyper + static_cast<int64_t>(r) * d.HCH);
+  for (int s = 0; s < d.HC; ++s) {
+    const float w = inj[r * d.HC + s];
+    float4 hv = hyp4[static_cast<int64_t>(s) * h4 + i4];
+    hv.x += y0 * w;
+    hv.y += y1 * w;
+    hv.z += y2 * w;
+    hv.w += y3 * w;
+    hyp4[static_cast<int64_t>(s) * h4 + i4] = hv;
+  }
 }
 
 }  // namespace vx::kern

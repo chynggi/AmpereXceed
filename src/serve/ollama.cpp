@@ -477,23 +477,92 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
   }
 }
 
+HttpReply ollama_embed(Api& api, const std::string& body, const std::string& model_id, std::function<bool()> is_closed) {
+  if (is_closed && is_closed()) return err(499, "client closed request");
+  json j;
+  try {
+    j = parse_json_bounded(body);
+  } catch (const std::exception& e) {
+    return err(400, std::string("invalid JSON: ") + e.what());
+  }
+  if (!j.is_object()) return err(400, "request body must be a JSON object");
+  if (!j.contains("input") || j["input"].is_null()) return err(400, "input is required");
+  json req = {{"model", model_id}, {"input", j["input"]}, {"encoding_format", "float"}};
+  if (j.contains("dimensions") && !j["dimensions"].is_null()) req["dimensions"] = j["dimensions"];
+  const HttpReply rep = api.embeddings(dumps(req), std::move(is_closed));
+  if (rep.status != 200) {
+    std::string m = "embedding request failed";
+    try {
+      m = json::parse(rep.body)["error"].value("message", m);
+    } catch (...) {
+    }
+    return err(rep.status, m);
+  }
+  const json ej = json::parse(rep.body);
+  json vecs = json::array();
+  if (ej.contains("data") && ej["data"].is_array()) {
+    for (const auto& item : ej["data"]) {
+      if (item.is_object() && item.contains("embedding")) vecs.push_back(item["embedding"]);
+    }
+  }
+  const int64_t ptok = (ej.contains("usage") && ej["usage"].is_object()) ? ej["usage"].value("prompt_tokens", int64_t{0}) : 0;
+  json out = {{"model", model_id}, {"embeddings", std::move(vecs)}, {"prompt_eval_count", ptok}};
+  return HttpReply{200, "application/json", dumps(out)};
+}
+
+HttpReply ollama_embeddings(Api& api, const std::string& body, const std::string& model_id, std::function<bool()> is_closed) {
+  if (is_closed && is_closed()) return err(499, "client closed request");
+  json j;
+  try {
+    j = parse_json_bounded(body);
+  } catch (const std::exception& e) {
+    return err(400, std::string("invalid JSON: ") + e.what());
+  }
+  if (!j.is_object()) return err(400, "request body must be a JSON object");
+  if (!j.contains("prompt") || !j["prompt"].is_string()) return err(400, "prompt must be a string");
+  json req = {{"model", model_id}, {"input", j["prompt"]}, {"encoding_format", "float"}};
+  const HttpReply rep = api.embeddings(dumps(req), std::move(is_closed));
+  if (rep.status != 200) {
+    std::string m = "embedding request failed";
+    try {
+      m = json::parse(rep.body)["error"].value("message", m);
+    } catch (...) {
+    }
+    return err(rep.status, m);
+  }
+  const json ej = json::parse(rep.body);
+  json vec = json::array();
+  if (ej.contains("data") && ej["data"].is_array() && !ej["data"].empty() && ej["data"][0].contains("embedding")) {
+    vec = ej["data"][0]["embedding"];
+  }
+  return HttpReply{200, "application/json", dumps(json{{"embedding", std::move(vec)}})};
+}
+
 HttpReply ollama_tags(const std::string& model_id, const ModelMeta& meta) {
-  const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
-  json m = {{"name", model_id},
-            {"model", model_id},
-            {"modified_at", now_iso()},
-            {"size", meta.size_bytes},
-            {"digest", ""},
-            {"details",
-             {{"format", "gguf"},
-              {"family", family},
-              {"parameter_size", meta.parameter_size},
-              {"quantization_level", meta.quantization_level}}}};
-  return HttpReply{200, "application/json", dumps(json{{"models", json::array({m})}})};
+  return ollama_tags_multi({{model_id, meta}});
+}
+
+HttpReply ollama_tags_multi(const std::vector<std::pair<std::string, ModelMeta>>& models) {
+  json arr = json::array();
+  const std::string ts = now_iso();
+  for (const auto& [model_id, meta] : models) {
+    const std::string family = meta.family.empty() ? "qwen4exp" : meta.family;
+    arr.push_back({{"name", model_id},
+                   {"model", model_id},
+                   {"modified_at", ts},
+                   {"size", meta.size_bytes},
+                   {"digest", ""},
+                   {"details",
+                    {{"format", "gguf"},
+                     {"family", family},
+                     {"parameter_size", meta.parameter_size},
+                     {"quantization_level", meta.quantization_level}}}});
+  }
+  return HttpReply{200, "application/json", dumps(json{{"models", std::move(arr)}})};
 }
 
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.7.3"
+#define VX_VERSION_STR "0.6.1"
 #endif
 #ifndef CX_BRAND_SLUG
 #define CX_BRAND_SLUG "cudaxceed"

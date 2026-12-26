@@ -14,6 +14,7 @@
 // and the Strata contributors): |A_tc - A| <= eps = C ||p|| qn + ABS (qn + 4 ||p||) with
 // A = sum_h relu(q_h . p), qn = sum_h ||q_h||, C = 1.125 x 2^-10, ABS = 2^-21 - fp16 rounding of q and p and any fp32
 // summation order inside it; the margin (>= 2^-10 relative) is far above the rounding of S1's final division.
+#include "gpu/launch_bounds.cuh"
 #include "kern/pf_ops.cuh"
 
 namespace vx::kern {
@@ -140,7 +141,7 @@ __global__ void __launch_bounds__(256) pf_idx_p16_kernel(const RequestSlot* slot
   if (b >= b1) return;
   const RequestSlot rs = slots[req];
   const int per_page = d.page / d.ix_ratio;
-  const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+  const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
   const float4 v = *reinterpret_cast<const float4*>(p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim + 4 * lane);
   const unsigned fl = idx_range(v.x) | idx_range(v.y) | idx_range(v.z) | idx_range(v.w);
   const __half2 h0 = __floats2half2_rn(v.x, v.y), h1 = __floats2half2_rn(v.z, v.w);
@@ -615,7 +616,7 @@ __global__ void __launch_bounds__(256, 2) pf_idx_select_kernel(
   __syncthreads();
   const int per_page = d.page / d.ix_ratio;
   const int64_t ql_pages = static_cast<int64_t>(ql) * p.n_pages_total;
-  const int kv_base = rs.kv_table + ql * d.max_pages;
+  const int kv_base = p.bt_off(rs.kv_table, ql, d.max_pages);
   int n_sure_loc = 0;
   for (int i = tid; i < m; i += 256) {
     const int b = s_b[i];
@@ -759,7 +760,7 @@ __global__ void __launch_bounds__(256, 2) pf_idx_select_kernel(
 
 // Compact per-row exact score fallback (2 KB SMEM -> 6 CTAs/SM, 1536 threads/SM fits sm_86 & sm_80, bit-identical to pf_qsa_scores_kernel).
 // Short-circuits immediately when *any_need == 0u so 0-fallback SelBlocks at 32K avoid heavy 64 KB-SMEM CTAs.
-__global__ void __launch_bounds__(256, 6) pf_idx_scores_fb_kernel(
+__global__ void __launch_bounds__(256, VX_CLAMP_MIN_BLOCKS(256, 6)) pf_idx_scores_fb_kernel(
     const Row* rows, int R, const RequestSlot* slots, Pools p, int ql,
     const float* iq, Dims d, float* scores, int64_t stride,
     const int32_t* need, const unsigned* any_need = nullptr) {
@@ -779,7 +780,7 @@ __global__ void __launch_bounds__(256, 6) pf_idx_scores_fb_kernel(
   const int nw = static_cast<int>(blockDim.x) >> 5;
   const int step = static_cast<int>(gridDim.y) * nw;
   for (int b = static_cast<int>(blockIdx.y) * nw + w; b < nb; b += step) {
-    const int page_id = page_of(p.block_table[rs.kv_table + ql * d.max_pages + (b * d.ix_ratio) / d.page]);
+    const int page_id = page_of(p.bt_row(rs.kv_table, ql, d.max_pages)[(b * d.ix_ratio) / d.page]);
     const float sc = idx_exact(
         s_iq, p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + page_id) * per_page + b % per_page) * d.ix_dim, d);
     if (lane == 0) scores[static_cast<int64_t>(r) * stride + b] = sc;

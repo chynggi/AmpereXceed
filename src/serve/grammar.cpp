@@ -314,6 +314,7 @@ class GbnfGrammar final : public spec::Grammar {
     expand(it->second, n, allowed);
   }
 
+  int32_t vocab_size() const override { return v_ ? v_->n_vocab : 0; }
   bool is_allowed(uint64_t state, int32_t token) const override {
     if (token < 0 || token >= v_->n_vocab) return false;
     if (is_waiting(state)) return true;
@@ -410,6 +411,54 @@ class GbnfGrammar final : public spec::Grammar {
     const int rem = n_vocab & 31;
     if (rem != 0) out[n_u32 - 1] &= (1u << rem) - 1u;
     return true;
+  }
+
+  int32_t allowed_bits32(uint64_t state, int32_t eff_vocab, uint32_t* dst, size_t n_words) const override {
+    const int32_t m_sz = v_->n_vocab;
+    const int32_t lim = std::max<int32_t>(0, std::min<int32_t>(eff_vocab, m_sz));
+    const size_t active_w32 = std::min<size_t>(n_words, static_cast<size_t>((lim + 31) / 32));
+    if (is_waiting(state)) {
+      for (size_t w = 0; w < active_w32; ++w) dst[w] = 0xFFFFFFFFu;
+      if ((lim & 31) != 0 && active_w32 > 0 && static_cast<size_t>(lim >> 5) < n_words) {
+        dst[static_cast<size_t>(lim >> 5)] = (1u << (lim & 31)) - 1u;
+      }
+      for (size_t w = active_w32; w < n_words; ++w) dst[w] = 0u;
+      return m_sz;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    check(state);
+    maybe_flush();
+    const uint32_t s = static_cast<uint32_t>(state);
+    auto it = masks_.find(s);
+    if (it == masks_.end()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      std::vector<uint64_t> bits;
+      try {
+        compute_mask(s, bits);
+      } catch (const RequestError&) {
+        throw;
+      } catch (const std::exception& ex) {
+        fail_request(-1, "grammar: {}", ex.what());
+      }
+      stats_.mask_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      ++stats_.mask_computed;
+      it = masks_.emplace(s, std::move(bits)).first;
+    } else {
+      ++stats_.mask_cached;
+    }
+    const auto& bits = it->second;
+    size_t w32 = 0;
+    for (size_t i = 0; i < bits.size() && w32 < active_w32; ++i) {
+      const uint64_t v = bits[i];
+      dst[w32++] = static_cast<uint32_t>(v);
+      if (w32 < active_w32) dst[w32++] = static_cast<uint32_t>(v >> 32);
+    }
+    while (w32 < n_words) dst[w32++] = 0u;
+    if ((lim & 31) != 0 && static_cast<size_t>(lim >> 5) < n_words) {
+      dst[static_cast<size_t>(lim >> 5)] &= (1u << (lim & 31)) - 1u;
+    }
+    for (size_t w = active_w32; w < n_words; ++w) dst[w] = 0u;
+    return m_sz;
   }
 
   int32_t unique_allowed_token(uint64_t state) const override {

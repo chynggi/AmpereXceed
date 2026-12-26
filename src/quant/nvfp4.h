@@ -448,3 +448,5 @@ inline void quantize_row_nvfp3(const float* x, int64_t n_elems, uint8_t* out) {
 }
 
 }  // namespace vx::quant::nvfp
+
+#include "quant/nvfp4_bxd.h"

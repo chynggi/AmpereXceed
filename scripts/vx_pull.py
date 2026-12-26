@@ -48,6 +48,34 @@ PRESETS: Dict[str, Tuple[str, str]] = {
         "karwin7664/VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw",
         "Qwen4-35B-A3B KO-tuned FITQ 2.2bpw (fits single 16GB GPU or 8-12GB offload)",
     ),
+    "qwen4-vtq-5.1bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 5.1bpw (Volta Tensor Quant high precision)",
+    ),
+    "qwen4-vtq-4.5bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.5bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 4.5bpw (recommended 4x16G / 1x32G V100)",
+    ),
+    "qwen4-vtq-4.2bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 4.2bpw (4-bit Volta Tensor Quant)",
+    ),
+    "qwen4-vtq-3.7bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.7bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 3.7bpw (balanced quality/VRAM)",
+    ),
+    "qwen4-vtq-3.4bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-3.4bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 3.4bpw (fast 2x16G / 4x16G V100)",
+    ),
+    "qwen4-vtq-2.8bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.8bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 2.8bpw (compact multi-V100 / 32GB)",
+    ),
+    "qwen4-vtq-2.2bpw": (
+        "karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-2.2bpw",
+        "Qwen4-35B-A3B KO-tuned VTQ 2.2bpw (fits single 16GB V100)",
+    ),
     "qwen4-q8": (
         "karwin7664/VX-Qwen4-35B-A3B-KO-Q8_0",
         "Qwen4-35B-A3B KO-tuned Q8_0 (reference precision)",
@@ -79,6 +107,34 @@ PRESETS: Dict[str, Tuple[str, str]] = {
     "flash-5.1bpw": (
         "karwin7664/VX-P6-Uncensored-FITQ-5.1bpw",
         "Qwen3.8-Flash-Next FITQ 5.1bpw (flagship precision 2x80GB / 2x64GB)",
+    ),
+    "flash-vtq-5.1bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-5.1bpw",
+        "Qwen3.8-Flash-Next VTQ 5.1bpw (Volta/Blackwell Tensor Quant flagship precision)",
+    ),
+    "flash-vtq-4.5bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-4.5bpw",
+        "Qwen3.8-Flash-Next VTQ 4.5bpw (high precision 80-96GB)",
+    ),
+    "flash-vtq-4.2bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-4.2bpw",
+        "Qwen3.8-Flash-Next VTQ 4.2bpw (4-bit Tensor Quant flagship)",
+    ),
+    "flash-vtq-3.7bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-3.7bpw",
+        "Qwen3.8-Flash-Next VTQ 3.7bpw (balanced quality/VRAM)",
+    ),
+    "flash-vtq-3.4bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-3.4bpw",
+        "Qwen3.8-Flash-Next VTQ 3.4bpw (recommended 4x16G / 2x32G)",
+    ),
+    "flash-vtq-2.8bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-2.8bpw",
+        "Qwen3.8-Flash-Next VTQ 2.8bpw (compact multi-GPU)",
+    ),
+    "flash-vtq-2.2bpw": (
+        "karwin7664/VX-P6-Uncensored-VTQ-2.2bpw",
+        "Qwen3.8-Flash-Next VTQ 2.2bpw (ultra-compact)",
     ),
     "flash-nl3": (
         "karwin7664/VX-P6-Uncensored-NL3-CNY256",

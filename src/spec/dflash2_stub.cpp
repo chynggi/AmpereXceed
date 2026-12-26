@@ -11,6 +11,8 @@ bool enabled() { return false; }
 bool live_enabled() { return false; }
 bool tap_dump_enabled() { return false; }
 bool mtp_hid_dump_enabled() { return false; }
+void set_runtime_model_dir(const std::string&) {}
+std::string active_model_dir() { return {}; }
 TapConfig resolve_tap_config(int, int) { return TapConfig{}; }
 TapConfig session_tap_config(const Session*) { return TapConfig{}; }
 bool is_dmtp(const Session*) { return false; }
@@ -34,6 +36,8 @@ Session* create_session(const gguf::ModelFiles&, int, int, int, int, int, int, c
 bool destroy_session(Session*) { return true; }
 void reset_req(Session*, int) {}
 void invalidate_req(Session*, int) {}
+bool snapshot_req(Session*, int, SlotSnapshot&) { return false; }
+bool restore_req(Session*, int, const SlotSnapshot&) { return false; }
 
 void on_commit(Session*, int, const void*, const int*, const int*, const int32_t*, int, bool, cudaStream_t) {}
 void on_commit_batch(Session*, const void*, const CommitItem*, int, bool, cudaStream_t) {}
@@ -55,12 +59,13 @@ bool capture_dmtp_hidden(Session*, int, const float*, int, cudaStream_t) { retur
 float dmtp_min_t1_p(const Session*, bool) { return 0.0f; }
 void note_dmtp_skip_low_t1(Session*) {}
 bool kick_dmtp_async(Session*, int, int32_t, int, int32_t) { return false; }
-void set_offload_coverage(Session*, double) {}
+void set_offload_coverage(Session*, double, double) {}
+void set_adaptive_draft_k(Session*, bool, bool, bool) {}
 void observe_verify_ms(Session*, int, int, double, int) {}
 bool propose_dmtp_chain(Session*, int, int32_t, int, int32_t, float, int, int32_t, bool,
                         std::vector<int32_t>&, std::vector<float>&, double*,
                         std::vector<DmtpFreeSlotBranch>*, int, int, const std::vector<int>*,
-                        std::vector<int32_t>*) { return false; }
+                        std::vector<int32_t>*, bool) { return false; }
 int select_grammar_cutoff(const Session*, const std::vector<float>& probs, bool, float, int cap) {
   return std::min(static_cast<int>(probs.size()), std::max(0, cap));
 }

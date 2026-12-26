@@ -58,6 +58,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 
 namespace vx::offload {
 #include "offload/moe_stage_numa.cuh"
@@ -1958,18 +1959,20 @@ namespace vx::offload {
   bool pre_cancelled = false;
   uint32_t pre_cancelled_epoch = 0;
   std::exception_ptr pre_quiesce_capture() {
-    std::exception_ptr after_err = wait_async_after_nothrow();
-    if (!pre.live) return after_err;
-    {
+    std::exception_ptr before_err;
+    if (pre.live) {
+      {
+        std::lock_guard<std::mutex> lk(pre.mu);
+        pre.need.store(true, std::memory_order_release);  // ends a pre_launch 1 refill wait at once
+      }
+      pre.cv.notify_all();
+      while (!pre.done.load(std::memory_order_acquire)) std::this_thread::yield();
       std::lock_guard<std::mutex> lk(pre.mu);
-      pre.need.store(true, std::memory_order_release);  // ends a pre_launch 1 refill wait at once
+      before_err = pre.before_err;
+      pre.before_err = nullptr;
     }
-    pre.cv.notify_all();
-    while (!pre.done.load(std::memory_order_acquire)) std::this_thread::yield();
-    std::lock_guard<std::mutex> lk(pre.mu);
-    std::exception_ptr err = pre.err;
-    pre.err = nullptr;
-    return after_err ? after_err : err;
+    std::exception_ptr after_err = wait_async_after_nothrow();
+    return before_err ? before_err : after_err;
   }
   void pre_quiesce() {
     if (std::exception_ptr err = pre_quiesce_capture()) std::rethrow_exception(err);
@@ -3060,7 +3063,9 @@ namespace vx::offload {
       VX_CK(cudaLaunchHostFunc(st, &Impl::mmap_pull_host_cb, this));
       return;
     }
-    const int def_ctas = cfg.tier ? std::max(vx::gpu::recommended_pull_ctas(sm_count), 8) : vx::gpu::recommended_pull_ctas(sm_count);
+    const int def_ctas = cfg.tier
+                             ? std::max(vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc), 8)
+                             : vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc);
     const int n_ctas = cfg.pull_ctas > 0 ? cfg.pull_ctas : def_ctas;
     gpu::k_pull<<<n_ctas, 256, 0, st>>>(D, l);
     VX_CK(cudaGetLastError());
@@ -3070,7 +3075,9 @@ namespace vx::offload {
     if (!cfg.pull_async || pull_forked) fail("s3: pull_begin without pull_async or twice in layer {}", l);
     VX_CK(cudaEventRecord(ev_plan, st));
     VX_CK(cudaStreamWaitEvent(pull_st, ev_plan, 0));
-    const int def_ctas = cfg.tier ? std::max(vx::gpu::recommended_pull_ctas(sm_count), 8) : vx::gpu::recommended_pull_ctas(sm_count);
+    const int def_ctas = cfg.tier
+                             ? std::max(vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc), 8)
+                             : vx::gpu::recommended_pull_ctas_for_cc(sm_count, arch_traits.cc);
     const int n_ctas = cfg.pull_ctas > 0 ? cfg.pull_ctas : def_ctas;
     gpu::k_pull<<<n_ctas, 256, 0, pull_st>>>(D, l);
     VX_CK(cudaGetLastError());

@@ -1,5 +1,9 @@
 # 생성 품질 및 외국어 혼입·깨짐 해결 가이드
 
+<p align="center">
+  <a href="QUALITY_GUIDE.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong> &nbsp;|&nbsp; <a href="QUALITY_GUIDE.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="QUALITY_GUIDE.ja.md">日本語</a>
+</p>
+
 로컬에서 Qwen4 / Qwen3.8 모델을 서빙할 때 **한자·일본어·키릴 문자 등 외국어 혼입**, **이상한 합성어/외계어(예: `프롰티어`, `물拧기`)**, **장문 툴콜 실패**가 나타날 경우의 원인과 해법을 정리합니다.
 
 아래에서 **`v0.4.0`**에 적용된 근본 수정 사항과 깨끗한 출력을 보장하는 권장 세팅을 확인하세요.

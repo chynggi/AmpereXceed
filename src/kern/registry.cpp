@@ -592,10 +592,22 @@ constexpr const char* kS1ExactSource =
 const std::pair<const char*, uint32_t> kS1Exact[] = {
     {"gemv", T_Q6_K},          {"gemv", T_BF16},           {"gemv", T_F32},           {"gemv", T_Q2_0},
     {"gemv", T_IQ3_S},         {"gemv", T_IQ4_XS},         {"gemv", T_Q4_K},          {"gemv", T_Q5_K},
-    {"gemv", T_Q8_0},          {"gemv", T_IQ4_NL},         {"expert_gate_up", T_IQ2_XXS},
-    {"expert_gate_up", T_IQ2_XS}, {"expert_gate_up", T_IQ2_S}, {"expert_gate_up", T_IQ3_XXS},
-    {"expert_gate_up", T_IQ3_S},  {"expert_gate_up", T_IQ4_XS}, {"expert_gate_up", T_Q8_0},
+    {"gemv", T_Q8_0},          {"gemv", T_IQ4_NL},
+    {"gemv", T_FITQ_T2},       {"gemv", T_FITQ_T2P5},      {"gemv", T_FITQ_T3},       {"gemv", T_FITQ_T3P5},
+    {"gemv", T_FITQ_T4},       {"gemv", T_FITQ_T5},
+    {"gemv", T_VTQ_T2},        {"gemv", T_VTQ_T2P5},       {"gemv", T_VTQ_T3},        {"gemv", T_VTQ_T3P5},
+    {"gemv", T_VTQ_T4},        {"gemv", T_VTQ_T5},
+    {"expert_gate_up", T_IQ2_XXS}, {"expert_gate_up", T_IQ2_XS}, {"expert_gate_up", T_IQ2_S}, {"expert_gate_up", T_IQ3_XXS},
+    {"expert_gate_up", T_IQ3_S},   {"expert_gate_up", T_IQ4_XS}, {"expert_gate_up", T_Q8_0},
+    {"expert_gate_up", T_FITQ_T2}, {"expert_gate_up", T_FITQ_T2P5}, {"expert_gate_up", T_FITQ_T3}, {"expert_gate_up", T_FITQ_T3P5},
+    {"expert_gate_up", T_FITQ_T4}, {"expert_gate_up", T_FITQ_T5},
+    {"expert_gate_up", T_VTQ_T2},  {"expert_gate_up", T_VTQ_T2P5},  {"expert_gate_up", T_VTQ_T3},  {"expert_gate_up", T_VTQ_T3P5},
+    {"expert_gate_up", T_VTQ_T4},  {"expert_gate_up", T_VTQ_T5},
     {"expert_down", T_IQ4_NL}, {"expert_down", T_Q2_0},    {"expert_down", T_Q8_0},
+    {"expert_down", T_FITQ_T2}, {"expert_down", T_FITQ_T2P5}, {"expert_down", T_FITQ_T3}, {"expert_down", T_FITQ_T3P5},
+    {"expert_down", T_FITQ_T4}, {"expert_down", T_FITQ_T5},
+    {"expert_down", T_VTQ_T2},  {"expert_down", T_VTQ_T2P5},  {"expert_down", T_VTQ_T3},  {"expert_down", T_VTQ_T3P5},
+    {"expert_down", T_VTQ_T4},  {"expert_down", T_VTQ_T5},
     {"kv", kv_format(T_F32, T_F32)}};
 const char* const kS1ExactAny[] = {"gdn_conv",   "gdn_step",    "gdn_out_norm", "hc_norm",   "hc_mix",
                                    "qsa_prep",   "qsa_scores",  "qsa_select",   "qsa_attn",  "moe_route",
@@ -979,7 +991,8 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
   for (int t : {T_F16, T_BF16, T_Q8_0, T_IQ4_NL, T_Q2_0, T_IQ4_XS, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S,
                 T_IQ3_XXS, T_IQ3_S, T_MXFP4, T_NVFP4, T_NVFP3, T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_1, T_GGML_NVFP4,
                 T_Q1_0, T_Q2_K, T_Q3_K, T_Q8_K, T_IQ1_S, T_IQ1_M, T_TQ1_0, T_TQ2_0,
-                T_FITQ_T2, T_FITQ_T2P5, T_FITQ_T3, T_FITQ_T3P5, T_FITQ_T4, T_FITQ_T5}) {
+                T_FITQ_T2, T_FITQ_T2P5, T_FITQ_T3, T_FITQ_T3P5, T_FITQ_T4, T_FITQ_T5,
+                T_VTQ_T2, T_VTQ_T2P5, T_VTQ_T3, T_VTQ_T3P5, T_VTQ_T4, T_VTQ_T5}) {
     add("pf_gemm_hilo", static_cast<uint32_t>(t), kPfOriginGemm, "", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
     add("pf_gemm_hi", static_cast<uint32_t>(t), kPfOriginGemm, "pf_hi", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
   }

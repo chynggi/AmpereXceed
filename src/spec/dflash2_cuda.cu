@@ -1,6 +1,7 @@
 // Separate fast-compiling CUDA translation unit for DFlash2 tap capture & live 4+1 / 4+2 GPU block-diffusion drafting.
 #include "spec/dflash2_bridge.h"
 #include "spec/dflash2_pin.h"
+#include "spec/batch_cohort_policy.h"
 #include "spec/solo_lookahead.h"
 #include "spec/dflash2_engine.cuh"
 #include "spec/drafter_file.h"
@@ -79,7 +80,30 @@ inline void cpu_pause() {
 #endif
 }
 
+std::mutex g_d2_runtime_mu;
+std::string g_d2_runtime_model_dir;
+
+bool is_d2_off_sentinel(std::string_view v) {
+  std::string lo;
+  lo.reserve(v.size());
+  for (unsigned char ch : v) lo.push_back(static_cast<char>(std::tolower(ch)));
+  return lo == "0" || lo == "off" || lo == "none" || lo == "false";
+}
+
 }  // namespace
+
+void set_runtime_model_dir(const std::string& dir) {
+  std::lock_guard<std::mutex> lk(g_d2_runtime_mu);
+  g_d2_runtime_model_dir = is_d2_off_sentinel(dir) ? std::string() : dir;
+}
+
+std::string active_model_dir() {
+  if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) {
+    return is_d2_off_sentinel(*md) ? std::string() : *md;
+  }
+  std::lock_guard<std::mutex> lk(g_d2_runtime_mu);
+  return g_d2_runtime_model_dir;
+}
 
 TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
   TapConfigInputs in;
@@ -88,8 +112,8 @@ TapConfig resolve_tap_config(int hidden_size, int target_body_layers) {
   if (const char* ev = std::getenv("VX_DFLASH2_TAP_MODE"); ev && *ev) in.env_tap_mode = ev;
   if (const char* ev = std::getenv("VX_DFLASH2_TAP_LAYERS"); ev && *ev) in.env_tap_layers = ev;
   D2Config cfg;
-  if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) {
-    if (parse_d2_config_json(*md, cfg)) {
+  if (const std::string md = active_model_dir(); !md.empty()) {
+    if (parse_d2_config_json(md, cfg)) {
       in.have_model_cfg = true;
       in.cfg_has_tap_attn_mix = cfg.has_tap_attn_mix;
       in.cfg_tap_attn_mix = cfg.tap_attn_mix;
@@ -546,9 +570,22 @@ struct Session {
   unsigned verify_counts[17]{}, draft_wait_count = 0;
   bool bucket_pad = true;
   bool b3_on = true;
+  bool b5_on = false;
   bool b12_on = true;
-  static int padded_bucket_rows(int rows, bool b3, bool b12) {
-    return (rows <= 2) ? 2 : (b3 && rows == 3) ? 3 : (rows <= 4) ? 4 : (rows <= 8) ? 8 : (b12 && rows <= 12) ? 12 : 16;
+  bool block_size_explicit = false;
+  AdaptiveDraftKController adapt_k;
+  static int padded_bucket_rows(int rows, bool b3, bool b12, bool b5 = false) {
+    return (rows <= 2) ? 2 : (b3 && rows == 3) ? 3 : (rows <= 4) ? 4 : (b5 && rows == 5) ? 5 : (rows <= 8) ? 8 : (b12 && rows <= 12) ? 12 : 16;
+  }
+  int effective_slot_B(int req, bool prose_now, bool has_grammar, bool draft_pinned = false) const noexcept {
+    const int hi = std::clamp(block_size, 2, 16);
+    if (is_dmtp || !adapt_k.cfg.enabled || draft_pinned) return hi;
+    return std::clamp(adapt_k.target_B(req, prose_now, has_grammar, draft_pinned), 2, hi);
+  }
+  int effective_slot_B(int req) const noexcept {
+    const int hi = std::clamp(block_size, 2, 16);
+    if (is_dmtp || !adapt_k.cfg.enabled) return hi;
+    return std::clamp(adapt_k.target_B(req, false), 2, hi);
   }
   bool use_q8 = true;
   bool is_dmtp = false;
@@ -2062,7 +2099,11 @@ struct Session {
     cudaError_t e = cudaMallocHost(&h_stage, bytes);
     if (e != cudaSuccess) {
       stage_cap_rows = 0;
-      throw std::runtime_error(std::string("dflash2: cudaMallocHost failed: ") + cudaGetErrorString(e));
+      if (e == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        vx::fail_resource(-1, "dflash2: cudaMallocHost failed: {}", cudaGetErrorString(e));
+      }
+      vx::fail_device(draft_device, "dflash2: cudaMallocHost failed: {}", cudaGetErrorString(e));
     }
   }
 
@@ -2141,11 +2182,7 @@ struct Session {
 };
 
 bool live_enabled() {
-  static const bool on = [] {
-    const auto s = vx::platform::env_utf8("VX_DFLASH2_MODEL");
-    return s && !s->empty();
-  }();
-  return on;
+  return !active_model_dir().empty();
 }
 
 bool tap_dump_enabled() {
@@ -2362,7 +2399,7 @@ void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
   em.base_pos = base_pos;
   em.n_rows = n_rows;
   em.d_tap_buf = d_tap_buf;
-  em.spec_B = s->block_size;
+  em.spec_B = s->effective_slot_B(req);
   em.mtp_next_tok = mtp_next_tok;
   em.mtp_next_p = mtp_next_p;
   em.is_relaxed = is_relaxed;
@@ -2535,7 +2572,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     return std::clamp(x, lo, hi);
   };
   if (const auto td = vx::platform::env_utf8("VX_DFLASH2_TAP_DIR"); td && !td->empty()) s->tap_dir = *td;
-  if (const auto md = vx::platform::env_utf8("VX_DFLASH2_MODEL"); md && !md->empty()) s->model_dir = *md;
+  if (const std::string md = active_model_dir(); !md.empty()) s->model_dir = md;
   bool vocab_explicit_off = false;
   if (const auto vf = vx::platform::env_utf8("VX_DFLASH2_VOCAB"); vf && !vf->empty()) {
     const std::string_view sv(*vf);
@@ -2550,7 +2587,13 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     s->block_size = std::clamp(std::atoi(bs), 2, 16);
     bs_explicit = true;
   }
+  s->block_size_explicit = bs_explicit;
   if (const char* b3 = std::getenv("VX_BUCKET3"); b3 && *b3) s->b3_on = (b3[0] != '0');
+  if (const char* b5 = std::getenv("VX_BUCKET5"); b5 && *b5) {
+    s->b5_on = (b5[0] != '0');
+  } else if (const char* ak = std::getenv("VX_ADAPTIVE_DRAFT_K"); ak && *ak && std::string_view(ak) == "5") {
+    s->b5_on = true;
+  }
   if (const char* b12 = std::getenv("VX_BUCKET12"); b12 && *b12) s->b12_on = (b12[0] != '0');
   if (const char* df = std::getenv("VX_DMTP_FULL"); df && *df) s->dmtp_full = (std::atoi(df) != 0);
   s->gamma_dmtp = parse_env_f("VX_DMTP_GAMMA", s->gamma_dmtp, 0.05f, 10.0f);
@@ -2814,6 +2857,19 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       }
     }
     s->is_dmtp = s->engine->is_dmtp;
+    {
+      AdaptiveDraftKConfig akc{};
+      akc.enabled = !s->is_dmtp &&
+                    resolve_adaptive_draft_k_enabled(/*preset_default_or_lossless=*/true,
+                                                     /*require_batch_invariance=*/false,
+                                                     /*verify_mode=*/false,
+                                                     /*draft_explicitly_pinned=*/false,
+                                                     s->block_size_explicit,
+                                                     std::getenv("VX_ADAPTIVE_DRAFT_K"));
+      akc.allow_b5 = s->b5_on;
+      akc.max_block_size = std::clamp(s->block_size, 2, 16);
+      s->adapt_k.configure(akc);
+    }
     if (s->is_dmtp) {
       if (!bs_explicit && !cfg_has_bs) s->block_size = 8;
       s->spec_a1_on = false;
@@ -2883,11 +2939,10 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       }
 
       if (!s->is_dmtp && s->engine && s->max_ctx >= 18 && s->engine->max_block >= 16 && s->engine->kActiveVocab > 0) {
+        s->engine->precapture_draft_graphs(s->block_size, s->b5_on, /*include_b2=*/false);
         D2_CK(cudaSetDevice(s->draft_device));
         s->engine->ctx_len = 1;
         s->engine->slot_ctx_len[0] = 1;
-        s->engine->launch_draft_block_async(0, 1, 16, 0);
-        D2_CK(cudaStreamSynchronize(s->engine->st));
         int32_t da4[4] = {0, 0, 0, 0}, dp4[4] = {1, 1, 1, 1};
         for (int nb_pc : {2, 3, 4}) {
           if (s->engine->max_batch_rows >= nb_pc * 16) {
@@ -2905,12 +2960,10 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
                          plan_for_draft_dev(s->draft_device2));
         D2_CK(cudaSetDevice(s->draft_device2));
         if (!s->is_dmtp && s->max_ctx >= 18 && s->engine2->max_block >= 16 && s->engine2->kActiveVocab > 0) {
+          s->engine2->precapture_draft_graphs(s->block_size, s->b5_on, /*include_b2=*/true);
+          D2_CK(cudaSetDevice(s->draft_device2));
           s->engine2->ctx_len = 1;
           s->engine2->slot_ctx_len[0] = 1;
-          s->engine2->launch_draft_block_async(0, 1, 2, 0);
-          D2_CK(cudaStreamSynchronize(s->engine2->st));
-          s->engine2->launch_draft_block_async(0, 1, 16, 0);
-          D2_CK(cudaStreamSynchronize(s->engine2->st));
           int32_t da4[4] = {0, 0, 0, 0}, dp4[4] = {1, 1, 1, 1};
           for (int nb_pc : {2, 3, 4}) {
             if (s->engine2->max_batch_rows >= nb_pc * 16) {
@@ -2927,22 +2980,25 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     } else {
       s->worker_on = false;
       s->early_l45_on = false;
+      if (!s->is_dmtp && s->engine && s->max_ctx >= 18 && s->engine->max_block >= 16 && s->engine->kActiveVocab > 0) {
+        s->engine->precapture_draft_graphs(s->block_size, s->b5_on, /*include_b2=*/false);
+      }
     }
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const auto& tl = s->tap_cfg.layers;
     std::fprintf(stderr,
-                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' tap=%s(%d,%d,%d,%d,%d) max_ctx=%d(ring=%d) dmtp=%d(slots=%d,p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d q4=%d host_emb=%d host_cb=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
+                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' tap=%s(%d,%d,%d,%d,%d) max_ctx=%d(ring=%d,eff_win=%d) dmtp=%d(slots=%d,p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d q4=%d host_emb=%d host_cb=%d B=%d(adapt_k=%d) cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
                  s->draft_device, s->draft_device2, target_device, s->model_dir.c_str(),
                  s->tap_cfg.attn_mix ? "attn_mix" : "hc4_mean",
                  tl[0], tl[1], tl[2], tl[3], tl[4],
-                 s->max_ctx, s->engine->kv_ring_cap, s->is_dmtp ? 1 : 0,
+                 s->max_ctx, s->engine->kv_ring_cap, s->engine->kEffWindow, s->is_dmtp ? 1 : 0,
                  s->engine->kv_slots,
                  s->dmtp_p2p_ok ? 1 : 0, s->dmtp_early_kick ? 1 : 0, s->dmtp_bucket_cost ? 1 : 0,
                  s->dmtp_min_t1_p, s->dmtp_min_t1_p_relax,
                  s->engine->vocab_head,
                  s->use_q8 ? 1 : 0, s->engine->quant_q4_mode, s->engine->emb_is_host_mapped ? 1 : 0,
                  s->engine->cb_is_host_mapped ? 1 : 0,
-                 s->block_size, s->cutoff_mode, s->gamma, s->gamma_relax,
+                 s->block_size, s->adapt_k.cfg.enabled ? 1 : 0, s->cutoff_mode, s->gamma, s->gamma_relax,
                  s->gamma_hyb, s->gamma_hyb_relax, s->gamma_dmtp, s->gamma_dmtp_relax, s->dmtp_full ? 1 : 0,
                  s->t0_ms, s->trow_ms, s->legacy_cost ? 1 : 0,
                  s->async_prefetch ? 1 : 0, s->worker_on ? 1 : 0,
@@ -3132,6 +3188,7 @@ void reset_req(Session* s, int req) {
   s->req_taps[static_cast<size_t>(req)].seq_id = s->next_seq_id++;
   s->slot_kv_valid[static_cast<size_t>(req)] = 1;
   s->slot_kv_end[static_cast<size_t>(req)] = 0;
+  s->adapt_k.reset_slot(req);
   if (s->engine) {
     if (multi_slot) {
       if (req < s->engine->kv_slots) {
@@ -3225,6 +3282,7 @@ void invalidate_req(Session* s, int req) {
   }
   s->slot_kv_valid[static_cast<size_t>(req)] = 0;
   s->slot_kv_end[static_cast<size_t>(req)] = 0;
+  s->adapt_k.reset_slot(req);
   if (s->engine) {
     if (multi_slot) {
       if (req < s->engine->kv_slots) {
@@ -3288,6 +3346,255 @@ void invalidate_req(Session* s, int req) {
   }
 }
 
+bool snapshot_req(Session* s, int req, SlotSnapshot& out) {
+  out = {};
+  if (!s) return false;
+  std::lock_guard<std::mutex> lk(s->mu);
+  if (!s->engine || req < 0 || req >= static_cast<int>(s->slot_kv_valid.size())) return false;
+  const bool multi_slot = (s->engine->kv_slots > 1);
+  if (multi_slot) {
+    if (req >= s->engine->kv_slots) return false;
+  } else {
+    if (s->active_live_req != req) return false;
+  }
+  s->flush_staged_commit_unlocked();
+  s->wait_worker_idle();
+  if (!s->slot_kv_valid[static_cast<size_t>(req)]) return false;
+  const int kv_end = s->slot_kv_end[static_cast<size_t>(req)];
+  if (kv_end <= 0) return false;
+
+  const int phys_slot = multi_slot ? req : 0;
+  const auto& eng = *s->engine;
+  const int n_layers = eng.kLayers;
+  const int kv_dim = eng.kKVDim;
+  const int ring_mask = eng.kv_ring_mask;
+  if (ring_mask > 0 && !eng.kv_ring_covers(phys_slot, kv_end)) return false;
+  const int written_max = (phys_slot >= 0 && phys_slot < kMaxBatchReqs) ? eng.slot_kv_written_max[phys_slot] : (kv_end - 1);
+  const int n_rows = (ring_mask > 0)
+                         ? std::min(std::max(kv_end, written_max + 1), eng.kv_ring_cap)
+                         : std::min(kv_end, eng.max_ctx);
+  if (n_layers <= 0 || kv_dim <= 0 || n_rows <= 0 || n_rows > eng.kv_ring_cap) return false;
+
+  const size_t per_layer_bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(kv_dim) * sizeof(__half);
+  const size_t total_bytes = static_cast<size_t>(n_layers) * per_layer_bytes;
+  out.k_data.resize(total_bytes);
+  out.v_data.resize(total_bytes);
+
+  {
+    D2DevGuard dev_guard;
+    if (cudaSetDevice(s->draft_device) != cudaSuccess || cudaStreamSynchronize(eng.st) != cudaSuccess) {
+      (void)cudaGetLastError();
+      out = {};
+      return false;
+    }
+    const size_t slot_off = static_cast<size_t>(phys_slot) * eng.kv_slot_stride;
+    for (int l = 0; l < n_layers; ++l) {
+      if (!eng.d_k_cache[l] || !eng.d_v_cache[l] ||
+          cudaMemcpy(out.k_data.data() + static_cast<size_t>(l) * per_layer_bytes,
+                     eng.d_k_cache[l] + slot_off, per_layer_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+          cudaMemcpy(out.v_data.data() + static_cast<size_t>(l) * per_layer_bytes,
+                     eng.d_v_cache[l] + slot_off, per_layer_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
+        out = {};
+        return false;
+      }
+    }
+    if (s->ingest_inflight && s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+      if (cudaSetDevice(s->draft_device2) != cudaSuccess ||
+          (s->ingest_done_ev2 ? cudaEventSynchronize(s->ingest_done_ev2) != cudaSuccess
+                              : (s->engine2->st && cudaStreamSynchronize(s->engine2->st) != cudaSuccess))) {
+        (void)cudaGetLastError();
+        s->w2_dead.store(true, std::memory_order_release);
+      }
+    }
+  }
+  s->ingest_inflight = false;
+  s->draft_inflight = false;
+  out.valid = true;
+  out.kv_end = kv_end;
+  out.kv_written_max = written_max;
+  out.n_rows = n_rows;
+  out.n_layers = n_layers;
+  out.kv_dim = kv_dim;
+  out.kv_ring_mask = ring_mask;
+  return true;
+}
+
+bool restore_req(Session* s, int req, const SlotSnapshot& snap) {
+  if (!s || !snap.valid || snap.kv_end <= 0 || snap.n_rows <= 0) return false;
+  std::lock_guard<std::mutex> lk(s->mu);
+  if (!s->engine || req < 0 || req >= static_cast<int>(s->slot_kv_valid.size())) return false;
+  const bool multi_slot = (s->engine->kv_slots > 1);
+  if (multi_slot) {
+    if (req >= s->engine->kv_slots) return false;
+  } else {
+    if (s->active_live_req >= 0 && s->active_live_req != req) return false;
+  }
+  auto& eng = *s->engine;
+  if (snap.n_layers != eng.kLayers || snap.kv_dim != eng.kKVDim || snap.kv_ring_mask != eng.kv_ring_mask ||
+      snap.n_rows > eng.kv_ring_cap || snap.kv_end > eng.max_ctx ||
+      snap.kv_written_max < 0 || snap.kv_written_max >= eng.max_ctx) {
+    return false;
+  }
+  const int min_rows = (eng.kv_ring_mask > 0)
+                           ? std::min(std::max(snap.kv_end, snap.kv_written_max + 1), eng.kv_ring_cap)
+                           : snap.kv_end;
+  if (snap.n_rows < min_rows) return false;
+  if (eng.kv_ring_mask > 0 &&
+      !kv_ring_covers_bounds(snap.kv_end, snap.kv_written_max, eng.kEffWindow, eng.kv_ring_cap, eng.kv_ring_mask)) {
+    return false;
+  }
+  const size_t per_layer_bytes = static_cast<size_t>(snap.n_rows) * static_cast<size_t>(snap.kv_dim) * sizeof(__half);
+  const size_t total_bytes = static_cast<size_t>(snap.n_layers) * per_layer_bytes;
+  if (snap.k_data.size() != total_bytes || snap.v_data.size() != total_bytes) return false;
+
+  disarm_l45_only(s);
+  if (!multi_slot) {
+    s->multi_bypass = false;
+    s->staged_commit.valid = false;
+    s->pending_ho_valid = false;
+    s->expected_seq = 0;
+    s->expected_from_spec = false;
+    s->expected_spec_l45_seq = 0;
+    s->expected_req = -1;
+  } else {
+    if (s->staged_commit.valid && s->staged_commit.req == req) {
+      s->staged_commit.valid = false;
+    } else {
+      s->flush_staged_commit_unlocked();
+    }
+    if (s->pending_ho_valid && s->pending_ho_req == req) s->pending_ho_valid = false;
+    if (s->expected_req == req) {
+      s->expected_seq = 0;
+      s->expected_from_spec = false;
+      s->expected_spec_l45_seq = 0;
+      s->expected_req = -1;
+    }
+  }
+  s->wait_worker_idle();
+  if (!multi_slot || s->dmtp_res.req == req) s->dmtp_res.valid = false;
+  if (!multi_slot || s->dmtp_job.req == req) s->dmtp_job = {};
+  if (s->dmtp_hid_req == req) s->dmtp_hid_req = -1;
+  if (req >= 0 && req < kMaxBatchReqs) s->dmtp_hid_staged_slot[req] = false;
+  if (!multi_slot) {
+    s->w0_ticket = {};
+    s->w0_n_tickets = 0;
+    for (auto& tk : s->w0_tickets) tk = {};
+    s->expected_spec_idx = 0;
+    s->w0_pending_a1_pred_idx = 0;
+    s->w0_pred_valid = false;
+    s->w0_pending_a1_pred_lseq = 0;
+    s->pending_req = -1;
+    for (auto& pr : s->prop_ring) pr.valid = false;
+  } else {
+    if (s->w0_pred_valid && s->w0_pred_req == req) s->w0_pred_valid = false;
+    for (auto& pr : s->prop_ring)
+      if (pr.req == req) pr.valid = false;
+  }
+
+  const int phys_slot = multi_slot ? req : 0;
+  auto drain_eng2_if_inflight = [&]() {
+    if (s->ingest_inflight && s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+      if (cudaSetDevice(s->draft_device2) != cudaSuccess ||
+          (s->ingest_done_ev2 ? cudaEventSynchronize(s->ingest_done_ev2) != cudaSuccess
+                              : (s->engine2->st && cudaStreamSynchronize(s->engine2->st) != cudaSuccess))) {
+        (void)cudaGetLastError();
+        s->w2_dead.store(true, std::memory_order_release);
+      }
+    }
+  };
+  auto fail_restore = [&]() -> bool {
+    D2DevGuard dev_guard_fail;
+    drain_eng2_if_inflight();
+    s->slot_kv_valid[static_cast<size_t>(req)] = 0;
+    s->slot_kv_end[static_cast<size_t>(req)] = 0;
+    if (multi_slot) {
+      eng.reset_slot(phys_slot);
+      if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire) && phys_slot < s->engine2->kv_slots) {
+        s->engine2->reset_slot(phys_slot);
+      }
+    } else {
+      eng.reset();
+      if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+        s->engine2->reset();
+      }
+      if (s->active_live_req == req) s->active_live_req = -1;
+    }
+    s->ingest_inflight = false;
+    s->draft_inflight = false;
+    return false;
+  };
+  {
+    D2DevGuard dev_guard;
+    if (cudaSetDevice(s->draft_device) != cudaSuccess || cudaStreamSynchronize(eng.st) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return fail_restore();
+    }
+    const size_t slot_off = static_cast<size_t>(phys_slot) * eng.kv_slot_stride;
+    for (int l = 0; l < snap.n_layers; ++l) {
+      if (!eng.d_k_cache[l] || !eng.d_v_cache[l] ||
+          cudaMemcpy(eng.d_k_cache[l] + slot_off,
+                     snap.k_data.data() + static_cast<size_t>(l) * per_layer_bytes, per_layer_bytes,
+                     cudaMemcpyHostToDevice) != cudaSuccess ||
+          cudaMemcpy(eng.d_v_cache[l] + slot_off,
+                     snap.v_data.data() + static_cast<size_t>(l) * per_layer_bytes, per_layer_bytes,
+                     cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return fail_restore();
+      }
+    }
+    eng.slot_ctx_len[phys_slot] = snap.kv_end;
+    eng.slot_kv_written_max[phys_slot] = snap.kv_written_max;
+    if (phys_slot == 0) eng.ctx_len = snap.kv_end;
+
+    if (s->engine2 && !s->w2_dead.load(std::memory_order_acquire)) {
+      auto& eng2 = *s->engine2;
+      const bool e2_in_bounds = (phys_slot < eng2.kv_slots);
+      const bool e2_compat = e2_in_bounds &&
+                             snap.n_layers == eng2.kLayers && snap.kv_dim == eng2.kKVDim &&
+                             snap.kv_ring_mask == eng2.kv_ring_mask && eng.kEffWindow == eng2.kEffWindow &&
+                             snap.n_rows <= eng2.kv_ring_cap &&
+                             snap.kv_end <= eng2.max_ctx;
+      if (e2_compat) {
+        bool e2_cuda_ok = (cudaSetDevice(s->draft_device2) == cudaSuccess &&
+                           (!eng2.st || cudaStreamSynchronize(eng2.st) == cudaSuccess));
+        if (e2_cuda_ok) {
+          const size_t slot_off2 = static_cast<size_t>(phys_slot) * eng2.kv_slot_stride;
+          for (int l = 0; l < snap.n_layers && e2_cuda_ok; ++l) {
+            if (!eng2.d_k_cache[l] || !eng2.d_v_cache[l] ||
+                cudaMemcpy(eng2.d_k_cache[l] + slot_off2,
+                           snap.k_data.data() + static_cast<size_t>(l) * per_layer_bytes, per_layer_bytes,
+                           cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(eng2.d_v_cache[l] + slot_off2,
+                           snap.v_data.data() + static_cast<size_t>(l) * per_layer_bytes, per_layer_bytes,
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+              e2_cuda_ok = false;
+            }
+          }
+        }
+        if (e2_cuda_ok) {
+          eng2.slot_ctx_len[phys_slot] = snap.kv_end;
+          eng2.slot_kv_written_max[phys_slot] = snap.kv_written_max;
+          if (phys_slot == 0) eng2.ctx_len = snap.kv_end;
+        } else {
+          (void)cudaGetLastError();
+          s->w2_dead.store(true, std::memory_order_release);
+        }
+      } else {
+        drain_eng2_if_inflight();
+        if (e2_in_bounds) eng2.reset_slot(phys_slot);
+      }
+    }
+  }
+  s->ingest_inflight = false;
+  s->draft_inflight = false;
+  s->slot_kv_end[static_cast<size_t>(req)] = snap.kv_end;
+  s->slot_kv_valid[static_cast<size_t>(req)] = 1;
+  if (!multi_slot) s->active_live_req = req;
+  if (s->pending_req == req) s->pending_req = -1;
+  return true;
+}
+
 void on_commit(Session* s, int req, const void* d_tap_buf,
                const int* rows, const int* positions, const int32_t* tokens, int count,
                bool is_prefill, cudaStream_t target_stream) {
@@ -3309,6 +3616,11 @@ void on_commit(Session* s, int req, const void* d_tap_buf,
     s->slot_kv_end[static_cast<size_t>(req)] = 0;
     disarm_l45_only(s);
     return;
+  }
+  if (is_prefill) {
+    if (p0_chk == 0) s->adapt_k.reset_slot(req);
+  } else if (!s->is_dmtp && count >= 1) {
+    s->adapt_k.observe_commit(req, count);
   }
 
   const int row_layers = tap_row_layers();
@@ -4058,6 +4370,9 @@ void on_commit_batch(Session* s, const void* d_tap_buf, const CommitItem* items,
     }
     valid_reqs.push_back(req);
     valid_end.push_back(p_last + 1);
+    if (!is_prefill && !s->is_dmtp && it.count >= 1) {
+      s->adapt_k.observe_commit(req, it.count);
+    }
   }
   if (flat_pos.empty()) return;
 
@@ -4122,7 +4437,7 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
     std::memcpy(j.positions, s->staged_commit.positions, static_cast<size_t>(j.count) * sizeof(int32_t));
     j.bonus_pos = pos;
     j.bonus_tok = token;
-    j.block_size = s->block_size;
+    j.block_size = s->effective_slot_B(req);
     j.guard_on = s->req_guard(req);
 
     // Check whether aux GPU 1 ALREADY launched a bit-exact speculative draft_block at Layer 45 (t ≈ -1.05 ms)!
@@ -4244,8 +4559,9 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
   const bool bonus_slot_ok = (s->engine && s->engine->kv_slots > 1)
       ? (req == 0 && !s->multi_bypass && pos == s->engine->slot_ctx_len[0])
       : (s->engine && s->active_live_req == req && pos == s->engine->ctx_len);
+  const int bonus_B = s->effective_slot_B(req);
   if (s->engine && !s->is_dmtp && s->async_prefetch && s->slot_valid(req) && bonus_slot_ok && token >= 0 &&
-      pos + 1 < s->max_ctx && s->block_size >= 2) {
+      pos + 1 < s->max_ctx && bonus_B >= 2) {
     if (s->engine->kv_slots > 1) s->engine->ctx_len = s->engine->slot_ctx_len[0];
     D2DevGuard dev_guard;
     if (cudaSetDevice(s->draft_device) != cudaSuccess) {
@@ -4264,7 +4580,7 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
       }
     }
     const int g_on = s->req_guard(req);
-    s->engine->launch_draft_block_async(token, pos, s->block_size, g_on);
+    s->engine->launch_draft_block_async(token, pos, bonus_B, g_on);
     if (s->draft_done_ev) {
       if (cudaEventRecord(s->draft_done_ev, s->engine->st) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -4277,7 +4593,7 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
     s->pending_req = req;
     s->pending_root = token;
     s->pending_pos = pos;
-    s->pending_B = s->block_size;
+    s->pending_B = bonus_B;
     s->pending_guard_on = g_on;
   }
 }
@@ -4479,13 +4795,35 @@ bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int3
   return true;
 }
 
-void set_offload_coverage(Session* s, double exp_cov) {
+void set_offload_coverage(Session* s, double exp_cov, double h2d_gbs) {
   if (!s) return;
   std::lock_guard<std::mutex> lk(s->mu);
   const bool force_on = (s->offload_adapt_env == 1);
   const bool force_off = (s->offload_adapt_env == 0);
   s->dmtp_ewma.configure_offload(exp_cov, force_on, force_off);
   s->dmtp_batch_ewma.configure_offload(exp_cov, force_on, force_off);
+  s->adapt_k.set_offload(exp_cov, h2d_gbs);
+}
+
+void set_adaptive_draft_k(Session* s, bool enabled, bool allow_b5, bool hard_disable) {
+  if (!s) return;
+  std::lock_guard<std::mutex> lk(s->mu);
+  const char* env_ak = std::getenv("VX_ADAPTIVE_DRAFT_K");
+  const bool eff_on = !s->is_dmtp &&
+                      resolve_adaptive_draft_k_enabled(/*preset_default_or_lossless=*/enabled,
+                                                       /*require_batch_invariance=*/hard_disable,
+                                                       /*verify_mode=*/hard_disable,
+                                                       /*draft_explicitly_pinned=*/!enabled,
+                                                       s->block_size_explicit,
+                                                       env_ak);
+  const bool prev_b5 = s->b5_on;
+  s->b5_on = allow_b5 || prev_b5;
+  s->adapt_k.cfg.enabled = eff_on;
+  s->adapt_k.cfg.allow_b5 = s->b5_on;
+  s->adapt_k.cfg.max_block_size = std::clamp(s->block_size, 2, 16);
+  if (!eff_on) {
+    s->adapt_k.reset_all();
+  }
 }
 
 void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms, int live_rows) {
@@ -4523,7 +4861,8 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int max_verify_rows,
                         int max_save_branches,
                         const std::vector<int>* verify_buckets,
-                        std::vector<int32_t>* out_topi) {
+                        std::vector<int32_t>* out_topi,
+                        bool return_all_raw) {
   if (out_ms) *out_ms = 0.0;
   out_ext_tokens.clear();
   out_ext_q.clear();
@@ -4620,7 +4959,7 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
   while (lim < lim_cap && raw_toks[lim] >= 0) ++lim;
   if (lim <= 0) return false;  // Depleted (e.g. vocab/guard mask): fall back cleanly to Native MTP!
   DmtpBucketCostParams cp;
-  cp.dmtp_full = want_topi || s->dmtp_full;
+  cp.dmtp_full = want_topi || return_all_raw || s->dmtp_full;
   cp.cutoff_mode = s->cutoff_mode;
   cp.dmtp_bucket_cost = s->dmtp_bucket_cost;
   cp.legacy_cost = s->legacy_cost;
@@ -4957,11 +5296,14 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
   valid_idx.reserve(reqs.size());
   bool seen_slot[kMaxBatchReqs] = {};
   int max_cap_seen = 0;
+  int slot_target_B_arr[kMaxBatchReqs] = {};
   for (size_t i = 0; i < reqs.size(); ++i) {
     const auto& r = reqs[i];
     if (r.req < 0 || r.req >= s->engine->kv_slots || r.req >= kMaxBatchReqs || !s->slot_valid(r.req)) continue;
     if (seen_slot[r.req]) continue;
-    const int cap = std::min(15, std::max(r.max_draft, r.burst_max_draft));
+    s->adapt_k.note_slot_context(r.req, r.prose_now, r.has_grammar);
+    const int slot_B = s->effective_slot_B(r.req, r.prose_now, r.has_grammar, r.draft_pinned);
+    const int cap = std::min({15, slot_B - 1, std::max(r.max_draft, r.burst_max_draft)});
     if (cap <= 0) {
       out_handled[i] = 1;
       continue;
@@ -4969,6 +5311,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
     if (r.root_pos < 0 || r.root_pos + 1 >= s->max_ctx || s->engine->slot_ctx_len[r.req] != r.root_pos) continue;
     if (static_cast<int>(valid_idx.size()) >= kMaxBatchReqs) break;
     seen_slot[r.req] = true;
+    slot_target_B_arr[valid_idx.size()] = slot_B;
     valid_idx.push_back(i);
     if (cap > max_cap_seen) max_cap_seen = cap;
   }
@@ -5004,14 +5347,57 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
   float raw_probs[kMaxBatchReqs * 16] = {};
   std::vector<int32_t> raw_topi;
   if (any_grammar && out_topi) raw_topi.resize(static_cast<size_t>(n_batch * M_per * kTopK));
-  bool ran_ok = false;
+  bool ran_ok = true;
   double exec_ms = 0.0;
   {
+    static const bool cohort_k_on = [] {
+      const char* ev = std::getenv("VX_BATCH_COHORT_K");
+      return !ev || !*ev || ev[0] != '0';
+    }();
+    std::vector<vx::spec::SlotDraftBudget> budgets;
+    budgets.reserve(static_cast<size_t>(n_batch));
+    for (int b = 0; b < n_batch; ++b) {
+      const int b_clamped = std::clamp(std::min({slot_target_B_arr[b], s->block_size, max_blk}), 2, B);
+      budgets.push_back({b, b_clamped});
+    }
+    const bool need_topi = (any_grammar && out_topi != nullptr);
+    const auto cohorts = vx::spec::partition_mixed_k_cohorts(budgets, cohort_k_on && !need_topi, 4);
     D2DevGuard dev_guard;
     auto t0 = std::chrono::steady_clock::now();
-    ran_ok = s->engine->draft_batch_standalone(n_batch, slots, anchors, start_pos, ctx_lens,
-                                               B, raw_toks, raw_probs, guard_arr,
-                                               raw_topi.empty() ? nullptr : raw_topi.data());
+    if (cohorts.size() <= 1) {
+      ran_ok = s->engine->draft_batch_standalone(n_batch, slots, anchors, start_pos, ctx_lens,
+                                                 B, raw_toks, raw_probs, guard_arr,
+                                                 raw_topi.empty() ? nullptr : raw_topi.data());
+    } else {
+      for (const auto& coh : cohorts) {
+        const int nc = static_cast<int>(coh.slot_indices.size());
+        if (nc <= 0) continue;
+        const int Bc = std::clamp(std::min({coh.block_b, s->block_size, max_blk,
+                                            s->engine->max_batch_rows / nc}),
+                                  2, max_blk);
+        const int Mc = Bc - 1;
+        int32_t slm[kMaxBatchReqs], anm[kMaxBatchReqs], spm[kMaxBatchReqs], clm[kMaxBatchReqs], gdm[kMaxBatchReqs];
+        int32_t tkm[kMaxBatchReqs * 16] = {};
+        float prm[kMaxBatchReqs * 16] = {};
+        for (int k = 0; k < nc; ++k) {
+          const int b = coh.slot_indices[static_cast<size_t>(k)];
+          slm[k] = slots[b]; anm[k] = anchors[b]; spm[k] = start_pos[b]; clm[k] = ctx_lens[b]; gdm[k] = guard_arr[b];
+        }
+        if (!s->engine->draft_batch_standalone(nc, slm, anm, spm, clm, Bc, tkm, prm, gdm, nullptr)) {
+          ran_ok = false;
+          break;
+        }
+        for (int k = 0; k < nc; ++k) {
+          const int b = coh.slot_indices[static_cast<size_t>(k)];
+          std::memcpy(raw_toks + b * 16, tkm + k * 16, 16 * sizeof(int32_t));
+          std::memcpy(raw_probs + b * 16, prm + k * 16, 16 * sizeof(float));
+          for (int m = Mc; m < 16; ++m) {
+            raw_toks[b * 16 + m] = -1;
+            raw_probs[b * 16 + m] = 0.0f;
+          }
+        }
+      }
+    }
     if (ran_ok && !s->engine2) s->ingest_inflight = false;
     exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }
@@ -5032,7 +5418,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
     const auto& r = reqs[idx];
     const int32_t* rtok = raw_toks + b * 16;
     const float* rprob = raw_probs + b * 16;
-    const int raw_cap = std::min(M_per, std::max(r.max_draft, r.burst_max_draft));
+    const int raw_cap = std::min({M_per, std::max(1, slot_target_B_arr[b] - 1), std::max(r.max_draft, r.burst_max_draft)});
     int cap = 0;
     while (cap < raw_cap && rtok[cap] >= 0) ++cap;
     int n_emit = 0;
@@ -5088,7 +5474,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       n_emit = best_k;
       if (n_batch == 1 && s->bucket_pad && n_emit > 0) {
         const int rows = n_emit + 1;
-        const int bkt_rows = Session::padded_bucket_rows(rows, s->b3_on, s->b12_on);
+        const int bkt_rows = Session::padded_bucket_rows(rows, s->b3_on, s->b12_on, s->b5_on);
         const int pad_lim = std::min(cap, bkt_rows - 1);
         while (n_emit < pad_lim) {
           if (r.eos_token >= 0 && n_emit > 0 && rtok[n_emit - 1] == r.eos_token) break;
@@ -5119,6 +5505,7 @@ bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
       (*out_topi)[idx].assign(src, src + static_cast<size_t>(M_per * kTopK));
     }
     out_handled[idx] = 1;
+    s->adapt_k.note_draft_emitted(r.req, n_emit, std::min(B, slot_target_B_arr[b]));
     batch_tok_sum += static_cast<uint64_t>(n_emit);
   }
   ++s->total_drafts;
@@ -5404,7 +5791,9 @@ bool propose_chain(Session* s, const DraftReq& req,
 
   D2DevGuard dev_guard;
   auto t0 = std::chrono::steady_clock::now();
-  const int B = std::min(s->block_size, cap + 1);
+  s->adapt_k.note_slot_context(req.req, req.prose_now, req.has_grammar);
+  const int slot_B = s->effective_slot_B(req.req, req.prose_now, req.has_grammar, req.draft_pinned);
+  const int B = std::clamp(std::min({s->block_size, slot_B, cap + 1}), 2, 16);
   int M = B - 1;
   if (s->trace_on) {
     std::fprintf(stderr, "d2trace: propose_chain req=%d root=%d pos=%d cap=%d B=%d\n",
@@ -5615,7 +6004,7 @@ bool propose_chain(Session* s, const DraftReq& req,
   int take = std::min({n_conf, M, cap});
   int bkt_rows = take + 1;
   if (s->bucket_pad && n_conf > 0) {
-    bkt_rows = Session::padded_bucket_rows(n_conf + 1, s->b3_on, s->b12_on);
+    bkt_rows = Session::padded_bucket_rows(n_conf + 1, s->b3_on, s->b12_on, s->b5_on);
     if (max_verify_rows > 0) bkt_rows = std::min(bkt_rows, max_verify_rows);
   }
 
@@ -5732,6 +6121,7 @@ bool propose_chain(Session* s, const DraftReq& req,
   }
 
   if (out_ms) *out_ms = ms;
+  s->adapt_k.note_draft_emitted(req.req, static_cast<int>(out_tokens.size()), B);
   ++s->total_drafts;
   s->total_proposed_toks += static_cast<uint64_t>(out_tokens.size());
   s->total_draft_ms += ms;
@@ -5796,6 +6186,10 @@ void reset_stats(Session* s) {
   s->total_dmtp_batch_ms = 0.0;
   s->total_dmtp_tree_branches = 0;
   s->total_l45_gather_hits = 0;
+  s->adapt_k.count_b4 = 0;
+  s->adapt_k.count_b5 = 0;
+  s->adapt_k.count_b8 = 0;
+  s->adapt_k.count_b16 = 0;
 }
 
 std::string stats_report(Session* s) {
@@ -5839,6 +6233,13 @@ std::string stats_report(Session* s) {
     os << " drafts=" << s->total_drafts
        << " avg_prop=" << (static_cast<double>(s->total_proposed_toks) / static_cast<double>(s->total_drafts))
        << " avg_draft_ms=" << (s->total_draft_ms / static_cast<double>(s->total_drafts));
+    if (!s->is_dmtp) {
+      os << " adapt_k=" << (s->adapt_k.cfg.enabled ? 1 : 0)
+         << "(b4=" << s->adapt_k.count_b4
+         << ",b5=" << s->adapt_k.count_b5
+         << ",b8=" << s->adapt_k.count_b8
+         << ",b16=" << s->adapt_k.count_b16 << ")";
+    }
   }
   if (s->total_dmtp_drafts > 0 || s->total_dmtp_skipped_low_t1 > 0 || s->total_dmtp_batch_calls > 0) {
     os << " dmtp_drafts=" << s->total_dmtp_drafts
