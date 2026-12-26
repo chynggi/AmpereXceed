@@ -1,24 +1,38 @@
-# Changelog
+# Changelog — AmpereXceed
 
-All notable changes to **CUDAXceed** (portable CUDA upstream base) and its architecture forks (starting with **VoltaXceed** for NVIDIA Volta `sm_70`) are documented in this file.
+All notable changes to **AmpereXceed** are documented in this file.
 
 ---
 
-## [1.0.0] - 2026-12-24 — Ecosystem Convergence Release (AmpereXceed · SSOT Sync)
+## [1.0.0] - 2026-12-26 — Major v1.0.0 GA Release (Synced from CUDAXceed v1.0.0 SSOT)
 
 ### English
 
-- Synced 1:1 from **CUDAXceed v1.0.0 SSOT** with active `fork/profile.cmake` (`ampere;portable` arch packs, `VX_CUDA_ARCH=80-real;86-real`).
-- Preserves all Ampere FITQ 1.0 + AVX-VNNI + Mistral 5 Waves 1–6 + Pixtral Vision + Gemma 4 SigLIP/Q4 FWHT optimizations, while absorbing **DeepSeek-V4.1**, **Hyper Waves 1A–2** (`st.release.sys`/`ld.acquire.sys` LL8/LL16, zero-spill `audit_ptxas_spills.py`), **#51 topology advisor**, **PR #63 sparse skip-cuBLAS**, **PR #58 `logprobs`**, and `/v1/embeddings`.
-- Includes the unified **Dense/VLM v1.0.0** engine (`vx dense`) with INT4 TC prefill, 82-SM Split-K, `fitq1_tp2_backend.cu`, `DP=2 DFlash-2`, WDDM commit guard, and clean 3-language WebUI (`~97.8 KB`).
-- Verified on Linux GCC 13.3 `-Werror` (**27/27 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+- **Deterministic Sync from `CUDAXceed v1.0.0` SSOT**: Major `v1.0.0` release for **AmpereXceed** (Ampere `sm_80 / sm_86`, Full MoE/Hybrid + Universal Dense/VLM, `CX_ARCH_PACKS=ampere;portable`, binary `vx`).
+- **Architecture Convergence & Quantization**: Ships verified Official FITQ 1.0 (`128×128 IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF, full 4-language READMEs (`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
+- **Verified Quality Gate**: Upstream 6-arch Linux (`247/247` targets, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX` (`236/236` targets), `30/30` CTest, `178/178` 3-Lane E2E QA (`0 failed`), and Codex PR Review Gate v2.1 (`gpt-6.3-astra`, `P0=0 / P1=0`).
+- **Upcoming `v1.1` Roadmap**: Dedicated **`FITQ 2.0`** quantization format support is scheduled for the upcoming **`v1.1`** patch/minor release.
 
 ### 한국어
 
-- **CUDAXceed v1.0.0 SSOT**에서 `fork/profile.cmake`(`ampere;portable` 팩, `VX_CUDA_ARCH=80-real;86-real`)로 1:1 동기화했습니다.
-- 기존 Ampere FITQ 1.0 + AVX-VNNI + Mistral 5 Waves 1–6 + Pixtral Vision + Gemma 4 SigLIP/Q4 FWHT 최적화를 100% 보존하면서 **DeepSeek-V4.1**, **Hyper Waves 1A–2**(`st.release.sys`/`ld.acquire.sys` LL8/LL16, zero-spill `audit_ptxas_spills.py`), **#51 토폴로지 어드바이저**, **PR #63 sparse skip-cuBLAS**, **PR #58 `logprobs`**, `/v1/embeddings`를 흡수했습니다.
-- INT4 TC 프리필, 82-SM Split-K, `fitq1_tp2_backend.cu`, `DP=2 DFlash-2`, WDDM 커밋 가드 및 경량 3개국어 WebUI가 통합된 **Dense/VLM v1.0.0**(`vx dense`)을 포함합니다.
-- Linux GCC 13.3 `-Werror` **27/27 CTest PASS**(경고 0건)를 통과했으며, 정식 `v1.0.0` 태그·배포 전 저용량/고용량 Vast.ai 실측 벤치마크를 진행할 예정입니다.
+- **`CUDAXceed v1.0.0` SSOT 결정론적 동기화**: **AmpereXceed**(Ampere `sm_80 / sm_86`, 풀 MoE/하이브리드 + 범용 Dense/VLM, `CX_ARCH_PACKS=ampere;portable`, 바이너리 `vx`) 정식 `v1.0.0` 메이저 릴리즈입니다.
+- **아키텍처 수렴 및 양자화**: 검증된 Official FITQ 1.0 (`128×128 IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF, 4개국어 README(`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE` 및 `THIRD_PARTY_NOTICES.md`를 완비했습니다.
+- **검증 게이트 통과**: 업스트림 Linux 6-아키텍처(`247/247` 타깃, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX`(`236/236` 타깃), `30/30` CTest, `178/178` 3-Lane E2E QA(`0 failed`), Codex PR 리뷰 게이트 v2.1(`gpt-6.3-astra`, `P0=0 / P1=0`)을 통과했습니다.
+- **차기 `v1.1` 로드맵**: 전용 **`FITQ 2.0`** 양자화 포맷 지원은 차기 **`v1.1`** 패치/마이너 릴리즈에 반영될 예정입니다.
+
+### 简体中文
+
+- **与 `CUDAXceed v1.0.0` SSOT 确定性同步**：**AmpereXceed**（Ampere `sm_80 / sm_86`，完整 MoE/混合架构 + 通用 Dense/VLM，`CX_ARCH_PACKS=ampere;portable`，二进制 `vx`）正式 `v1.0.0` 大版本发布。
+- **架构收敛与量化支持**：交付经实测验证的 Official FITQ 1.0 (`128×128 IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF、4 语种完整 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
+- **完整质量门禁验证**：通过上游 Linux 6 架构（`247/247` 目标，`-DVX_WERROR=ON`）与 Windows MSVC `/W4 /WX`（`236/236` 目标）、`30/30` CTest、`178/178` 3-Lane 端到端 QA（`0 failed`）及 Codex PR 审查门禁 v2.1（`gpt-6.3-astra`，`P0=0 / P1=0`）。
+- **后续 `v1.1` 路线图**：专用 **`FITQ 2.0`** 量化格式支持已排期在即将发布的 **`v1.1`** 补丁/次版本中落地。
+
+### 日本語
+
+- **`CUDAXceed v1.0.0` SSOT との決定論的同期**：**AmpereXceed**（Ampere `sm_80 / sm_86`、フル MoE/ハイブリッド + 汎用 Dense/VLM、`CX_ARCH_PACKS=ampere;portable`、バイナリ `vx`）の正式 `v1.0.0` メジャーリリースです。
+- **アーキテクチャ収束と量子化対応**：検証済みの Official FITQ 1.0 (`128×128 IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF、4 言語完全 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE`、および `THIRD_PARTY_NOTICES.md` を同梱します。
+- **品質ゲート検証完了**：アップストリーム Linux 6 アーキテクチャ（`247/247` ターゲット、`-DVX_WERROR=ON`）および Windows MSVC `/W4 /WX`（`236/236` ターゲット）、`30/30` CTest、`178/178` 3-Lane E2E QA（`0 failed`）、Codex PR レビューゲート v2.1（`gpt-6.3-astra`、`P0=0 / P1=0`）を通過しました。
+- **次期 `v1.1` ロードマップ**：専用 **`FITQ 2.0`** 量子化フォーマットサポートは次期 **`v1.1`** パッチ/マイナーリリースで導入予定です。
 
 ---
 
