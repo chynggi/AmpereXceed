@@ -8,7 +8,7 @@ This directory contains the exact `.tok` (ASCII comma-separated decimal token ID
 
 ## Standard Benchmark Protocol (`sparkDash` + `sparkDash-KO`)
 
-- **English / Global (`qwen4_35b/sparkdash/`)** — Exact TensorFold `sparkDash` prompts:
+- **English / Global (`qwen4_35b/sparkdash/`)** — Prompt texts from [`MiaAI-Lab/sparkDash`](https://github.com/MiaAI-Lab/sparkDash) (Apache-2.0, Copyright 2026 Mia's AI Lab; see `THIRD_PARTY_NOTICES.md`):
   - **Single-request (`C1`)**: `structured_c1.json` (`1→200`), `code_c1.json` (`binary_search`), `prose_c1.json` (`hash map`), `json_c1.json` (Free JSON), `json_guided_c1.json` (Grammar-Guided)
   - **Multi-request (`C2 / C4 / C8 / C16`)**: `structured_c16.json`, `code_c16.json`, `prose_c16.json`
 - **Korean (`qwen4_35b/sparkdash_ko/`)** — 1:1 difficulty-matched Korean translations of `sparkDash`:
