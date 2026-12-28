@@ -1,9 +1,24 @@
-# BlackwellXceed (sm_120a Consumer RTX 50xx / RTX PRO 6000 + sm_121a Grace Blackwell GB10 DGX Spark)
-# MoE architecture optimization pack:
+# BlackwellXceed (sm_120a Consumer RTX 50xx / RTX PRO 6000 + sm_121a DGX Spark GB10 + sm_100a B200 + sm_103a B300 Ultra)
+# Architecture optimization pack:
 #   - 5th-gen Tensor Core block-scaled NVFP4 (`scale_vec::4X.ue4m3`) & MXFP4 (`scale_vec::2X.ue8m0`)
 #   - Full-rate MXFP8 (`scale_vec::1X.ue8m0`) for VTQ 1.0 & DeepSeek-V4.1 32x32 FP8
-#   - 1-cycle `cvt.rn.f16x2.e2m1x2` & `e4m3x2` grouped MoE decode/SpecTree (Qwen4, Qwen3.8-Flash-Next, Mistral 5, DS4.1)
+#   - Hardware TMA Reduce-Add Split-K epilogue (`cp.reduce.async.bulk...add`, fail-closed on det_mode)
+#   - Datacenter B200 (`sm_100a`) & B300 Ultra (`sm_103a`) `tcgen05`/TMEM GEMM & Attention pack (MoE + Dense)
 target_sources(vxhost PRIVATE "${CMAKE_CURRENT_LIST_DIR}/arch_registry_hook.cpp")
+
+if(TARGET vxcuda AND CX_BLACKWELL_CUDA_ARCHS)
+  # Inherit full CMAKE_CUDA_ARCHITECTURES (not just CX_BLACKWELL_CUDA_ARCHS) so multi-arch builds
+  # (e.g. "70-real;86-real;120a-real") always have compiled cubins for the deterministic Split-K
+  # fallback kcheck kernel on pre-Blackwell GPUs; sm_100a/103a tcgen05 & sm_90+ TMA ops stay guarded.
+  add_library(vxcuda_blackwell_dc STATIC
+    "${CMAKE_CURRENT_LIST_DIR}/bw_tcgen05_sm100.cu"
+  )
+  target_compile_definitions(vxcuda_blackwell_dc PRIVATE VX_HAVE_CUDA=1)
+  target_include_directories(vxcuda_blackwell_dc BEFORE PRIVATE "${CMAKE_SOURCE_DIR}/src/arch")
+  target_include_directories(vxcuda_blackwell_dc PUBLIC "${CMAKE_SOURCE_DIR}/src")
+  target_link_libraries(vxcuda_blackwell_dc PUBLIC vxhost CUDA::cudart_static)
+  target_link_libraries(vxcuda PUBLIC vxcuda_blackwell_dc)
+endif()
 
 if(CX_ENABLE_MOE_MODELS AND TARGET vxcuda AND CX_BLACKWELL_CUDA_ARCHS)
   add_library(vxcuda_blackwell STATIC

@@ -25,9 +25,13 @@
 // MoeStage::Impl (host side): load-time placement, the pinned RAM pool, R4 copies, the CPU lane, the capture-time hooks
 // and the window cog around each step. Included by offload/moe_stage_gpu.cuh (same translation unit as the kernels).
 #include "tier/expert_tier.h"  // S5 expert tier (host side)
+#include "tier/thp_policy.h"   // A1: Linux /proc/buddyinfo THP advice helper (never MADV_NOHUGEPAGE)
 #include "plan/loss_identity.h"  // S1 pure-host canonical identity producer
 #include "plan/vram_budget.h"
 #include "offload/expert_accept.h"  // load-time format check of the run-time paths
+#include "offload/disjoint_peer_cache.h"  // multi-GPU peer VRAM residency dedup
+#include "offload/memcpy_batch.h"   // CUDA 13.0+ cudaMemcpyBatchAsync + CUDA 12.x coalesced fallback
+#include "offload/router_seed.h"    // zero-calibration router-bias / router-norm VRAM seeding
 #include "platform/ram_probe.h"
 #include <cctype>
 #include <cerrno>
@@ -464,15 +468,22 @@ namespace vx::offload {
         windows = std::max(windows, s / NU);
       }
     uniform_prior = pop.empty() || windows <= 0;
-    for (size_t i = 0; i < p_use.size(); ++i)
-      p_use[i] = uniform_prior ? static_cast<double>(NU) / E : std::min(1.0, pop[i] / windows);
+    bool used_router_seed = false;
+    if (uniform_prior && !cfg.reproducible && router_seed_env_on() &&
+        cfg.router_seed_scores.size() == p_use.size()) {
+      p_use = build_zero_cal_prior(cfg.router_seed_scores, NL, E, NU);
+      used_router_seed = true;
+    } else {
+      for (size_t i = 0; i < p_use.size(); ++i)
+        p_use[i] = uniform_prior ? static_cast<double>(NU) / E : std::min(1.0, pop[i] / windows);
+    }
     p_prior = p_use;
     p_short.assign(p_use.size(), 0.0);
     std::vector<size_t> order(p_use.size());
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {  // value per byte = p / link bandwidth
       if (p_use[a] != p_use[b]) return p_use[a] > p_use[b];
-      if (uniform_prior && !cfg.reproducible) {
+      if (uniform_prior && !used_router_seed && !cfg.reproducible) {
         const size_t ea = a % static_cast<size_t>(E), eb = b % static_cast<size_t>(E);
         if (ea != eb) return ea < eb;
       }
@@ -1606,6 +1617,14 @@ namespace vx::offload {
     // device tables
     upload_full_table();
     mk->take_pending_patches();
+    if (cfg.peer_cache && cfg.peer_cache->active() && disjoint_expert_cache_env_on()) {
+      for (int l = 0; l < NL; ++l) {
+        const int gl = cfg.global_layer_begin + l;
+        for (int e = 0; e < E; ++e) {
+          cfg.peer_cache->set_resident(cfg.peer_rank, gl, e, mk->resident(l, e));
+        }
+      }
+    }
     if (!cfg.tier) VX_CK(cudaMemcpy(const_cast<uint64_t*>(D.host_ptr), host_ptr.data(),
                                   host_ptr.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
     D.n_cls = static_cast<int>(cls_bytes.size());
@@ -2101,14 +2120,17 @@ namespace vx::offload {
     if (!placed.empty()) {
       if (!ws_bg_stream) VX_CK(cudaStreamCreateWithFlags(&ws_bg_stream, cudaStreamNonBlocking));
       if (!ws_bg_ev) VX_CK(cudaEventCreateWithFlags(&ws_bg_ev, cudaEventDisableTiming));
+      MemcpyBatch batch;
+      batch.reserve(placed.size());
       for (const Landing& d : placed) {
         const size_t i = static_cast<size_t>(d.layer) * E + d.expert;
         const uint8_t* src = hex[i].blob;
         const size_t b = static_cast<size_t>(L[d.layer].blob);
-        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, b, cudaMemcpyHostToDevice, ws_bg_stream));
+        batch.add(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, b);
         ws_fill_bytes += b;
         wave0_bytes += b;
       }
+      VX_CK(batch.submit(BatchDirection::HostToDevice, ws_bg_stream, device));
       VX_CK(cudaStreamSynchronize(ws_bg_stream));
     }
     upload_full_table();         // the filled Wave-0 lent slots enter the device table before the next window
@@ -2255,18 +2277,24 @@ namespace vx::offload {
       return;
     }
     uint64_t used_b = 0;
+    MemcpyBatch wave_batch;
+    wave_batch.reserve(tickets.size());
     for (const RefillTicket& t : tickets) {
       const size_t i = static_cast<size_t>(t.layer) * E + t.expert;
       const uint8_t* src = (i < hex.size()) ? hex[i].blob : nullptr;
       const uint64_t dst = mk->ptr(t.layer, t.expert);
       const size_t b = static_cast<size_t>(L[t.layer].blob);
-      if (!src || !dst ||
-          cudaMemcpyAsync(reinterpret_cast<void*>(dst), src, b, cudaMemcpyHostToDevice, ws_bg_stream) != cudaSuccess) {
-        (void)cudaGetLastError();
+      if (!src || !dst) {
         rollback();
         return;
       }
+      wave_batch.add(reinterpret_cast<void*>(dst), src, b);
       used_b += b;
+    }
+    if (wave_batch.submit(BatchDirection::HostToDevice, ws_bg_stream, device) != cudaSuccess) {
+      (void)cudaGetLastError();
+      rollback();
+      return;
     }
     if (cudaEventRecord(ws_bg_ev, ws_bg_stream) != cudaSuccess) {
       (void)cudaGetLastError();
@@ -2459,16 +2487,21 @@ namespace vx::offload {
     };
     std::vector<Landing> bounce_landed;
     bounce_landed.reserve(landed.size());
+    MemcpyBatch pool_batch;
+    pool_batch.reserve(landed.size());
     for (const Landing& d : landed) {
       const LayerBind& w = L[d.layer];
       const size_t b = static_cast<size_t>(w.blob);
       const size_t it = static_cast<size_t>(d.layer) * static_cast<size_t>(E) + static_cast<size_t>(d.expert);
       const bool can_dma_pool = pool_pinned_ok && it < hex.size() && hex[it].blob != nullptr;
       if (can_dma_pool) {
-        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), hex[it].blob, b, cudaMemcpyHostToDevice, s));
+        pool_batch.add(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), hex[it].blob, b);
       } else {
         bounce_landed.push_back(d);
       }
+    }
+    if (!pool_batch.empty()) {
+      VX_CK(pool_batch.submit(BatchDirection::HostToDevice, s, device));
     }
     if (!bounce_landed.empty()) {
       const size_t bounce = 64ull << 20;
@@ -2614,8 +2647,13 @@ namespace vx::offload {
             }
           }
         }
-        for (const PackJob& pj : cur_jobs)
-          VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(pj.dst), hb[cur] + pj.offset, pj.bytes, cudaMemcpyHostToDevice, s));
+        {
+          MemcpyBatch flush_batch;
+          flush_batch.reserve(cur_jobs.size());
+          for (const PackJob& pj : cur_jobs)
+            flush_batch.add(reinterpret_cast<void*>(pj.dst), hb[cur] + pj.offset, pj.bytes);
+          VX_CK(flush_batch.submit(BatchDirection::HostToDevice, s, device));
+        }
         VX_CK(cudaEventRecord(ev[cur], s));
         cur ^= 1;
         VX_CK(cudaEventSynchronize(ev[cur]));
@@ -3279,15 +3317,17 @@ namespace vx::offload {
     }
     if (cfg.g2_dma && !cfg.g2_yield) {  // the copy engine: same bytes from the pinned pool (host address) to the same slots
       const bool pool_pinned = pool_reg || pool_host_alloc || !pool_reg_spans.empty() || !pool_fallback_chunks.empty();
+      MemcpyBatch g2_batch;
+      g2_batch.reserve(refill_tickets.size());
       for (size_t i = 0; i < refill_tickets.size(); ++i) {
         const RefillTicket& t = refill_tickets[i];
         const gpu::PullJob& j = refill_host[i];
         const size_t it = static_cast<size_t>(t.layer) * E + t.expert;
         const uint8_t* hsrc = (it < hex.size()) ? hex[it].blob : nullptr;
         if (!pool_pinned || !hsrc) fail("s3: g2 refill source outside the pinned pool");
-        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(j.dst), hsrc, j.bytes,
-                              cudaMemcpyHostToDevice, refill));
+        g2_batch.add(reinterpret_cast<void*>(j.dst), hsrc, j.bytes);
       }
+      VX_CK(g2_batch.submit(BatchDirection::HostToDevice, refill, device));
     } else if (cfg.g2_yield) {  // yields the link to the next window's demand pulls (copies between windows / in pull-free layers)
       const double gy_ns = std::isfinite(cfg.g2_yield_us) ? std::clamp(cfg.g2_yield_us * 1e3, 0.0, 4e9) : 0.0;
       gpu::k_g2_refill_yield<<<1, 256, 0, refill>>>(refill_dev, static_cast<int>(refill_tickets.size()), D.n_pulls,
@@ -3426,6 +3466,8 @@ namespace vx::offload {
         }
       }
     } rollback{this, &b};
+    MemcpyBatch d2h_batch;
+    d2h_batch.reserve(static_cast<size_t>(std::min<int>(cfg.excl_wb, static_cast<int>(cand.size()))));
     for (size_t k = 0; k < cand.size() && static_cast<int>(b.items.size()) < cfg.excl_wb; ++k) {
       if (!worth[k]) continue;
       const size_t i = cand[k];
@@ -3437,12 +3479,13 @@ namespace vx::offload {
       }
       b.items.push_back(i);
       wb_pend[i] = 1;
-      VX_CK(cudaMemcpyAsync(dst, reinterpret_cast<const void*>(mk->ptr(l, e)), static_cast<size_t>(L[l].blob), cudaMemcpyDeviceToHost, wb_st));
+      d2h_batch.add(dst, reinterpret_cast<const void*>(mk->ptr(l, e)), static_cast<size_t>(L[l].blob));
     }
     if (b.items.empty()) {
       rollback.armed = false;
       return;
     }
+    VX_CK(d2h_batch.submit(BatchDirection::DeviceToHost, wb_st, device));
     if (!wb_ev_free.empty()) b.ev = wb_ev_free.back(), wb_ev_free.pop_back();
     else VX_CK(cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming));
     VX_CK(cudaEventRecord(b.ev, wb_st));

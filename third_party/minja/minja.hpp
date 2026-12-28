@@ -3661,6 +3661,77 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("string", simple_function("string", { "value" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return args.at("value").to_str();
   }));
+  // CUDAXceed: Jinja2 `| replace(old, new[, count])` filter (used by official Muse-Glimmer-1.5 chat_template.jinja)
+  globals.set("replace", Value::callable([](const std::shared_ptr<Context> &, ArgumentsValue & args) -> Value {
+      args.expectArgs("replace", {3, 4}, {0, 1});
+      const std::string str = args.args[0].to_str();
+      const std::string before = args.args[1].to_str();
+      const std::string after = args.args[2].to_str();
+      int64_t count = static_cast<int64_t>(str.length() + 1);
+      Value cnt_arg;
+      bool has_cnt = false;
+      if (args.args.size() == 4) {
+        cnt_arg = args.args[3];
+        has_cnt = !cnt_arg.is_null();
+      } else if (args.has_named("count")) {
+        cnt_arg = args.get_named("count");
+        has_cnt = !cnt_arg.is_null();
+      }
+      if (has_cnt) {
+        if (!cnt_arg.is_number_integer()) {
+          throw std::runtime_error("replace count must be an integer: " + cnt_arg.dump());
+        }
+        if (cnt_arg.is_number_unsigned()) {
+          const uint64_t u = cnt_arg.get<uint64_t>();
+          const uint64_t cap = static_cast<uint64_t>(str.length() + 1);
+          count = static_cast<int64_t>(u > cap ? cap : u);
+        } else {
+          count = cnt_arg.get<int64_t>();
+        }
+      }
+      if (count < 0) count = static_cast<int64_t>(str.length() + 1);
+      constexpr size_t kMaxStringBytes = 16u * 1024u * 1024u;
+      if (before.empty()) {
+        const size_t n_ins = std::min<size_t>(static_cast<size_t>(count), str.size() + 1);
+        if (str.size() > kMaxStringBytes ||
+            (after.size() > 0 && n_ins > (kMaxStringBytes - str.size()) / after.size())) {
+          throw std::runtime_error("String replace exceeds maximum allowed size");
+        }
+        std::string out_s;
+        out_s.reserve(str.size() + after.size() * n_ins);
+        size_t rem = n_ins;
+        for (size_t i = 0; i < str.size(); ++i) {
+          if (rem > 0) { out_s += after; --rem; }
+          out_s += str[i];
+        }
+        if (rem > 0) out_s += after;
+        return Value(out_s);
+      }
+      if (str.size() > kMaxStringBytes) {
+        throw std::runtime_error("String replace exceeds maximum allowed size");
+      }
+      std::string out_s;
+      size_t pos = 0;
+      while (count > 0) {
+        const size_t found = str.find(before, pos);
+        if (found == std::string::npos) break;
+        const size_t seg = found - pos;
+        if (seg > kMaxStringBytes - out_s.size() ||
+            after.size() > kMaxStringBytes - out_s.size() - seg) {
+          throw std::runtime_error("String replace exceeds maximum allowed size");
+        }
+        out_s.append(str, pos, seg);
+        out_s.append(after);
+        pos = found + before.size();
+        --count;
+      }
+      const size_t tail = str.size() - pos;
+      if (tail > kMaxStringBytes - out_s.size()) {
+        throw std::runtime_error("String replace exceeds maximum allowed size");
+      }
+      out_s.append(str, pos, tail);
+      return Value(out_s);
+  }));
   globals.set("int", simple_function("int", { "value" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return args.at("value").to_int();
   }));

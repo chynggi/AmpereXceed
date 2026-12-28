@@ -20,6 +20,7 @@
 
 #include "core/ggml_types.h"
 #include "gpu/arch_policy.cuh"
+#include "gpu/device_ctx.cuh"
 #include "kern/kcommon.cuh"
 
 namespace vx::arch::ampere_pf_imma_dense {
@@ -479,6 +480,7 @@ struct SmemQ8HmmaF16 {
 //       with 64 HMMA.16816.F16.F16 (1,024 TC cycles/step!).
 //     - 9-word SMEM load + 0x6400 PRMT+HSUB2+HMUL2 int8->half2 dequant + periodic FP32 fold every K=128.
 // =================================================================================================
+template <bool FAST_F16_ACC>
 __global__ void __launch_bounds__(256, 1) pf_q8_hmma_f16_128x128_sm86_kernel(
     const uint8_t* __restrict__ w, int64_t row_bytes,
     const __half* __restrict__ x_f16, int64_t ldx_f16,
@@ -652,17 +654,16 @@ __global__ void __launch_bounds__(256, 1) pf_q8_hmma_f16_128x128_sm86_kernel(
   __syncthreads();
 
   float facc[2][8][4];
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
   uint32_t hacc[2][8][2];
-#endif
+  if constexpr (!FAST_F16_ACC) { (void)hacc; }
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
       facc[mi][nt][0] = 0.f; facc[mi][nt][1] = 0.f; facc[mi][nt][2] = 0.f; facc[mi][nt][3] = 0.f;
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-      hacc[mi][nt][0] = 0u;  hacc[mi][nt][1] = 0u;
-#endif
+      if constexpr (FAST_F16_ACC) {
+        hacc[mi][nt][0] = 0u;  hacc[mi][nt][1] = 0u;
+      }
     }
   }
 
@@ -700,26 +701,25 @@ __global__ void __launch_bounds__(256, 1) pf_q8_hmma_f16_128x128_sm86_kernel(
         }
         const int nt0 = nt2 * 2;
         const int nt1 = nt0 + 1;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
-        vx::gpu::mma_m16n8k16_f32_f16(facc[0][nt0][0], facc[0][nt0][1], facc[0][nt0][2], facc[0][nt0][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
-        vx::gpu::mma_m16n8k16_f32_f16(facc[0][nt1][0], facc[0][nt1][1], facc[0][nt1][2], facc[0][nt1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
-        vx::gpu::mma_m16n8k16_f32_f16(facc[1][nt0][0], facc[1][nt0][1], facc[1][nt0][2], facc[1][nt0][3], a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
-        vx::gpu::mma_m16n8k16_f32_f16(facc[1][nt1][0], facc[1][nt1][1], facc[1][nt1][2], facc[1][nt1][3], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3]);
-#else
-        mma_m16n8k16_f16_f16(hacc[0][nt0][0], hacc[0][nt0][1], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1], hacc[0][nt0][0], hacc[0][nt0][1]);
-        mma_m16n8k16_f16_f16(hacc[0][nt1][0], hacc[0][nt1][1], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3], hacc[0][nt1][0], hacc[0][nt1][1]);
-        mma_m16n8k16_f16_f16(hacc[1][nt0][0], hacc[1][nt0][1], a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1], hacc[1][nt0][0], hacc[1][nt0][1]);
-        mma_m16n8k16_f16_f16(hacc[1][nt1][0], hacc[1][nt1][1], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3], hacc[1][nt1][0], hacc[1][nt1][1]);
-#endif
+        if constexpr (!FAST_F16_ACC) {
+          vx::gpu::mma_m16n8k16_f32_f16(facc[0][nt0][0], facc[0][nt0][1], facc[0][nt0][2], facc[0][nt0][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+          vx::gpu::mma_m16n8k16_f32_f16(facc[0][nt1][0], facc[0][nt1][1], facc[0][nt1][2], facc[0][nt1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
+          vx::gpu::mma_m16n8k16_f32_f16(facc[1][nt0][0], facc[1][nt0][1], facc[1][nt0][2], facc[1][nt0][3], a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1]);
+          vx::gpu::mma_m16n8k16_f32_f16(facc[1][nt1][0], facc[1][nt1][1], facc[1][nt1][2], facc[1][nt1][3], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3]);
+        } else {
+          mma_m16n8k16_f16_f16(hacc[0][nt0][0], hacc[0][nt0][1], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1], hacc[0][nt0][0], hacc[0][nt0][1]);
+          mma_m16n8k16_f16_f16(hacc[0][nt1][0], hacc[0][nt1][1], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3], hacc[0][nt1][0], hacc[0][nt1][1]);
+          mma_m16n8k16_f16_f16(hacc[1][nt0][0], hacc[1][nt0][1], a1[0], a1[1], a1[2], a1[3], b_cur[0], b_cur[1], hacc[1][nt0][0], hacc[1][nt0][1]);
+          mma_m16n8k16_f16_f16(hacc[1][nt1][0], hacc[1][nt1][1], a1[0], a1[1], a1[2], a1[3], b_cur[2], b_cur[3], hacc[1][nt1][0], hacc[1][nt1][1]);
+        }
         if (nt2 + 1 < 4) {
           b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
         }
       }
     }
 
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-    // 4. Fold FP16 sub-accumulators into FP32 every K=64 step (zero FP16 overflow & minimal rounding drift!)
-    {
+    if constexpr (FAST_F16_ACC) {
+      // 4. Fold FP16 sub-accumulators into FP32 every K=64 step (zero FP16 overflow & minimal rounding drift!)
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
@@ -732,7 +732,6 @@ __global__ void __launch_bounds__(256, 1) pf_q8_hmma_f16_128x128_sm86_kernel(
         }
       }
     }
-#endif
 
     if (has_nxt) {
       vx::gpu::cp_async_wait<0>();
@@ -805,6 +804,7 @@ __global__ void __launch_bounds__(256, 1) pf_q8_hmma_f16_128x128_sm86_kernel(
 //     - 256 threads (8 warps = 4 M-warps x 2 N-warps, each warp 32x32 = 2x4 tiles -> ~90 regs, 0 spills!)
 //     - K_STEP = 32 (1 Q8_0 blk): 100% coalesced cp.async.cg.16B for W & X, 0x6400 dequant, FP32 fold every K=128.
 // =================================================================================================
+template <bool FAST_F16_ACC>
 __global__ void __launch_bounds__(256, 2) pf_q8_hmma_f16_128x64_sm86_kernel(
     const uint8_t* __restrict__ w, int64_t row_bytes,
     const __half* __restrict__ x_f16, int64_t ldx_f16,
@@ -960,17 +960,16 @@ __global__ void __launch_bounds__(256, 2) pf_q8_hmma_f16_128x64_sm86_kernel(
   __syncthreads();
 
   float facc[2][4][4];
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
   uint32_t hacc[2][4][2];
-#endif
+  if constexpr (!FAST_F16_ACC) { (void)hacc; }
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       facc[mi][nt][0] = 0.f; facc[mi][nt][1] = 0.f; facc[mi][nt][2] = 0.f; facc[mi][nt][3] = 0.f;
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-      hacc[mi][nt][0] = 0u;  hacc[mi][nt][1] = 0u;
-#endif
+      if constexpr (FAST_F16_ACC) {
+        hacc[mi][nt][0] = 0u;  hacc[mi][nt][1] = 0u;
+      }
     }
   }
 
@@ -997,42 +996,42 @@ __global__ void __launch_bounds__(256, 2) pf_q8_hmma_f16_128x64_sm86_kernel(
       vx::gpu::ldmatrix_m8n8_x4_b16(b0, &sm.st.x[cur][t0][bc ^ ((t0 >> 1) & 3)]);
       vx::gpu::ldmatrix_m8n8_x4_b16(b1, &sm.st.x[cur][t1][bc ^ ((t1 >> 1) & 3)]);
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][0][0], facc[0][0][1], facc[0][0][2], facc[0][0][3], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][1][0], facc[0][1][1], facc[0][1][2], facc[0][1][3], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][2][0], facc[0][2][1], facc[0][2][2], facc[0][2][3], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][3][0], facc[0][3][1], facc[0][3][2], facc[0][3][3], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][0][0], facc[1][0][1], facc[1][0][2], facc[1][0][3], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][1][0], facc[1][1][1], facc[1][1][2], facc[1][1][3], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][2][0], facc[1][2][1], facc[1][2][2], facc[1][2][3], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][3][0], facc[1][3][1], facc[1][3][2], facc[1][3][3], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3]);
-#else
-      mma_m16n8k16_f16_f16(hacc[0][0][0], hacc[0][0][1], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1], hacc[0][0][0], hacc[0][0][1]);
-      mma_m16n8k16_f16_f16(hacc[0][1][0], hacc[0][1][1], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3], hacc[0][1][0], hacc[0][1][1]);
-      mma_m16n8k16_f16_f16(hacc[0][2][0], hacc[0][2][1], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1], hacc[0][2][0], hacc[0][2][1]);
-      mma_m16n8k16_f16_f16(hacc[0][3][0], hacc[0][3][1], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3], hacc[0][3][0], hacc[0][3][1]);
-      mma_m16n8k16_f16_f16(hacc[1][0][0], hacc[1][0][1], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1], hacc[1][0][0], hacc[1][0][1]);
-      mma_m16n8k16_f16_f16(hacc[1][1][0], hacc[1][1][1], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3], hacc[1][1][0], hacc[1][1][1]);
-      mma_m16n8k16_f16_f16(hacc[1][2][0], hacc[1][2][1], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1], hacc[1][2][0], hacc[1][2][1]);
-      mma_m16n8k16_f16_f16(hacc[1][3][0], hacc[1][3][1], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3], hacc[1][3][0], hacc[1][3][1]);
-#endif
+      if constexpr (!FAST_F16_ACC) {
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][0][0], facc[0][0][1], facc[0][0][2], facc[0][0][3], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][1][0], facc[0][1][1], facc[0][1][2], facc[0][1][3], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][2][0], facc[0][2][1], facc[0][2][2], facc[0][2][3], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][3][0], facc[0][3][1], facc[0][3][2], facc[0][3][3], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][0][0], facc[1][0][1], facc[1][0][2], facc[1][0][3], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][1][0], facc[1][1][1], facc[1][1][2], facc[1][1][3], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][2][0], facc[1][2][1], facc[1][2][2], facc[1][2][3], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][3][0], facc[1][3][1], facc[1][3][2], facc[1][3][3], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3]);
+      } else {
+        mma_m16n8k16_f16_f16(hacc[0][0][0], hacc[0][0][1], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1], hacc[0][0][0], hacc[0][0][1]);
+        mma_m16n8k16_f16_f16(hacc[0][1][0], hacc[0][1][1], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3], hacc[0][1][0], hacc[0][1][1]);
+        mma_m16n8k16_f16_f16(hacc[0][2][0], hacc[0][2][1], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1], hacc[0][2][0], hacc[0][2][1]);
+        mma_m16n8k16_f16_f16(hacc[0][3][0], hacc[0][3][1], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3], hacc[0][3][0], hacc[0][3][1]);
+        mma_m16n8k16_f16_f16(hacc[1][0][0], hacc[1][0][1], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1], hacc[1][0][0], hacc[1][0][1]);
+        mma_m16n8k16_f16_f16(hacc[1][1][0], hacc[1][1][1], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3], hacc[1][1][0], hacc[1][1][1]);
+        mma_m16n8k16_f16_f16(hacc[1][2][0], hacc[1][2][1], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1], hacc[1][2][0], hacc[1][2][1]);
+        mma_m16n8k16_f16_f16(hacc[1][3][0], hacc[1][3][1], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3], hacc[1][3][0], hacc[1][3][1]);
+      }
     }
 
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-    if (((b & 1) == 1) || !has_nxt) {
+    if constexpr (FAST_F16_ACC) {
+      if (((b & 1) == 1) || !has_nxt) {
 #pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][0]));
-          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][1]));
-          facc[mi][nt][0] += f0.x; facc[mi][nt][1] += f0.y;
-          facc[mi][nt][2] += f1.x; facc[mi][nt][3] += f1.y;
-          hacc[mi][nt][0] = 0u;    hacc[mi][nt][1] = 0u;
+          for (int nt = 0; nt < 4; ++nt) {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][0]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][1]));
+            facc[mi][nt][0] += f0.x; facc[mi][nt][1] += f0.y;
+            facc[mi][nt][2] += f1.x; facc[mi][nt][3] += f1.y;
+            hacc[mi][nt][0] = 0u;    hacc[mi][nt][1] = 0u;
+          }
         }
       }
     }
-#endif
 
     if (has_nxt) {
       vx::gpu::cp_async_wait<0>();
@@ -1111,6 +1110,7 @@ struct SmemHcDnHmma {
 // 2A. HC Q8S Down (Split-Q8_0, 272B superblocks) -> 64x128 FP16-Acc HMMA (2 CTAs/SM, 0 quant_x!)
 //     - Eliminates 30x residual-stream INT8 quantization error + skips quant_x on 4096x8192 ext_f16!
 // =================================================================================================
+template <bool FAST_F16_ACC>
 __global__ void __launch_bounds__(256, 2) pf_hc_q8s_down_hmma_f16_sm86_kernel(
     const uint8_t* __restrict__ w, int64_t row_bytes,
     const __half* __restrict__ x_f16, int64_t ldx_f16,
@@ -1210,15 +1210,14 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_down_hmma_f16_sm86_kernel(
   __syncthreads();
 
   float facc[8][4];
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
   uint32_t hacc[8][2];
-#endif
+  if constexpr (!FAST_F16_ACC) { (void)hacc; }
 #pragma unroll
   for (int nt = 0; nt < 8; ++nt) {
     facc[nt][0] = 0.f; facc[nt][1] = 0.f; facc[nt][2] = 0.f; facc[nt][3] = 0.f;
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-    hacc[nt][0] = 0u;  hacc[nt][1] = 0u;
-#endif
+    if constexpr (FAST_F16_ACC) {
+      hacc[nt][0] = 0u;  hacc[nt][1] = 0u;
+    }
   }
 
   for (int b64 = 0; b64 < nb64; ++b64) {
@@ -1249,21 +1248,20 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_down_hmma_f16_sm86_kernel(
         }
         const int nt0 = nt2 * 2;
         const int nt1 = nt0 + 1;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
-        vx::gpu::mma_m16n8k16_f32_f16(facc[nt0][0], facc[nt0][1], facc[nt0][2], facc[nt0][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
-        vx::gpu::mma_m16n8k16_f32_f16(facc[nt1][0], facc[nt1][1], facc[nt1][2], facc[nt1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
-#else
-        mma_m16n8k16_f16_f16(hacc[nt0][0], hacc[nt0][1], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1], hacc[nt0][0], hacc[nt0][1]);
-        mma_m16n8k16_f16_f16(hacc[nt1][0], hacc[nt1][1], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3], hacc[nt1][0], hacc[nt1][1]);
-#endif
+        if constexpr (!FAST_F16_ACC) {
+          vx::gpu::mma_m16n8k16_f32_f16(facc[nt0][0], facc[nt0][1], facc[nt0][2], facc[nt0][3], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1]);
+          vx::gpu::mma_m16n8k16_f32_f16(facc[nt1][0], facc[nt1][1], facc[nt1][2], facc[nt1][3], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3]);
+        } else {
+          mma_m16n8k16_f16_f16(hacc[nt0][0], hacc[nt0][1], a0[0], a0[1], a0[2], a0[3], b_cur[0], b_cur[1], hacc[nt0][0], hacc[nt0][1]);
+          mma_m16n8k16_f16_f16(hacc[nt1][0], hacc[nt1][1], a0[0], a0[1], a0[2], a0[3], b_cur[2], b_cur[3], hacc[nt1][0], hacc[nt1][1]);
+        }
         if (nt2 + 1 < 4) {
           b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
         }
       }
     }
 
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-    {
+    if constexpr (FAST_F16_ACC) {
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[nt][0]));
@@ -1273,7 +1271,6 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_down_hmma_f16_sm86_kernel(
         hacc[nt][0] = 0u;    hacc[nt][1] = 0u;
       }
     }
-#endif
 
     if (has_nxt) {
       vx::gpu::cp_async_wait<0>();
@@ -1336,7 +1333,7 @@ __global__ void __launch_bounds__(256, 2) pf_hc_q8s_down_hmma_f16_sm86_kernel(
 // 2B. HC Q8S Up (Split-Q8_0, K <= 320, K % 64 == 0) -> 128x64 FP16-Acc HMMA (26.5 KiB -> 3 CTAs/SM!)
 //     - Eliminates 46x residual-stream INT8 quantization error (4.44e-3 -> ~9e-5)!
 // =================================================================================================
-template <bool OUT_F16>
+template <bool OUT_F16, bool FAST_F16_ACC>
 __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_hmma_f16_sm86_kernel(
     const uint8_t* __restrict__ w, int64_t row_bytes,
     const __half* __restrict__ x_f16, int64_t ldx_f16,
@@ -1455,17 +1452,16 @@ __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_hmma_f16_sm86_kernel(
   __syncthreads();
 
   float facc[2][4][4];
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
   uint32_t hacc[2][4][2];
-#endif
+  if constexpr (!FAST_F16_ACC) { (void)hacc; }
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       facc[mi][nt][0] = 0.f; facc[mi][nt][1] = 0.f; facc[mi][nt][2] = 0.f; facc[mi][nt][3] = 0.f;
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-      hacc[mi][nt][0] = 0u;  hacc[mi][nt][1] = 0u;
-#endif
+      if constexpr (FAST_F16_ACC) {
+        hacc[mi][nt][0] = 0u;  hacc[mi][nt][1] = 0u;
+      }
     }
   }
 
@@ -1492,42 +1488,42 @@ __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_hmma_f16_sm86_kernel(
       vx::gpu::ldmatrix_m8n8_x4_b16(b0, &sm.st.x[cur][t0][bc ^ ((t0 >> 1) & 3)]);
       vx::gpu::ldmatrix_m8n8_x4_b16(b1, &sm.st.x[cur][t1][bc ^ ((t1 >> 1) & 3)]);
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][0][0], facc[0][0][1], facc[0][0][2], facc[0][0][3], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][1][0], facc[0][1][1], facc[0][1][2], facc[0][1][3], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][2][0], facc[0][2][1], facc[0][2][2], facc[0][2][3], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][3][0], facc[0][3][1], facc[0][3][2], facc[0][3][3], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][0][0], facc[1][0][1], facc[1][0][2], facc[1][0][3], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][1][0], facc[1][1][1], facc[1][1][2], facc[1][1][3], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][2][0], facc[1][2][1], facc[1][2][2], facc[1][2][3], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][3][0], facc[1][3][1], facc[1][3][2], facc[1][3][3], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3]);
-#else
-      mma_m16n8k16_f16_f16(hacc[0][0][0], hacc[0][0][1], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1], hacc[0][0][0], hacc[0][0][1]);
-      mma_m16n8k16_f16_f16(hacc[0][1][0], hacc[0][1][1], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3], hacc[0][1][0], hacc[0][1][1]);
-      mma_m16n8k16_f16_f16(hacc[0][2][0], hacc[0][2][1], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1], hacc[0][2][0], hacc[0][2][1]);
-      mma_m16n8k16_f16_f16(hacc[0][3][0], hacc[0][3][1], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3], hacc[0][3][0], hacc[0][3][1]);
-      mma_m16n8k16_f16_f16(hacc[1][0][0], hacc[1][0][1], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1], hacc[1][0][0], hacc[1][0][1]);
-      mma_m16n8k16_f16_f16(hacc[1][1][0], hacc[1][1][1], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3], hacc[1][1][0], hacc[1][1][1]);
-      mma_m16n8k16_f16_f16(hacc[1][2][0], hacc[1][2][1], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1], hacc[1][2][0], hacc[1][2][1]);
-      mma_m16n8k16_f16_f16(hacc[1][3][0], hacc[1][3][1], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3], hacc[1][3][0], hacc[1][3][1]);
-#endif
+      if constexpr (!FAST_F16_ACC) {
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][0][0], facc[0][0][1], facc[0][0][2], facc[0][0][3], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][1][0], facc[0][1][1], facc[0][1][2], facc[0][1][3], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][2][0], facc[0][2][1], facc[0][2][2], facc[0][2][3], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][3][0], facc[0][3][1], facc[0][3][2], facc[0][3][3], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][0][0], facc[1][0][1], facc[1][0][2], facc[1][0][3], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][1][0], facc[1][1][1], facc[1][1][2], facc[1][1][3], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][2][0], facc[1][2][1], facc[1][2][2], facc[1][2][3], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][3][0], facc[1][3][1], facc[1][3][2], facc[1][3][3], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3]);
+      } else {
+        mma_m16n8k16_f16_f16(hacc[0][0][0], hacc[0][0][1], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1], hacc[0][0][0], hacc[0][0][1]);
+        mma_m16n8k16_f16_f16(hacc[0][1][0], hacc[0][1][1], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3], hacc[0][1][0], hacc[0][1][1]);
+        mma_m16n8k16_f16_f16(hacc[0][2][0], hacc[0][2][1], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1], hacc[0][2][0], hacc[0][2][1]);
+        mma_m16n8k16_f16_f16(hacc[0][3][0], hacc[0][3][1], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3], hacc[0][3][0], hacc[0][3][1]);
+        mma_m16n8k16_f16_f16(hacc[1][0][0], hacc[1][0][1], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1], hacc[1][0][0], hacc[1][0][1]);
+        mma_m16n8k16_f16_f16(hacc[1][1][0], hacc[1][1][1], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3], hacc[1][1][0], hacc[1][1][1]);
+        mma_m16n8k16_f16_f16(hacc[1][2][0], hacc[1][2][1], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1], hacc[1][2][0], hacc[1][2][1]);
+        mma_m16n8k16_f16_f16(hacc[1][3][0], hacc[1][3][1], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3], hacc[1][3][0], hacc[1][3][1]);
+      }
     }
 
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-    if (((b & 1) == 1) || !has_nxt) {
+    if constexpr (FAST_F16_ACC) {
+      if (((b & 1) == 1) || !has_nxt) {
 #pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][0]));
-          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][1]));
-          facc[mi][nt][0] += f0.x; facc[mi][nt][1] += f0.y;
-          facc[mi][nt][2] += f1.x; facc[mi][nt][3] += f1.y;
-          hacc[mi][nt][0] = 0u;    hacc[mi][nt][1] = 0u;
+          for (int nt = 0; nt < 4; ++nt) {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][0]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][1]));
+            facc[mi][nt][0] += f0.x; facc[mi][nt][1] += f0.y;
+            facc[mi][nt][2] += f1.x; facc[mi][nt][3] += f1.y;
+            hacc[mi][nt][0] = 0u;    hacc[mi][nt][1] = 0u;
+          }
         }
       }
     }
-#endif
 
     if (has_nxt) {
       vx::gpu::cp_async_wait<0>();
@@ -2202,7 +2198,7 @@ __global__ void __launch_bounds__(256, 4) pf_bf16_f16_smallm_kernel(
   }
 }
 
-template <bool IS_BF16, bool SRC_F16, bool ALIGNED_X>
+template <bool IS_BF16, bool SRC_F16, bool ALIGNED_X, bool FAST_F16_ACC = false>
 __global__ void __launch_bounds__(128, 3) pf_bf16_f16_tc_64x64_sm86_kernel(
     const uint8_t* __restrict__ w, int64_t row_bytes,
     const void* __restrict__ raw_x, int64_t raw_ldx,
@@ -2322,6 +2318,14 @@ __global__ void __launch_bounds__(128, 3) pf_bf16_f16_tc_64x64_sm86_kernel(
     }
     __syncthreads();
 
+    uint32_t hsub[8][2];
+    if constexpr (!IS_BF16 && FAST_F16_ACC) {
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) { hsub[nt][0] = 0u; hsub[nt][1] = 0u; }
+    } else {
+      (void)hsub;
+    }
+
 #pragma unroll
     for (int s16 = 0; s16 < 2; ++s16) {
       uint32_t a_reg[4];
@@ -2346,6 +2350,9 @@ __global__ void __launch_bounds__(128, 3) pf_bf16_f16_tc_64x64_sm86_kernel(
                                          a_reg[0], a_reg[1], a_reg[2], a_reg[3], b_cur[0], b_cur[1]);
           vx::gpu::mma_m16n8k16_f32_bf16(acc[nt1][0], acc[nt1][1], acc[nt1][2], acc[nt1][3],
                                          a_reg[0], a_reg[1], a_reg[2], a_reg[3], b_cur[2], b_cur[3]);
+        } else if constexpr (FAST_F16_ACC) {
+          mma_m16n8k16_f16_f16(hsub[nt0][0], hsub[nt0][1], a_reg[0], a_reg[1], a_reg[2], a_reg[3], b_cur[0], b_cur[1], hsub[nt0][0], hsub[nt0][1]);
+          mma_m16n8k16_f16_f16(hsub[nt1][0], hsub[nt1][1], a_reg[0], a_reg[1], a_reg[2], a_reg[3], b_cur[2], b_cur[3], hsub[nt1][0], hsub[nt1][1]);
         } else {
           vx::gpu::mma_m16n8k16_f32_f16(acc[nt0][0], acc[nt0][1], acc[nt0][2], acc[nt0][3],
                                         a_reg[0], a_reg[1], a_reg[2], a_reg[3], b_cur[0], b_cur[1]);
@@ -2355,6 +2362,15 @@ __global__ void __launch_bounds__(128, 3) pf_bf16_f16_tc_64x64_sm86_kernel(
         if (nt2 + 1 < 4) {
           b_cur[0] = b_nxt[0]; b_cur[1] = b_nxt[1]; b_cur[2] = b_nxt[2]; b_cur[3] = b_nxt[3];
         }
+      }
+    }
+    if constexpr (!IS_BF16 && FAST_F16_ACC) {
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hsub[nt][0]));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hsub[nt][1]));
+        acc[nt][0] += f0.x; acc[nt][1] += f0.y;
+        acc[nt][2] += f1.x; acc[nt][3] += f1.y;
       }
     }
     __syncthreads();
@@ -3719,6 +3735,7 @@ __global__ void __launch_bounds__(64 + CW * 32, CW == 8 ? 1 : 2) pf_q8_imma_ws_s
 //       loading X (t320) 1x instead of 4x, applying sigmoid(mw) * normed_f16 in SMEM epilogue, and
 //       writing mixed directly -> eliminates 67 MB mw_f16 write + 67 MB read (10.88 GB/pass!) + 81 launches!
 // =================================================================================================
+template <bool FAST_F16_ACC>
 __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_mix_f16_sm86_kernel(
     const uint8_t* __restrict__ w, int64_t row_bytes,
     const __half* __restrict__ x_f16, int64_t ldx_f16,
@@ -3834,17 +3851,16 @@ __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_mix_f16_sm86_kernel(
   __syncthreads();
 
   float facc[2][4][4];
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
   uint32_t hacc[2][4][2];
-#endif
+  if constexpr (!FAST_F16_ACC) { (void)hacc; }
 #pragma unroll
   for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       facc[mi][nt][0] = 0.f; facc[mi][nt][1] = 0.f; facc[mi][nt][2] = 0.f; facc[mi][nt][3] = 0.f;
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-      hacc[mi][nt][0] = 0u;  hacc[mi][nt][1] = 0u;
-#endif
+      if constexpr (FAST_F16_ACC) {
+        hacc[mi][nt][0] = 0u;  hacc[mi][nt][1] = 0u;
+      }
     }
   }
 
@@ -3871,44 +3887,44 @@ __global__ void __launch_bounds__(256, 3) pf_hc_q8s_up_mix_f16_sm86_kernel(
       vx::gpu::ldmatrix_m8n8_x4_b16(b0, &sm.st.x[cur][t0][bc ^ ((t0 >> 1) & 3)]);
       vx::gpu::ldmatrix_m8n8_x4_b16(b1, &sm.st.x[cur][t1][bc ^ ((t1 >> 1) & 3)]);
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000)
-      // Full-rate FP32-accumulate HMMA on datacenter sm_80/sm_90/sm_100 (A100/CMP 170HX/H100/B200):
-      // zero FP16-acc precision loss at 100% Tensor Core throughput!
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][0][0], facc[0][0][1], facc[0][0][2], facc[0][0][3], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][1][0], facc[0][1][1], facc[0][1][2], facc[0][1][3], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][2][0], facc[0][2][1], facc[0][2][2], facc[0][2][3], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[0][3][0], facc[0][3][1], facc[0][3][2], facc[0][3][3], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][0][0], facc[1][0][1], facc[1][0][2], facc[1][0][3], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][1][0], facc[1][1][1], facc[1][1][2], facc[1][1][3], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][2][0], facc[1][2][1], facc[1][2][2], facc[1][2][3], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1]);
-      vx::gpu::mma_m16n8k16_f32_f16(facc[1][3][0], facc[1][3][1], facc[1][3][2], facc[1][3][3], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3]);
-#else
-      mma_m16n8k16_f16_f16(hacc[0][0][0], hacc[0][0][1], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1], hacc[0][0][0], hacc[0][0][1]);
-      mma_m16n8k16_f16_f16(hacc[0][1][0], hacc[0][1][1], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3], hacc[0][1][0], hacc[0][1][1]);
-      mma_m16n8k16_f16_f16(hacc[0][2][0], hacc[0][2][1], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1], hacc[0][2][0], hacc[0][2][1]);
-      mma_m16n8k16_f16_f16(hacc[0][3][0], hacc[0][3][1], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3], hacc[0][3][0], hacc[0][3][1]);
-      mma_m16n8k16_f16_f16(hacc[1][0][0], hacc[1][0][1], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1], hacc[1][0][0], hacc[1][0][1]);
-      mma_m16n8k16_f16_f16(hacc[1][1][0], hacc[1][1][1], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3], hacc[1][1][0], hacc[1][1][1]);
-      mma_m16n8k16_f16_f16(hacc[1][2][0], hacc[1][2][1], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1], hacc[1][2][0], hacc[1][2][1]);
-      mma_m16n8k16_f16_f16(hacc[1][3][0], hacc[1][3][1], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3], hacc[1][3][0], hacc[1][3][1]);
-#endif
+      if constexpr (!FAST_F16_ACC) {
+        // Full-rate FP32-accumulate HMMA on datacenter/workstation GPUs (`acc_f32_halved == false`):
+        // zero FP16-acc precision loss at 100% Tensor Core throughput!
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][0][0], facc[0][0][1], facc[0][0][2], facc[0][0][3], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][1][0], facc[0][1][1], facc[0][1][2], facc[0][1][3], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][2][0], facc[0][2][1], facc[0][2][2], facc[0][2][3], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[0][3][0], facc[0][3][1], facc[0][3][2], facc[0][3][3], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][0][0], facc[1][0][1], facc[1][0][2], facc[1][0][3], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][1][0], facc[1][1][1], facc[1][1][2], facc[1][1][3], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][2][0], facc[1][2][1], facc[1][2][2], facc[1][2][3], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1]);
+        vx::gpu::mma_m16n8k16_f32_f16(facc[1][3][0], facc[1][3][1], facc[1][3][2], facc[1][3][3], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3]);
+      } else {
+        mma_m16n8k16_f16_f16(hacc[0][0][0], hacc[0][0][1], a0[0], a0[1], a0[2], a0[3], b0[0], b0[1], hacc[0][0][0], hacc[0][0][1]);
+        mma_m16n8k16_f16_f16(hacc[0][1][0], hacc[0][1][1], a0[0], a0[1], a0[2], a0[3], b0[2], b0[3], hacc[0][1][0], hacc[0][1][1]);
+        mma_m16n8k16_f16_f16(hacc[0][2][0], hacc[0][2][1], a0[0], a0[1], a0[2], a0[3], b1[0], b1[1], hacc[0][2][0], hacc[0][2][1]);
+        mma_m16n8k16_f16_f16(hacc[0][3][0], hacc[0][3][1], a0[0], a0[1], a0[2], a0[3], b1[2], b1[3], hacc[0][3][0], hacc[0][3][1]);
+        mma_m16n8k16_f16_f16(hacc[1][0][0], hacc[1][0][1], a1[0], a1[1], a1[2], a1[3], b0[0], b0[1], hacc[1][0][0], hacc[1][0][1]);
+        mma_m16n8k16_f16_f16(hacc[1][1][0], hacc[1][1][1], a1[0], a1[1], a1[2], a1[3], b0[2], b0[3], hacc[1][1][0], hacc[1][1][1]);
+        mma_m16n8k16_f16_f16(hacc[1][2][0], hacc[1][2][1], a1[0], a1[1], a1[2], a1[3], b1[0], b1[1], hacc[1][2][0], hacc[1][2][1]);
+        mma_m16n8k16_f16_f16(hacc[1][3][0], hacc[1][3][1], a1[0], a1[1], a1[2], a1[3], b1[2], b1[3], hacc[1][3][0], hacc[1][3][1]);
+      }
     }
 
-#if !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000))
-    if (((b & 1) == 1) || !has_nxt) {
+    if constexpr (FAST_F16_ACC) {
+      if (((b & 1) == 1) || !has_nxt) {
 #pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][0]));
-          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][1]));
-          facc[mi][nt][0] += f0.x; facc[mi][nt][1] += f0.y;
-          facc[mi][nt][2] += f1.x; facc[mi][nt][3] += f1.y;
-          hacc[mi][nt][0] = 0u;    hacc[mi][nt][1] = 0u;
+          for (int nt = 0; nt < 4; ++nt) {
+            const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][0]));
+            const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hacc[mi][nt][1]));
+            facc[mi][nt][0] += f0.x; facc[mi][nt][1] += f0.y;
+            facc[mi][nt][2] += f1.x; facc[mi][nt][3] += f1.y;
+            hacc[mi][nt][0] = 0u;    hacc[mi][nt][1] = 0u;
+          }
         }
       }
     }
-#endif
 
     if (has_nxt) {
       vx::gpu::cp_async_wait<0>();
@@ -4540,7 +4556,7 @@ bool try_launch_q8_fwht_b128_imma_locked(DevState& D, const vx::kern::PfGemmArgs
 }
 
 template <bool IS_BF16>
-bool try_launch_bf16_f16(const vx::kern::PfGemmArgs& a, cudaStream_t s, DevState& D) {
+bool try_launch_bf16_f16(const vx::kern::PfGemmArgs& a, cudaStream_t s, DevState& D, bool fast_f16_acc) {
   const uint8_t* w_base = reinterpret_cast<const uint8_t*>(a.w) + a.w_off;
   if ((reinterpret_cast<uintptr_t>(w_base) & 15u) != 0 || (a.row_bytes & 15) != 0) return false;
   if (a.row_bytes < static_cast<int64_t>(a.K) * 2) return false;
@@ -4577,17 +4593,21 @@ bool try_launch_bf16_f16(const vx::kern::PfGemmArgs& a, cudaStream_t s, DevState
     }
   } else {
     const dim3 grid(static_cast<unsigned>((a.M + 63) / 64), static_cast<unsigned>((a.n_tok + 63) / 64));
-    if (use_f16_x) {
-      if (aligned_x)
-        pf_bf16_f16_tc_64x64_sm86_kernel<IS_BF16, true, true><<<grid, 128, 0, s>>>(w_base, a.row_bytes, x_ptr, x_ldx, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
-      else
-        pf_bf16_f16_tc_64x64_sm86_kernel<IS_BF16, true, false><<<grid, 128, 0, s>>>(w_base, a.row_bytes, x_ptr, x_ldx, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
-    } else {
-      if (aligned_x)
-        pf_bf16_f16_tc_64x64_sm86_kernel<IS_BF16, false, true><<<grid, 128, 0, s>>>(w_base, a.row_bytes, x_ptr, x_ldx, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
-      else
-        pf_bf16_f16_tc_64x64_sm86_kernel<IS_BF16, false, false><<<grid, 128, 0, s>>>(w_base, a.row_bytes, x_ptr, x_ldx, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
-    }
+    auto launch_tc = [&]<bool FAST_F16>() {
+      if (use_f16_x) {
+        if (aligned_x)
+          pf_bf16_f16_tc_64x64_sm86_kernel<IS_BF16, true, true, FAST_F16><<<grid, 128, 0, s>>>(w_base, a.row_bytes, x_ptr, x_ldx, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        else
+          pf_bf16_f16_tc_64x64_sm86_kernel<IS_BF16, true, false, FAST_F16><<<grid, 128, 0, s>>>(w_base, a.row_bytes, x_ptr, x_ldx, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+      } else {
+        if (aligned_x)
+          pf_bf16_f16_tc_64x64_sm86_kernel<IS_BF16, false, true, FAST_F16><<<grid, 128, 0, s>>>(w_base, a.row_bytes, x_ptr, x_ldx, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        else
+          pf_bf16_f16_tc_64x64_sm86_kernel<IS_BF16, false, false, FAST_F16><<<grid, 128, 0, s>>>(w_base, a.row_bytes, x_ptr, x_ldx, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+      }
+    };
+    if (!IS_BF16 && fast_f16_acc) launch_tc.template operator()<true>();
+    else                          launch_tc.template operator()<false>();
   }
   clear_if_aliased_locked(D, a.y);
   return true;
@@ -4699,11 +4719,16 @@ void ensure_smem_carveout(int dev) {
   if (s_done[dev].exchange(true, std::memory_order_relaxed)) return;
   const void* fns[] = {
       reinterpret_cast<const void*>(&pf_q8_imma_128x64_sm86_kernel),
-      reinterpret_cast<const void*>(&pf_q8_hmma_f16_128x128_sm86_kernel),
-      reinterpret_cast<const void*>(&pf_q8_hmma_f16_128x64_sm86_kernel),
-      reinterpret_cast<const void*>(&pf_hc_q8s_down_hmma_f16_sm86_kernel),
-      reinterpret_cast<const void*>(&pf_hc_q8s_up_hmma_f16_sm86_kernel<false>),
-      reinterpret_cast<const void*>(&pf_hc_q8s_up_hmma_f16_sm86_kernel<true>),
+      reinterpret_cast<const void*>(&pf_q8_hmma_f16_128x128_sm86_kernel<false>),
+      reinterpret_cast<const void*>(&pf_q8_hmma_f16_128x128_sm86_kernel<true>),
+      reinterpret_cast<const void*>(&pf_q8_hmma_f16_128x64_sm86_kernel<false>),
+      reinterpret_cast<const void*>(&pf_q8_hmma_f16_128x64_sm86_kernel<true>),
+      reinterpret_cast<const void*>(&pf_hc_q8s_down_hmma_f16_sm86_kernel<false>),
+      reinterpret_cast<const void*>(&pf_hc_q8s_down_hmma_f16_sm86_kernel<true>),
+      reinterpret_cast<const void*>(&pf_hc_q8s_up_hmma_f16_sm86_kernel<false, false>),
+      reinterpret_cast<const void*>(&pf_hc_q8s_up_hmma_f16_sm86_kernel<false, true>),
+      reinterpret_cast<const void*>(&pf_hc_q8s_up_hmma_f16_sm86_kernel<true, false>),
+      reinterpret_cast<const void*>(&pf_hc_q8s_up_hmma_f16_sm86_kernel<true, true>),
       reinterpret_cast<const void*>(&pf_hc_q8s_down_imma_sm86_kernel),
       reinterpret_cast<const void*>(&pf_hc_q8s_up_imma_sm86_kernel<false>),
       reinterpret_cast<const void*>(&pf_hc_q8s_up_imma_sm86_kernel<true>),
@@ -4727,16 +4752,23 @@ void ensure_smem_carveout(int dev) {
       reinterpret_cast<const void*>(&pf_i8_ws_b128_sm86_kernel<64, 64, 4>),
       reinterpret_cast<const void*>(&pf_q8_imma_ws_sm86_kernel<128, 128, 8>),
       reinterpret_cast<const void*>(&pf_q8_imma_ws_sm86_kernel<64, 64, 4>),
-      reinterpret_cast<const void*>(&pf_hc_q8s_up_mix_f16_sm86_kernel),
+      reinterpret_cast<const void*>(&pf_hc_q8s_up_mix_f16_sm86_kernel<false>),
+      reinterpret_cast<const void*>(&pf_hc_q8s_up_mix_f16_sm86_kernel<true>),
   };
   for (const void* fn : fns) {
     (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     (void)cudaGetLastError();
   }
-  (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(&pf_q8_hmma_f16_128x128_sm86_kernel),
+  (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(&pf_q8_hmma_f16_128x128_sm86_kernel<false>),
                              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(SmemQ8HmmaF16)));
   (void)cudaGetLastError();
-  (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(&pf_hc_q8s_down_hmma_f16_sm86_kernel),
+  (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(&pf_q8_hmma_f16_128x128_sm86_kernel<true>),
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(SmemQ8HmmaF16)));
+  (void)cudaGetLastError();
+  (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(&pf_hc_q8s_down_hmma_f16_sm86_kernel<false>),
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(SmemHcDnHmma)));
+  (void)cudaGetLastError();
+  (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(&pf_hc_q8s_down_hmma_f16_sm86_kernel<true>),
                              cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(SmemHcDnHmma)));
   (void)cudaGetLastError();
   (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(&pf_i8_ws_128x128_sm86_kernel),
@@ -4841,16 +4873,7 @@ void register_ext_f16(int dev, const float* raw_x, const __half* ext_f16, int64_
 
 __half* acquire_x_f16(int dev, const float* raw_x, int64_t raw_ldx, int n_tok, int K, cudaStream_t s) {
   if (dev < 0 || dev >= 64 || !raw_x || n_tok <= 0 || K <= 0 || raw_ldx != K || (K & 7) != 0) return nullptr;
-  static std::atomic<int> s_dev_cc[64]{};
-  int cc = s_dev_cc[dev].load(std::memory_order_relaxed);
-  if (cc == 0) {
-    int maj = 8, min = 0;
-    (void)cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-    (void)cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
-    cc = maj * 10 + min;
-    s_dev_cc[dev].store(cc, std::memory_order_relaxed);
-  }
-  const bool pref_f16_acc = vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
+  const bool pref_f16_acc = vx::gpu::query_device_exec_info(dev, s).acc_f32_halved;
   const int qm = env_q8_kernel_mode(pref_f16_acc);
   // INT8 / FWHT-IMMA modes use D.ext_base for INT8 X + W when n_tok >= 256; short prompts fall through to HMMA FP16.
   if (qm != 1 && (qm != 4 || n_tok >= 256)) return nullptr;
@@ -4957,18 +4980,21 @@ bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t
   if (!is_active(dev, cc, cublas_available)) return false;
 
   auto& D = dev_state(dev);
-  const bool pref_f16_acc = vx::gpu::arch_traits_for(cc * 10).prefer_imma_over_hmma_f32;
+  const bool pref_f16_acc = vx::gpu::query_device_exec_info(dev, s).acc_f32_halved;
   if (type == static_cast<uint32_t>(vx::GgmlType::BF16)) {
-    // On full-rate FP32-acc GPUs (sm_80/90/100) with cuBLAS present, let cuBLAS handle large BF16 GEMMs;
+    // On full-rate FP32-acc GPUs (`acc_f32_halved == false`) with cuBLAS present, let cuBLAS handle large BF16 GEMMs;
     // keep native kernel for small-M (router/shg/alpha/beta) and cuBLAS-less environments (e.g. CMP 170HX / Windows).
     if (!pref_f16_acc && cublas_available && a.M >= 256 && a.n_tok >= 128) return false;
-    return try_launch_bf16_f16<true>(a, s, D);
+    return try_launch_bf16_f16<true>(a, s, D, pref_f16_acc);
   }
   if (type == static_cast<uint32_t>(vx::GgmlType::F16)) {
     if (!pref_f16_acc && cublas_available && a.M >= 256 && a.n_tok >= 128) return false;
-    return try_launch_bf16_f16<false>(a, s, D);
+    return try_launch_bf16_f16<false>(a, s, D, pref_f16_acc);
   }
   if (type != static_cast<uint32_t>(vx::GgmlType::Q8_0)) return false;
+  // On Hopper sm_90 with cuBLAS available and large prefill (n_tok >= 256 && M >= 256),
+  // route Q8_0 to FP16 dequant + Hopper cuBLAS WGMMA rather than Ampere 128x128 HMMA.
+  if (cc == 90 && cublas_available && a.n_tok >= 256 && a.M >= 256) return false;
 
   const uint8_t* w_base = reinterpret_cast<const uint8_t*>(a.w) + a.w_off;
   if ((reinterpret_cast<uintptr_t>(w_base) & 1u) != 0 || (a.row_bytes & 1) != 0) return false;
@@ -5004,12 +5030,22 @@ bool try_launch_dense(uint32_t type, const vx::kern::PfGemmArgs& a, cudaStream_t
     if (ensure_x_f16_locked(D, a, s, !capturing, xf16, ldx16)) {
       if (qm == 3 || a.n_tok < 128) {
         const dim3 grid(static_cast<unsigned>((a.M + 127) / 128), static_cast<unsigned>((a.n_tok + 63) / 64));
-        pf_q8_hmma_f16_128x64_sm86_kernel<<<grid, 256, 0, s>>>(
-            w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        if (pref_f16_acc) {
+          pf_q8_hmma_f16_128x64_sm86_kernel<true><<<grid, 256, 0, s>>>(
+              w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        } else {
+          pf_q8_hmma_f16_128x64_sm86_kernel<false><<<grid, 256, 0, s>>>(
+              w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        }
       } else {
         const dim3 grid(static_cast<unsigned>((a.M + 127) / 128), static_cast<unsigned>((a.n_tok + 127) / 128));
-        pf_q8_hmma_f16_128x128_sm86_kernel<<<grid, 256, sizeof(SmemQ8HmmaF16), s>>>(
-            w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        if (pref_f16_acc) {
+          pf_q8_hmma_f16_128x128_sm86_kernel<true><<<grid, 256, sizeof(SmemQ8HmmaF16), s>>>(
+              w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        } else {
+          pf_q8_hmma_f16_128x128_sm86_kernel<false><<<grid, 256, sizeof(SmemQ8HmmaF16), s>>>(
+              w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        }
       }
       clear_if_aliased_locked(D, a.y);
       return true;
@@ -5105,24 +5141,39 @@ bool try_launch_hc_q8s(const vx::kern::PfGemmArgs& a, bool is_up, __half* out_f1
   std::lock_guard<std::mutex> lk(D.mu);
   ensure_smem_carveout(dev);
 
-  // All Ampere+ (sm_80/90/100 uses full-rate FP32-acc HMMA; sm_86/89/120 uses FP16-acc HMMA) — prevents sm_80 from
-  // falling into 64x64 INT8 IMMA (30x higher residual-stream error) and keeps hc_q8s zero-quant even when Q8_MODE=0!
+  // Dynamically dispatch FAST_F16_ACC via DeviceExecInfo::acc_f32_halved (exact FP32-acc on DC/WS, 2x FP16-acc on GeForce).
+  const bool fast_f16_acc = vx::gpu::query_device_exec_info(dev, s).acc_f32_halved;
   {
     const __half* xf16 = nullptr;
     int64_t ldx16 = 0;
     if (ensure_x_f16_locked(D, a, s, !capturing, xf16, ldx16)) {
       if (!is_up) {
         const dim3 grid(static_cast<unsigned>((a.M + 63) / 64), static_cast<unsigned>((a.n_tok + 127) / 128));
-        pf_hc_q8s_down_hmma_f16_sm86_kernel<<<grid, 256, sizeof(SmemHcDnHmma), s>>>(
-            w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        if (fast_f16_acc) {
+          pf_hc_q8s_down_hmma_f16_sm86_kernel<true><<<grid, 256, sizeof(SmemHcDnHmma), s>>>(
+              w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        } else {
+          pf_hc_q8s_down_hmma_f16_sm86_kernel<false><<<grid, 256, sizeof(SmemHcDnHmma), s>>>(
+              w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+        }
       } else {
         const dim3 grid(static_cast<unsigned>((a.M + 127) / 128), static_cast<unsigned>((a.n_tok + 63) / 64));
         if (out_f16) {
-          pf_hc_q8s_up_hmma_f16_sm86_kernel<true><<<grid, 256, 0, s>>>(
-              w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, out_f16, a.ldy);
+          if (fast_f16_acc) {
+            pf_hc_q8s_up_hmma_f16_sm86_kernel<true, true><<<grid, 256, 0, s>>>(
+                w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, out_f16, a.ldy);
+          } else {
+            pf_hc_q8s_up_hmma_f16_sm86_kernel<true, false><<<grid, 256, 0, s>>>(
+                w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, out_f16, a.ldy);
+          }
         } else {
-          pf_hc_q8s_up_hmma_f16_sm86_kernel<false><<<grid, 256, 0, s>>>(
-              w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+          if (fast_f16_acc) {
+            pf_hc_q8s_up_hmma_f16_sm86_kernel<false, true><<<grid, 256, 0, s>>>(
+                w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+          } else {
+            pf_hc_q8s_up_hmma_f16_sm86_kernel<false, false><<<grid, 256, 0, s>>>(
+                w_base, a.row_bytes, xf16, ldx16, a.M, a.n_tok, a.K, a.epi, a.y, a.ldy);
+          }
         }
       }
       clear_if_aliased_locked(D, y_dst);
@@ -5186,9 +5237,15 @@ bool try_launch_hc_q8s_up_mix(const vx::kern::PfGemmArgs& a, const int32_t* d_n_
   int64_t ldx16 = 0;
   if (!ensure_x_f16_locked(D, a, s, !capturing, xf16, ldx16)) return false;
 
+  const bool fast_f16_acc = vx::gpu::query_device_exec_info(dev, s).acc_f32_halved;
   const dim3 grid(static_cast<unsigned>(H >> 5), static_cast<unsigned>((a.n_tok + 63) / 64));
-  pf_hc_q8s_up_mix_f16_sm86_kernel<<<grid, 256, 0, s>>>(
-      w_base, a.row_bytes, xf16, ldx16, normed_f16, d_n_rows, H, a.n_tok, a.K, mixed);
+  if (fast_f16_acc) {
+    pf_hc_q8s_up_mix_f16_sm86_kernel<true><<<grid, 256, 0, s>>>(
+        w_base, a.row_bytes, xf16, ldx16, normed_f16, d_n_rows, H, a.n_tok, a.K, mixed);
+  } else {
+    pf_hc_q8s_up_mix_f16_sm86_kernel<false><<<grid, 256, 0, s>>>(
+        w_base, a.row_bytes, xf16, ldx16, normed_f16, d_n_rows, H, a.n_tok, a.K, mixed);
+  }
   clear_if_aliased_locked(D, mixed);
   return true;
 }

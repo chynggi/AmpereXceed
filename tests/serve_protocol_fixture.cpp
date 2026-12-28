@@ -3575,6 +3575,11 @@ vx::serve::VocabData make_mistral_test_vocab(const std::string& pre, const std::
 }
 
 void test_mistral5_tekken_and_serve_protocol() {
+#if defined(_WIN32)
+  _putenv_s("VX_M5_SPLIT_USER_CHARS", "800000");
+#else
+  ::setenv("VX_M5_SPLIT_USER_CHARS", "800000", 1);  // read once, at the first Mistral chat request
+#endif
   using vs = std::vector<std::string>;
   // 1) Tekken v15 (tekken-num3 & tekken) pre-split, ignore_merges, special tokens
   {
@@ -3792,6 +3797,32 @@ void test_mistral5_tekken_and_serve_protocol() {
       json{{"type", "function"},
            {"function", {{"name", "fn2"}, {"parameters", {{"type", "object"}, {"properties", {{"y", {{"type", "integer"}}}}}}}}}},
   });
+
+  // 2-) VX_M5_SPLIT_USER_CHARS: a very long user message is split once near its end, with its start repeated
+  {
+    auto render_user = [&](const std::string& text) {
+      return api.render_chat(json{{"model", "mistral5-nano-95b"},
+                                  {"messages", json::array({json{{"role", "user"}, {"content", text}}})}}.dump());
+    };
+    auto count = [](const std::string& s, std::string_view what) {
+      size_t n = 0;
+      for (size_t p = 0; (p = s.find(what, p)) != std::string::npos; p += what.size()) ++n;
+      return n;
+    };
+    std::string text = "FIRST QUESTION\n\n";
+    while (text.size() < 700000) text += "Some paragraph of a long document.\n\n";
+    const std::string p_short = render_user(text + "LAST QUESTION");
+    check(count(p_short, "[INST]") == 1 && p_short.find(text + "LAST QUESTION") != std::string::npos,
+          "mistral5 long message: below the limit it is unchanged");
+    while (text.size() < 900000) text += "Some paragraph of a long document.\n\n";
+    const std::string p_long = render_user(text + "LAST QUESTION");
+    const size_t second = p_long.rfind("[INST]");
+    check(count(p_long, "[INST]") == 2 && count(p_long, "LAST QUESTION") == 1 && count(p_long, "FIRST QUESTION") == 2,
+          "mistral5 long message: split once, start repeated");
+    check(second != std::string::npos && p_long.find("FIRST QUESTION", second) != std::string::npos &&
+              p_long.find("LAST QUESTION", second) != std::string::npos && p_long.size() - second < 50000,
+          "mistral5 long message: last part holds the repeated start and the end");
+  }
 
   // 2a) Non-streaming: [THINK]...[/THINK] + content + multi-call [TOOL_CALLS] + single BOS check
   {
@@ -6677,6 +6708,17 @@ void test_v040_usability_suite() {
     const auto b2 = vx::serve::discover_serve_bundle(d_fitq, false, false);
     check(b2.is_fitq && b2.model_path.filename() == "muse-FITQ_T3P5.fitq",
           "v040: discover_serve_bundle detects .fitq");
+    // Mistral 5 auto-discovery must never attach a partial/corrupt mmproj GGUF (P1 #3)
+    {
+      const auto d_m5 = tmp / "m5-corrupt-mmproj";
+      fs::create_directories(d_m5);
+      std::ofstream(d_m5 / "NemoChonk-Nano.fitq", std::ios::binary) << std::string(2048, 'F');
+      std::ofstream(d_m5 / "mmproj-F16.gguf", std::ios::binary) << std::string(128, 'X');
+      const auto bm5 = vx::serve::discover_serve_bundle(d_m5 / "NemoChonk-Nano.fitq", false, false);
+      check(bm5.vision_path.empty(),
+            "v040: mistral5 discover_serve_bundle ignores unreadable/partial mmproj-F16.gguf");
+      fs::remove_all(d_m5);
+    }
 
     const auto scanned = vx::serve::scan_serve_models_dir(tmp);
     check(scanned.size() == 2, "v040: scan_serve_models_dir discovers 2 distinct bundles");
@@ -8586,6 +8628,138 @@ void test_v101_codex_r1_fixes() {
   }
 }
 
+void test_v110_muse_glimmer_reasoning_split() {
+  static constexpr const char* kMuseTmpl =
+      "{% for message in messages %}<|start|>{{ message['role'] }}<|message|>{{ message['content'] }}<|eot|>{% endfor %}"
+      "{% if add_generation_prompt %}<|start|>assistant{% endif %}";
+  vx::serve::VocabData vd;
+  vd.model = "gpt2";
+  vd.pre = "qwen35";
+  uint32_t extra = 0;
+  for (uint32_t b = 0; b < 256; ++b) {
+    const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+    const uint32_t cp = printable ? b : (256 + extra++);
+    std::string u8;
+    if (cp < 0x80) {
+      u8.push_back(static_cast<char>(cp));
+    } else {
+      u8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      u8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    vd.tokens.push_back(std::move(u8));
+    vd.types.push_back(vx::serve::kTokNormal);
+  }
+  auto add_sp = [&](const char* txt) -> int32_t {
+    const int32_t id = static_cast<int32_t>(vd.tokens.size());
+    vd.tokens.emplace_back(txt);
+    vd.types.push_back(vx::serve::kTokControl);
+    return id;
+  };
+  (void)add_sp("<|begin_of_text|>");
+  (void)add_sp("<|end_of_text|>");
+  (void)add_sp("<|start|>");
+  (void)add_sp("<|message|>");
+  (void)add_sp("<|eom|>");
+  const int32_t eot = add_sp("<|eot|>");
+  vd.eos = eot;
+  vd.chat_template = kMuseTmpl;
+
+  vx::serve::Tokenizer tok(vd);
+  vx::serve::ChatTemplate tmpl(kMuseTmpl, "", "<|eot|>");
+  auto trie = make_trie(tok);
+  ScriptedBackend backend(tok.n_vocab(), eot);
+  vx::serve::SchedConfig sc;
+  sc.park_slots = 0;
+  sc.max_snapshots = 0;
+  vx::serve::Scheduler sched(backend, sc);
+  vx::serve::ApiConfig ac;
+  ac.model_id = "muse-glimmer-1.5-30b";
+  ac.thinking_default = true;
+  ac.reuse = false;
+  ac.share_system_prompt = false;
+  ac.temperature = 0.f;
+  vx::serve::Api api(sched, tok, &tmpl, trie, ac);
+
+  // 1) Non-streaming: to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>... splits cleanly!
+  auto seq = tok.encode(" to=self<|message|>Check 2+2=4.<|eom|><|start|>assistant to=user<|message|>The answer is 4.", true);
+  seq.push_back(eot);
+  backend.set_script(seq);
+  const std::string req_ns = json{
+      {"model", "muse-glimmer-1.5-30b"},
+      {"messages", json::array({json{{"role", "user"}, {"content", "2+2?"}}})},
+      {"temperature", 0},
+      {"stream", false},
+  }.dump();
+  auto r_ns = api.chat(req_ns);
+  check(r_ns.reply.status == 200, "muse non-stream status 200");
+  const json j_ns = json::parse(r_ns.reply.body);
+  check(j_ns["choices"][0]["message"]["reasoning_content"] == "Check 2+2=4.",
+        "muse non-stream reasoning_content parsed");
+  check(j_ns["choices"][0]["message"]["content"] == "The answer is 4.",
+        "muse non-stream content stripped of to=self/to=user tags");
+  check(j_ns["usage"]["completion_tokens_details"]["reasoning_tokens"].get<int>() > 0,
+        "muse non-stream reasoning_tokens > 0");
+
+  // 2) Streaming (byte-by-byte tokens!): reasoning_content and content deltas match non-streaming exactly!
+  backend.set_script(seq);
+  const std::string req_st = json{
+      {"model", "muse-glimmer-1.5-30b"},
+      {"messages", json::array({json{{"role", "user"}, {"content", "2+2?"}}})},
+      {"temperature", 0},
+      {"stream", true},
+  }.dump();
+  auto r_st = api.chat(req_st);
+  check(r_st.stream != nullptr, "muse stream queue created");
+  std::string st_reason, st_content;
+  for (;;) {
+    std::string ev;
+    bool timed_out = false;
+    if (!r_st.stream->pop(ev, 5000, timed_out) || timed_out) break;
+    if (ev == "[DONE]") break;
+    const json cj = json::parse(ev);
+    if (!cj.contains("choices") || cj["choices"].empty()) continue;
+    const json& d = cj["choices"][0]["delta"];
+    if (d.contains("reasoning_content") && d["reasoning_content"].is_string()) {
+      st_reason += d["reasoning_content"].get<std::string>();
+    }
+    if (d.contains("content") && d["content"].is_string()) {
+      st_content += d["content"].get<std::string>();
+    }
+  }
+  check(st_reason == "Check 2+2=4.", "muse stream reasoning_content matches");
+  check(st_content == "The answer is 4.", "muse stream content matches");
+
+  // 3) Direct to=user without to=self: no reasoning_content key, clean content!
+  auto seq_u = tok.encode(" to=user<|message|>Hello!", true);
+  seq_u.push_back(eot);
+  backend.set_script(seq_u);
+  auto r_u = api.chat(req_ns);
+  check(r_u.reply.status == 200, "muse user-only status 200");
+  const json j_u = json::parse(r_u.reply.body);
+  check(!j_u["choices"][0]["message"].contains("reasoning_content"),
+        "muse user-only omits reasoning_content");
+  check(j_u["choices"][0]["message"]["content"] == "Hello!", "muse user-only content clean");
+
+  // 4) Multiple to=self segments join with "\n\n", plain non-Muse JSON response falls through untouched!
+  auto seq_m = tok.encode(" to=self<|message|>Step 1<|eom|><|start|>assistant to=self<|message|>Step 2<|eom|><|start|>assistant to=user<|message|>Done", true);
+  seq_m.push_back(eot);
+  backend.set_script(seq_m);
+  auto r_m = api.chat(req_ns);
+  const json j_m = json::parse(r_m.reply.body);
+  check(j_m["choices"][0]["message"]["reasoning_content"] == "Step 1\n\nStep 2", "muse multi-self joined");
+  check(j_m["choices"][0]["message"]["content"] == "Done", "muse multi-self content");
+
+  auto seq_json = tok.encode(R"({"ok":true})", true);
+  seq_json.push_back(eot);
+  backend.set_script(seq_json);
+  auto r_j = api.chat(req_ns);
+  const json j_j = json::parse(r_j.reply.body);
+  check(!j_j["choices"][0]["message"].contains("reasoning_content"), "muse plain JSON fallback no reasoning");
+  check(j_j["choices"][0]["message"]["content"] == R"({"ok":true})", "muse plain JSON fallback untouched");
+
+  sched.stop();
+}
+
 int main() {
   try {
     test_think_without_prefill_and_budget();
@@ -8624,6 +8798,7 @@ int main() {
     test_utf8_partial_truncation_at_max_tokens();
     test_v101_server_coding_agents_and_webui();
     test_v101_codex_r1_fixes();
+    test_v110_muse_glimmer_reasoning_split();
     std::cout << "serve_protocol_fixture: " << g_checks << " checks passed\n";
     return 0;
   } catch (const std::exception& e) {

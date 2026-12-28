@@ -661,13 +661,22 @@ void register_s1_kernels(Registry& reg, int max_gemv_rows) {
   };
   auto is_fitq_or_vtq = [](uint32_t fmt) {
     return (fmt >= static_cast<uint32_t>(T_FITQ_T2) && fmt <= static_cast<uint32_t>(T_FITQ_T5)) ||
-           (fmt >= static_cast<uint32_t>(T_VTQ_T2) && fmt <= static_cast<uint32_t>(T_VTQ_T5));
+           (fmt >= static_cast<uint32_t>(T_VTQ_T2) && fmt <= static_cast<uint32_t>(T_VTQ_T5)) ||
+           vx::ggml_is_vxq2(fmt) || vx::ggml_is_atxq(fmt);
   };
   Origin gemv_o = kGemvShape;
   gemv_o.what = "algorithm only (warp-per-row split, xor-tree); fp32 inner product, not the q8_1 / dp4a MMVQ; dequant formulas: ggml";
 #define VX_REG_S1_FMT(T) add("gemv", static_cast<uint32_t>(T), model, gemv_o, true, is_fitq_or_vtq(static_cast<uint32_t>(T)));
   VX_ALL_FORMAT_IDS(VX_REG_S1_FMT)
 #undef VX_REG_S1_FMT
+  for (uint32_t base_id : {80u, 96u}) {
+    for (uint32_t ti = 0; ti < 13u; ++ti) {
+      const uint32_t f = base_id + ti;
+      add("gemv", f, model, gemv_o, true, true);
+      add("expert_gate_up", f, model, kS1Ours, true, true);
+      add("expert_down", f, model, kS1Ours, true, true);
+    }
+  }
 #define VX_REG_S1_FMT(T) add("expert_gate_up", static_cast<uint32_t>(T), model, kS1Ours, true, is_fitq_or_vtq(static_cast<uint32_t>(T)));
   VX_ALL_FORMAT_IDS(VX_REG_S1_FMT)
 #undef VX_REG_S1_FMT
@@ -1001,6 +1010,13 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
                 T_VTQ_T2, T_VTQ_T2P5, T_VTQ_T3, T_VTQ_T3P5, T_VTQ_T4, T_VTQ_T5}) {
     add("pf_gemm_hilo", static_cast<uint32_t>(t), kPfOriginGemm, "", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
     add("pf_gemm_hi", static_cast<uint32_t>(t), kPfOriginGemm, "pf_hi", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
+  }
+  for (uint32_t base_id : {80u, 96u}) {
+    for (uint32_t ti = 0; ti < 13u; ++ti) {
+      const uint32_t f = base_id + ti;
+      add("pf_gemm_hilo", f, kPfOriginGemm, "", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
+      add("pf_gemm_hi", f, kPfOriginGemm, "pf_hi", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
+    }
   }
   for (int t : {lane::kIQ3_XXS_L4, lane::kIQ3_S_L4, lane::kIQ2_S_L4}) {
     add("pf_gemm_hilo", static_cast<uint32_t>(t), kPfOriginGemm, "", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);

@@ -32,6 +32,7 @@
 #include <cuda_fp16.h>
 #include "kern/dense_expert.cuh"
 #include "kern/fitq_hc3.cuh"
+#include "kern/xq_moe_hc3.cuh"
 #include "kern/expert_lane_layout.h"
 #include "quant/nvfp4.h"
 #if defined(CX_ARCH_PACK_BLACKWELL)
@@ -1726,6 +1727,7 @@ inline bool bw_fp4_hc3_active() {
 inline bool gu_supported(int type, int rows = 2) {  // an L4 type (layout mark) is served as its base format
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type)) return true;  // NL3 51-53 / NL4 56-57
   if (vx::quant::fitq::is_fitq(type)) return true;  // FITQ 58-63
+  if (vx::kern::xq_k::is_xq_blk128(type)) return true;  // XQ v2.2 Blk128F16 (VXQ 80-92, ATXQ 96-108)
   if (vx::quant::vtq::is_vtq(type)) return bw_fp4_hc3_active();  // Blackwell sm_120a/121a native VTQ 1.0 (64-69)
   type = vx::kern::lane::base(type);
   if (type == T_Q8_0) return q8_on();
@@ -1740,11 +1742,12 @@ inline bool early(int layer) { return layer >= 0 && layer < knobs().lmin; }
 bool serves(int gu_type, const Dims& d, int cells, int layer) {
   const int rows = (d.n_used > 0) ? (cells / d.n_used) : 1;
   const bool is_fitq = vx::quant::fitq::is_fitq(gu_type);
+  const bool is_xq = vx::kern::xq_k::is_xq_blk128(gu_type);
   const bool is_vtq = vx::quant::vtq::is_vtq(gu_type);
   const bool is_nl_or_lane = vx::kern::lane::is_nl3(gu_type) || vx::kern::lane::is_nl4(gu_type) ||
                              vx::kern::lane::is_lane(gu_type);
-  const bool h_ok = (is_fitq || is_vtq) ? (d.H > 0 && (d.H % 128) == 0)
-                                        : (is_nl_or_lane ? (d.H == 2560) : (d.H == 2560 || d.H == 2048));
+  const bool h_ok = (is_fitq || is_xq || is_vtq) ? (d.H > 0 && (d.H % 128) == 0)
+                                                 : (is_nl_or_lane ? (d.H == 2560) : (d.H == 2560 || d.H == 2048));
   const bool on = g_expert_hc3 && env_on() && gu_supported(gu_type, rows) && h_ok &&
                   (d.ff == 640 || (d.ff > 0 && d.ff <= 640 && (d.ff % 32) == 0)) && cells > 0 && cells <= kMaxCells &&
                   cells % d.n_used == 0 && !(early(layer) && knobs().early_gu < 0);
@@ -2360,7 +2363,7 @@ __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
 }
 
 int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer, bool all_vram) {
-  if (vx::quant::fitq::is_fitq(gu_type) && (d.H % 128) != 0) return 0;
+  if (needs_r128_act(gu_type) && (d.H % 128) != 0) return 0;
   static const bool av_q8 = [] {
     const char* e = std::getenv("VX_HC3_ALL_VRAM_Q8");
     return !e || !*e || std::atoi(e) != 0;
@@ -2369,6 +2372,12 @@ int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer
   const bool k_ok = (d.n_used == 10 || d.n_used == 8);
   if (!all_vram || !av_q8 || !e_ok || !k_ok || cells <= 0 || cells > 160) return 0;
   if (!serves(gu_type, d, cells, layer)) return 0;
+  // XQ v2.2 Blk128F16 (ids 80..92, 96..108 >= 64 -> must bypass uint64_t gu_mask shift!) uses fused R_128 FitqAct128 prep!
+  if (vx::kern::xq_k::is_xq_blk128(gu_type)) {
+    const Knobs& K = knobs();
+    const int gsel = K.gu_set ? K.gu : 1;
+    return gsel == 1 ? 1 : 0;
+  }
   // Blackwell native VTQ (ids 64..69 >= 64 -> must bypass uint64_t gu_mask shift!) & FP4 use fused route+prep for G->groups!
   if (bw_fp4_hc3_active() && (vx::quant::vtq::is_vtq(gu_type) || gu_type == T_GGML_NVFP4 ||
                               gu_type == T_MXFP4 || gu_type == T_NVFP4)) {
@@ -2552,30 +2561,36 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   const int gsel = ea ? K.early_gu : (K.gu_set ? K.gu : (use_av_q8 ? def_gu : (gu_is_iq4_q4k ? 2 : K.gu)));
   const int dsel = ea ? K.early_dn : (K.dn_set ? K.dn : (use_av_q8 ? def_dn : (dn_is_iq4_q4k ? 2 : K.dn)));
   const uint64_t gu_mask = K.gu_types | K.gu_types_v4;
+  const bool gu_xq = vx::kern::xq_k::is_xq_blk128(gu_type) && ((d.H % 128) == 0);
+  const bool dn_xq_ok = vx::kern::xq_k::is_xq_blk128(down_type) && ((d.ff % 128) == 0);
   const bool gu_q8_dis = (base_gu == T_Q8_0) && !q8_on();
   const bool gu_nvfp4_dis = (base_gu == T_MXFP4 || base_gu == T_NVFP4) && !nvfp4_on(rows);
   const bool gu_iq4_dis = gu_is_iq4_q4k && !iq4_q4k_on(rows);
-  const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && ((gu_mask >> base_gu) & 1ull)) ? gsel : 0;
+  const bool gu_mask_ok = gu_xq || (base_gu >= 0 && base_gu < 64 && (((gu_mask >> base_gu) & 1ull) != 0ull));
+  const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && gu_mask_ok) ? gsel : 0;
   const bool dn_q8_ok = (q8_on() || iq4_q4k_on(rows)) && down_type == T_Q8_0;
   const bool dn_nvfp4_ok = nvfp4_on(rows) && (down_type == T_MXFP4 || down_type == T_NVFP4);
   const bool dn_iq4_q4k_ok = iq4_q4k_on(rows) && dn_is_iq4_q4k && ((d.ff % 256) == 0) && d.ff <= 512;
   const bool dn_q2_ok = (down_type == T_Q2_0) && ((d.ff % 64) == 0);
   const bool dn_fitq_ok = vx::quant::fitq::is_fitq(down_type) && ((d.ff % 128) == 0);
   const bool gu_fitq = vx::quant::fitq::is_fitq(gu_type) && ((d.H % 128) == 0);
-  const bool dnq = (dsel == 1 || (dsel == 2 && dn_fitq_ok)) && (K.dn_types >> down_type & 1) &&
-                   (down_type == T_IQ4_NL || dn_q2_ok || dn_q8_ok || dn_nvfp4_ok || dn_iq4_q4k_ok || dn_fitq_ok);
-  const bool dn2 = dsel == 2 && !dn_fitq_ok && (K.dn_types >> down_type & 1) &&
+  const bool gu_r128 = gu_fitq || gu_xq;
+  const bool dn_r128_ok = dn_fitq_ok || dn_xq_ok;
+  const bool dn_mask_ok = dn_xq_ok || (down_type >= 0 && down_type < 64 && (((K.dn_types >> down_type) & 1ull) != 0ull));
+  const bool dnq = (dsel == 1 || (dsel == 2 && dn_r128_ok)) && dn_mask_ok &&
+                   (down_type == T_IQ4_NL || dn_q2_ok || dn_q8_ok || dn_nvfp4_ok || dn_iq4_q4k_ok || dn_r128_ok);
+  const bool dn2 = dsel == 2 && !dn_r128_ok && dn_mask_ok &&
                    (down_type == T_IQ4_NL || dn_q8_ok || dn_nvfp4_ok || dn_iq4_q4k_ok);
   if (gum == 0 && !dnq && !dn2) {  // both halves on the v4/v2 path: the dense track's launches as they are
     dense::launch_expert_gate_up2(gu_type, hdr, cell_ptr, slab, x, d, hbuf, cells, s, canon);
     dense::launch_expert_down2(down_type, hdr, cell_ptr, slab, down_row, hbuf, d, dbuf, cells, s);
     return;
   }
-  const int64_t nx = (gum && !gu_fitq) ? static_cast<int64_t>(rows) * d.H : 0;  // FITQ quantizes x into FitqAct128 below
+  const int64_t nx = (gum && !gu_r128) ? static_cast<int64_t>(rows) * d.H : 0;  // FITQ/XQ quantizes x into FitqAct128 below
   const auto* fitq_xq = reinterpret_cast<const fitq_k::FitqAct128*>(
-      (gu_fitq && xq_ready && xq_override) ? xq_override : static_cast<const void*>(sc.xq));
+      (gu_r128 && xq_ready && xq_override) ? xq_override : static_cast<const void*>(sc.xq));
   if (!skip_prep) {
-    if (gum && gu_fitq) {
+    if (gum && gu_r128) {
       if (xq_ready) {
         // M5.1b: x already quantized to FitqAct128 inside S3 k_route_plan -> build Groups only (0 redundant quant_x).
         prep_kernel<<<1, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, 0, sc.xq, nullptr);
@@ -2611,7 +2626,7 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     hq_ready = fitq_k::launch_fitq_ampere_gu_swiglu<T>(                                                                \
         max_groups, rows, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,                                       \
         fitq_xq, L.up_off, L.gu_row,                                                                                   \
-        L.n_ff, L.n_embd, sc.gate, cells, hq_sc, sms, allow_fused_gu_swiglu, ep_world);                                \
+        L.n_ff, L.n_embd, sc.gate, cells, hq_sc, sms, allow_fused_gu_swiglu, ep_world, cc);                            \
     break;
       XFQAFG(T_FITQ_T2) XFQAFG(T_FITQ_T2P5) XFQAFG(T_FITQ_T3) XFQAFG(T_FITQ_T3P5) XFQAFG(T_FITQ_T4) XFQAFG(T_FITQ_T5)
 #undef XFQAFG
@@ -2642,13 +2657,16 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
   const unsigned sw_blocks = static_cast<unsigned>((static_cast<int64_t>(cells) * d.ff + 255) / 256);
   if (gum == 0) {  // v4 gate/up (fp32 x, h per cell) then quantized h for down
     dense::launch_expert_gate_up2(gu_type, hdr, cell_ptr, slab, x, d, hbuf, cells, s, canon);
-    if (dn_fitq_ok && dnq) {
+    if (dn_r128_ok && dnq) {
       fitq_k::fitq_hc3_hbuf_entries_kernel<<<static_cast<unsigned>(cells), 256, 0, s>>>(
           hbuf, G->grp_start, &G->n_groups, G->ent_dst, d.ff, reinterpret_cast<fitq_k::FitqAct128*>(sc.hq));
     } else if (dn2)
       h_q8_2l_entries_kernel<<<sw_blocks, 256, 0, s>>>(hbuf, G->grp_start, &G->n_groups, G->ent_dst, d.ff, sc.hq, sc.hq2);
     else
       h_q8_1_entries_kernel<<<sw_blocks, 256, 0, s>>>(hbuf, G->grp_start, &G->n_groups, G->ent_dst, d.ff, sc.hq);
+  } else if (gu_xq) {
+    xq_k::launch_xq_hc3_gulop(gu_type, nb, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,
+                              fitq_xq, L.up_off, L.gu_row, L.n_ff, L.n_embd, sc.gate, sc.up);
   } else {
     switch (gu_type) {
 #define X(T) case T: launch_gulop<T>(gum, nb, s, G, sc, L, K.guw, use_imma); break;
@@ -2707,6 +2725,13 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
     else
       exp_down_pre2_kernel<20, 2><<<dim3(static_cast<unsigned>((d.H + 31) / 32), dn_gy), 256, 0, s>>>(
           G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst, sc.hq, sc.hq2, L, dbuf);
+  } else if (dnq && dn_xq_ok) {
+    if (gum)
+      fitq_k::fitq_hc3_swiglu_entries_kernel<<<static_cast<unsigned>(cells), 256, 0, s>>>(
+          sc.gate, sc.up, G->grp_start, &G->n_groups, d.ff, reinterpret_cast<fitq_k::FitqAct128*>(sc.hq));
+    xq_k::launch_xq_hc3_exp_down(down_type, dn_gy, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst,
+                                 reinterpret_cast<const fitq_k::FitqAct128*>(sc.hq), L.down_off, L.d_row,
+                                 L.n_ff, L.n_embd, dbuf);
   } else if (dnq && dn_fitq_ok) {
     if (gum)
       fitq_k::fitq_hc3_swiglu_entries_kernel<<<static_cast<unsigned>(cells), 256, 0, s>>>(

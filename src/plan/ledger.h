@@ -197,6 +197,14 @@ inline Mistral5DsaWsShape mistral5_dsa_ws_shape(int max_context, int buf_rows, i
   return s;
 }
 
+// Rows per DSA pass when the score rows are `score_stride` apart instead of max_context, inside the same allocation
+// (alloc_rows * max_context elements). Whole 16-row tiles when at least one fits.
+inline int mistral5_dsa_rows_for_stride(int alloc_rows, int max_context, int score_stride) {
+  if (score_stride <= 0 || score_stride >= max_context) return alloc_rows;
+  const int64_t rows = static_cast<int64_t>(alloc_rows) * max_context / score_stride;
+  return static_cast<int>(std::min<int64_t>(rows >= 16 ? (rows & ~int64_t{15}) : rows, 1 << 30));
+}
+
 struct StateConfig {
   int ctx = 4096;              // positions per request
   int requests = 1;            // concurrent request slots

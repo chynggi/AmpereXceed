@@ -934,4 +934,200 @@ bool engine_kcheck_r5_moe_mega(
 #endif
 }
 
+// GPU parity kcheck for fused 32-slice Pass-1 grammar bitmask + penalty fusion (`src/spec/topk_sliced.cuh`)
+// vs exact single-CTA `ds_build` reference (lives in engine.cu where topk_sliced.cuh & ds_build are compiled once).
+int engine_kcheck_topk_sliced_parity(int device) {
+  using namespace vx::spec::ds;
+  VX_CK(cudaSetDevice(device));
+  int fails = 0;
+
+  auto run_vocab = [&](int V) {
+    constexpr int kJobs = 7;
+    constexpr int kCap = kMaxList;
+    const int mask_words = (V + 31) / 32;
+    std::mt19937 rng(0x51C3D001u ^ static_cast<uint32_t>(V));
+    std::normal_distribution<float> nd(0.0f, 1.5f);
+
+    std::vector<float> h_rows(static_cast<size_t>(kJobs) * V);
+    for (int j = 0; j < kJobs; ++j) {
+      float* row = h_rows.data() + static_cast<size_t>(j) * V;
+      for (int t = 0; t < V; ++t) row[t] = nd(rng);
+      // Plant strong logits across multiple slices so mask/penalties visibly alter the winner & cutoff!
+      row[17] = 14.5f;
+      row[V / 3 + 5] = 13.8f;
+      row[V / 2 + 11] = 13.2f;
+      row[V - 19] = 12.9f;
+      row[1024] = 12.1f;
+      row[4099] = 11.7f;
+      row[8193] = 11.4f;
+      row[12288] = -2.5f;  // negative logit tested with rep > 1.0 (multiplies by rep!)
+    }
+
+    // 2 masks: mask 0 blocks top winners {17, V/3+5, V-19} + every 7th token; mask 1 blocks everything (kErr parity)
+    std::vector<uint32_t> h_masks(static_cast<size_t>(2) * mask_words, 0xffffffffu);
+    auto clr_bit = [&](int m_idx, int tok) {
+      h_masks[static_cast<size_t>(m_idx) * mask_words + (tok >> 5)] &= ~(1u << (tok & 31));
+    };
+    for (int t = 0; t < V; t += 7) clr_bit(0, t);
+    clr_bit(0, 17);
+    clr_bit(0, V / 3 + 5);
+    clr_bit(0, V - 19);
+    std::fill(h_masks.begin() + mask_words, h_masks.end(), 0u);
+
+    // Penalty list A (512 unique tokens across all slices, including planted winners)
+    // Penalty list B (300 unique tokens all packed into slice 0 -> forces Stage-1 overflow fallback to test 0 double-penalty!)
+    std::vector<int32_t> h_pt, h_pc;
+    const int pen_a_off = 0;
+    const int planted[] = {17, V / 3 + 5, V / 2 + 11, V - 19, 1024, 4099, 8193, 12288};
+    std::vector<uint8_t> used(static_cast<size_t>(V), 0);
+    for (int tok : planted) {
+      h_pt.push_back(tok);
+      h_pc.push_back(1 + (tok % 4));
+      used[static_cast<size_t>(tok)] = 1;
+    }
+    for (int i = 0; i < 504; ++i) {
+      int tok = (i * 127 + 31) % V;
+      while (used[static_cast<size_t>(tok)]) tok = (tok + 1) % V;
+      used[static_cast<size_t>(tok)] = 1;
+      h_pt.push_back(tok);
+      h_pc.push_back(1 + (i % 3));
+    }
+    const int pen_a_n = static_cast<int>(h_pt.size()) - pen_a_off;
+    const int pen_b_off = static_cast<int>(h_pt.size());
+    for (int i = 0; i < 300; ++i) {
+      h_pt.push_back(i);  // all in slice 0 (> kSlicedMaxSlicePen = 256 -> forces clean fallback)
+      h_pc.push_back(2);
+    }
+    const int pen_b_n = 300;
+
+    std::vector<Params> h_params(kJobs);
+    // Job 0: mask only, top_k=32, top_p=0.9, min_p=0.02
+    h_params[0] = Params{0.8f, 32, 0.9f, 0.02f, 1.0f, 0.0f, 0.0f, 0.0f, -1.f, 0, 0, kCap, 1ULL};
+    // Job 1: penalties only (rep+freq+pres), top_k=24, top_p=0.95, min_p=0.01
+    h_params[1] = Params{0.7f, 24, 0.95f, 0.01f, 1.25f, 0.6f, 0.4f, 0.0f, -1.f, 0, 0, kCap, 2ULL};
+    // Job 2: combined mask + penalties, top_k=16, top_p=0.92, min_p=0.005
+    h_params[2] = Params{0.9f, 16, 0.92f, 0.005f, 1.3f, 0.5f, 0.35f, 0.0f, -1.f, 0, 0, kCap, 3ULL};
+    // Job 3: top_k=0 (kSlicedTopPMinP) + mask + penalties
+    h_params[3] = Params{0.75f, 0, 0.85f, 0.05f, 1.2f, 0.4f, 0.3f, 0.0f, -1.f, 0, 0, kCap, 4ULL};
+    // Job 4: drafter=1 (q_min_p) + mask + penalties
+    h_params[4] = Params{0.85f, 32, 0.95f, 0.01f, 1.15f, 0.3f, 0.2f, 0.03f, -1.f, 0, 0, kCap, 5ULL};
+    // Job 5: all-masked row -> kErr exact parity
+    h_params[5] = Params{0.8f, 16, 0.9f, 0.01f, 1.0f, 0.0f, 0.0f, 0.0f, -1.f, 0, 0, kCap, 6ULL};
+    // Job 6: slice-0 penalty overflow (>256 in slice 0) -> tests fallback with ZERO double-penalty!
+    h_params[6] = Params{0.8f, 16, 0.95f, 0.01f, 1.35f, 0.7f, 0.5f, 0.0f, -1.f, 0, 0, kCap, 7ULL};
+
+    std::vector<BuildJob> h_jobs = {
+        {0, 0, 0, 0, 0, 0, 0, 0},
+        {1, -1, pen_a_off, pen_a_n, 1, 0, 1, 0},
+        {2, 0, pen_a_off, pen_a_n, 2, 0, 2, 0},
+        {3, 0, pen_a_off, pen_a_n, 3, 0, 3, 0},
+        {4, 0, pen_a_off, pen_a_n, 4, 1, 4, 0},
+        {5, 1, pen_a_off, pen_a_n, 5, 0, 5, 0},
+        {6, 0, pen_b_off, pen_b_n, 6, 0, 6, 0},
+    };
+
+    float *d_rows_sl = nullptr, *d_rows_ref = nullptr;
+    uint32_t* d_masks = nullptr;
+    int32_t *d_pt = nullptr, *d_pc = nullptr;
+    BuildJob* d_jobs = nullptr;
+    Params* d_params = nullptr;
+    RowDist *d_dist_sl = nullptr, *d_dist_ref = nullptr;
+    int32_t *d_ids_sl = nullptr, *d_ids_ref = nullptr;
+    double *d_e_sl = nullptr, *d_e_ref = nullptr;
+    uint64_t* d_pkeys = nullptr;
+    uint32_t* d_pfb = nullptr;
+
+    VX_CK(cudaMalloc(&d_rows_sl, h_rows.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_rows_ref, h_rows.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_masks, h_masks.size() * sizeof(uint32_t)));
+    VX_CK(cudaMalloc(&d_pt, h_pt.size() * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_pc, h_pc.size() * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_jobs, h_jobs.size() * sizeof(BuildJob)));
+    VX_CK(cudaMalloc(&d_params, h_params.size() * sizeof(Params)));
+    VX_CK(cudaMalloc(&d_dist_sl, kJobs * sizeof(RowDist)));
+    VX_CK(cudaMalloc(&d_dist_ref, kJobs * sizeof(RowDist)));
+    VX_CK(cudaMalloc(&d_ids_sl, static_cast<size_t>(kJobs) * kCap * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_ids_ref, static_cast<size_t>(kJobs) * kCap * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_e_sl, static_cast<size_t>(kJobs) * kCap * sizeof(double)));
+    VX_CK(cudaMalloc(&d_e_ref, static_cast<size_t>(kJobs) * kCap * sizeof(double)));
+    VX_CK(cudaMalloc(&d_pkeys, static_cast<size_t>(kJobs) * kSlicedTopKSlices * kSlicedTopKStride * sizeof(uint64_t)));
+    VX_CK(cudaMalloc(&d_pfb, kJobs * sizeof(uint32_t)));
+
+    VX_CK(cudaMemcpy(d_rows_sl, h_rows.data(), h_rows.size() * sizeof(float), cudaMemcpyHostToDevice));
+    VX_CK(cudaMemcpy(d_rows_ref, h_rows.data(), h_rows.size() * sizeof(float), cudaMemcpyHostToDevice));
+    VX_CK(cudaMemcpy(d_masks, h_masks.data(), h_masks.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    VX_CK(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    VX_CK(cudaMemcpy(d_pc, h_pc.data(), h_pc.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    VX_CK(cudaMemcpy(d_jobs, h_jobs.data(), h_jobs.size() * sizeof(BuildJob), cudaMemcpyHostToDevice));
+    VX_CK(cudaMemcpy(d_params, h_params.data(), h_params.size() * sizeof(Params), cudaMemcpyHostToDevice));
+    VX_CK(cudaMemset(d_pfb, 0, kJobs * sizeof(uint32_t)));
+
+    ds_topk_sliced_stage1_kernel<<<dim3(kSlicedTopKSlices, kJobs), 256>>>(
+        d_jobs, d_params, d_rows_sl, V, kCap, d_pkeys, d_pfb, 0, d_masks, d_pt, d_pc);
+    ds_topk_sliced_stage2_kernel<<<kJobs, 256>>>(
+        d_jobs, d_params, d_rows_sl, V, d_masks, d_pt, d_pc, d_dist_sl, d_ids_sl, d_e_sl, kCap, d_pkeys, d_pfb);
+    ds_build<<<kJobs, kBuildBlock>>>(
+        d_jobs, d_params, d_rows_ref, V, d_masks, d_pt, d_pc, d_dist_ref, d_ids_ref, d_e_ref, kCap);
+    VX_CK(cudaDeviceSynchronize());
+
+    std::vector<RowDist> h_dsl(kJobs), h_dref(kJobs);
+    std::vector<int32_t> h_isl(static_cast<size_t>(kJobs) * kCap), h_iref(static_cast<size_t>(kJobs) * kCap);
+    std::vector<double> h_esl(static_cast<size_t>(kJobs) * kCap), h_eref(static_cast<size_t>(kJobs) * kCap);
+    std::vector<uint32_t> h_fb(kJobs);
+    VX_CK(cudaMemcpy(h_dsl.data(), d_dist_sl, kJobs * sizeof(RowDist), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(h_dref.data(), d_dist_ref, kJobs * sizeof(RowDist), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(h_isl.data(), d_ids_sl, h_isl.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(h_iref.data(), d_ids_ref, h_iref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(h_esl.data(), d_e_sl, h_esl.size() * sizeof(double), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(h_eref.data(), d_e_ref, h_eref.size() * sizeof(double), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(h_fb.data(), d_pfb, kJobs * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+
+    int mismatch = 0;
+    int fused_jobs = 0;
+    for (int j = 0; j < kJobs; ++j) {
+      if (j <= 5 && h_fb[j] == 0u) ++fused_jobs;
+      if (j == 6 && h_fb[j] == 0u) ++mismatch;  // job 6 MUST trigger slice-pen overflow fallback
+      if (h_dsl[j].mode != h_dref[j].mode || h_dsl[j].n != h_dref[j].n) {
+        ++mismatch;
+        continue;
+      }
+      if (h_dsl[j].mode == kList) {
+        if (std::fabs(h_dsl[j].S - h_dref[j].S) > 1e-10 * std::max(1.0, h_dref[j].S)) ++mismatch;
+        for (int i = 0; i < h_dsl[j].n; ++i) {
+          const size_t idx = static_cast<size_t>(j) * kCap + i;
+          if (h_isl[idx] != h_iref[idx] || std::fabs(h_esl[idx] - h_eref[idx]) > 1e-12) {
+            ++mismatch;
+            break;
+          }
+        }
+      }
+    }
+    const bool ok = (mismatch == 0 && fused_jobs == 6);
+    if (!ok) ++fails;
+    std::printf("%s topk-sliced-pass1-mask-pen V=%d: fused=%d/6, overflow_fb=%u, mismatches=%d\n",
+                ok ? "ok  " : "FAIL", V, fused_jobs, h_fb[6], mismatch);
+    std::fflush(stdout);
+
+    cudaFree(d_pfb);
+    cudaFree(d_pkeys);
+    cudaFree(d_e_ref);
+    cudaFree(d_e_sl);
+    cudaFree(d_ids_ref);
+    cudaFree(d_ids_sl);
+    cudaFree(d_dist_ref);
+    cudaFree(d_dist_sl);
+    cudaFree(d_params);
+    cudaFree(d_jobs);
+    cudaFree(d_pc);
+    cudaFree(d_pt);
+    cudaFree(d_masks);
+    cudaFree(d_rows_ref);
+    cudaFree(d_rows_sl);
+  };
+
+  run_vocab(65536);
+  run_vocab(248320);
+  return fails;
+}
+
 }  // namespace vx::gpu

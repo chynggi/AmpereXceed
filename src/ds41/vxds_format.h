@@ -5,10 +5,15 @@
 //   3. Legacy VXDS v1 (`*.vxds` / `*.vxengram` / `*.vxvis`, 64-byte aligned binary shards)
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+namespace vx::fitq2 {
+class Fitq2Model;
+}
 
 namespace vx::ds41 {
 
@@ -150,6 +155,7 @@ enum class SourceFormat : uint32_t {
   Vxds = 1,
   VtqGguf = 2,
   RawSafetensors = 3,
+  Fitq2 = 4,
 };
 
 struct ResolvedDs41Paths {
@@ -210,6 +216,10 @@ class VxdsShard {
   bool open_safetensors_dir(const std::filesystem::path& dir_or_entry_path,
                             const std::filesystem::path& engram_meta_bin_opt = {},
                             std::string* err = nullptr);
+  // Opens a native FITQ 2.0 `deepseek_v41` directory (`fitq_manifest.json` + sharded `.safetensors`).
+  bool open_fitq2_dir(const std::filesystem::path& dir_or_manifest_path,
+                      const std::filesystem::path& engram_meta_bin_opt = {},
+                      std::string* err = nullptr);
 
   // In-memory streamed shard builder (used by 2-Node PP worker `vx ds41-pp-worker` for 0-disk 1-hop RDMA loading).
   void open_memory_begin(SourceFormat fmt,
@@ -229,7 +239,9 @@ class VxdsShard {
 
   void close();
 
-  bool is_open() const { return !tensors_.empty() || base_ != nullptr; }
+  bool is_open() const { return !tensors_.empty() || base_ != nullptr || fitq2_ != nullptr; }
+  bool is_fitq2() const { return fitq2_ != nullptr; }
+  const vx::fitq2::Fitq2Model* fitq2() const { return fitq2_.get(); }
   SourceFormat source_format() const { return format_; }
   ShardKind kind() const { return kind_; }
   const std::string& metadata_json() const { return meta_json_; }
@@ -282,6 +294,7 @@ class VxdsShard {
   bool memory_backed_ = false;
   uint32_t expected_split_count_ = 0;
   std::vector<uint8_t> seen_split_nos_;
+  std::shared_ptr<vx::fitq2::Fitq2Model> fitq2_;
 };
 
 // Locate a bundled DeepSeek-V4.1 asset (e.g. `deepseek_v41_engram_meta.bin`, `deepseek_v41_popularity_L0_39.bin`)

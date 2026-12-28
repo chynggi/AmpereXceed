@@ -35,6 +35,7 @@
 #include <type_traits>
 
 #include "arch/blackwell/bw_common_sm120.cuh"
+#include "arch/blackwell/bw_tma_reduce.cuh"
 #include "gpu/arch_policy.cuh"
 #include "kern/hc3_expert.cuh"
 #include "kern/pf_gemm.cuh"
@@ -558,7 +559,7 @@ struct alignas(128) BwFp4Smem {
 //     Family 2 (Large 81 KiB Dynamic SMEM, 512t, 3-Stage 1-Barrier Ring): `128x256` 1T / `128x128` 2T
 //     (ported from BlackwellXceed-Dense bxd-v031 -> 1,240-1,343 TFLOPS on RTX 5090!).
 // =================================================================================================
-template <Fp4WeightLayout WLAY, bool TWO_TERM, int BM, int BN, bool SPLIT_K = false>
+template <Fp4WeightLayout WLAY, bool TWO_TERM, int BM, int BN, bool SPLIT_K = false, bool USE_TMA_REDUCE = false>
 __global__ void __launch_bounds__(256, 2) k_bw_fp4_dense_sm120(
     const vx::kern::PfGemmArgs a,
     const uint8_t* __restrict__ w_scales_opt,
@@ -774,6 +775,52 @@ __global__ void __launch_bounds__(256, 2) k_bw_fp4_dense_sm120(
     }
   }
   vx::gpu::cp_async_wait<0>();
+
+  if constexpr (SPLIT_K && USE_TMA_REDUCE) {
+    // Hardware TMA Reduce-Add Split-K epilogue (`cp.reduce.async.bulk...add.f32`, linear store only):
+    // Reuses freed SMEM in bounded row chunks -> ZERO extra SMEM, ZERO partial workspace, ZERO combine pass!
+    __syncthreads();
+    static constexpr int kChunkRows = (sizeof(sm) >= static_cast<size_t>(64 * BN) * sizeof(float)) ? 64 : 32;
+    static_assert(sizeof(sm) >= static_cast<size_t>(kChunkRows * BN) * sizeof(float),
+                  "SMEM must fit kChunkRows x BN float staging tile for TMA Reduce-Add");
+    float* sm_ep = reinterpret_cast<float*>(&sm);
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int n_valid_n = min(BN, N - row_begin);
+    for (int r_chunk = 0; r_chunk < BM; r_chunk += kChunkRows) {
+      const int chunk_m = min(kChunkRows, max(0, ntok - r_chunk));
+      if (chunk_m <= 0 || n_valid_n <= 0) break;
+#pragma unroll
+      for (int mm = 0; mm < kMmaM; ++mm) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int tok_loc = warp_m * kWM + mm * 16 + group + h * 8;
+          if (tok_loc < r_chunk || tok_loc >= r_chunk + chunk_m) continue;
+          const int local_m = tok_loc - r_chunk;
+          const int orow = token_begin + tok_loc;
+          const float row_sc = xs_opt ? (__ldg(xs_opt + orow) * kPfX4Fp4PostScale * out_scale) : out_scale;
+#pragma unroll
+          for (int mn = 0; mn < kMmaN; ++mn) {
+            const int local_c = warp_n * kWN + mn * 8 + tig * 2;
+            if (local_c + 1 < n_valid_n) {
+              sm_ep[local_m * BN + local_c + 0] = acc[mm][mn][h * 2 + 0] * row_sc;
+              sm_ep[local_m * BN + local_c + 1] = acc[mm][mn][h * 2 + 1] * row_sc;
+            } else if (local_c < n_valid_n) {
+              sm_ep[local_m * BN + local_c + 0] = acc[mm][mn][h * 2 + 0] * row_sc;
+            }
+          }
+        }
+      }
+      bw_tma_reduce_add_rows_f32(
+          a.y + static_cast<int64_t>(token_begin + r_chunk) * a.ldy + row_begin,
+          a.ldy,
+          sm_ep,
+          BN,
+          chunk_m,
+          n_valid_n);
+    }
+    return;
+  }
 
   if constexpr (SPLIT_K) {
     const int split_id = static_cast<int>(blockIdx.y);
@@ -2279,7 +2326,8 @@ inline void launch_bw_fp4_dense_adaptive(
     const uint8_t* a1_codes, const uint8_t* a1_scales,
     const uint8_t* a2_codes, const uint8_t* a2_scales,
     const float* xs_opt, float out_scale,
-    int dev, const DeviceTraits& dt, cudaStream_t s) {
+    int dev, const DeviceTraits& dt, cudaStream_t s,
+    bool det_mode = false) {
   static constexpr bool kIsMx = fp4_layout_is_mxfp4(WLAY);
   const int M = a.n_tok;
   const int N = a.M;
@@ -2346,6 +2394,25 @@ inline void launch_bw_fp4_dense_adaptive(
     const int base_ctas = ((M + kBmS - 1) / kBmS) * ((N + kBnS - 1) / kBnS);
     const int target_ctas = std::max(1, dt.sms * 2);
     if (bw_w4a4_splitk_enabled() && base_ctas > 0 && base_ctas < target_ctas && nkt >= 4) {
+      const int want_s_tma = (target_ctas + base_ctas - 1) / base_ctas;
+      const int S_tma = std::min({8, nkt / 2, want_s_tma});
+      const auto tma_plan = plan_blackwell_splitk_tma_reduce(
+          dt.cc, compiled_binary_has_tma_reduce_add(), det_mode, S_tma,
+          /*n_segs=*/1, /*elem_bytes=*/4, reinterpret_cast<uintptr_t>(a.y),
+          M, N, a.ldy, /*accumulate=*/false,
+          /*linear_epilogue=*/(a.epi == 0 && a.mode == vx::kern::PF_OUT_STORE),
+          bw_tma_reduce_env_enabled());
+      if (tma_plan.use_tma_reduce) {
+        if (!tma_plan.need_zero_dst ||
+            cudaMemsetAsync(a.y, 0, static_cast<size_t>(M) * static_cast<size_t>(a.ldy) * sizeof(float), s) == cudaSuccess) {
+          const dim3 grid(static_cast<unsigned>(base_ctas), static_cast<unsigned>(S_tma));
+          k_bw_fp4_dense_sm120<WLAY, TWO_TERM, kBmS, kBnS, true, true><<<grid, 256, 0, s>>>(
+              a, w_scales_opt, a1_codes, a1_scales, a2_codes, a2_scales, xs_opt, out_scale, gm_compact,
+              S_tma, nullptr, nullptr);
+          return;
+        }
+        (void)cudaGetLastError();
+      }
       const BwFp4SplitKScratch sk = get_bw_fp4_splitk_scratch(dev, s);
       const int max_sk_slots = TWO_TERM ? (sk.max_tile_splits * 2) : sk.max_tile_splits;
       if (sk.d_partial && sk.d_cnt && base_ctas <= sk.max_tiles && max_sk_slots >= base_ctas * 2) {
@@ -2353,14 +2420,14 @@ inline void launch_bw_fp4_dense_adaptive(
         const int S = std::min({8, nkt / 2, max_sk_slots / base_ctas, want_s});
         if (S >= 2) {
           const dim3 grid(static_cast<unsigned>(base_ctas), static_cast<unsigned>(S));
-          k_bw_fp4_dense_sm120<WLAY, TWO_TERM, kBmS, kBnS, true><<<grid, 256, 0, s>>>(
+          k_bw_fp4_dense_sm120<WLAY, TWO_TERM, kBmS, kBnS, true, false><<<grid, 256, 0, s>>>(
               a, w_scales_opt, a1_codes, a1_scales, a2_codes, a2_scales, xs_opt, out_scale, gm_compact,
               S, sk.d_partial, sk.d_cnt);
           return;
         }
       }
     }
-    k_bw_fp4_dense_sm120<WLAY, TWO_TERM, kBmS, kBnS, false><<<static_cast<unsigned>(base_ctas), 256, 0, s>>>(
+    k_bw_fp4_dense_sm120<WLAY, TWO_TERM, kBmS, kBnS, false, false><<<static_cast<unsigned>(base_ctas), 256, 0, s>>>(
         a, w_scales_opt, a1_codes, a1_scales, a2_codes, a2_scales, xs_opt, out_scale, gm_compact);
   };
 
@@ -2498,7 +2565,8 @@ inline bool launch_bw_pf_fp4_gguf(const vx::kern::PfGemmArgs& a, dim3 grid, cuda
 
   const float* xs_opt = use_raw ? nullptr : a.xs;
   launch_bw_fp4_dense_adaptive<WLAY, TWO_TERM>(
-      a, nullptr, sc.a1_codes, sc.a1_scales, sc.a2_codes, sc.a2_scales, xs_opt, 1.0f, dev, dt, s);
+      a, nullptr, sc.a1_codes, sc.a1_scales, sc.a2_codes, sc.a2_scales, xs_opt, 1.0f, dev, dt, s,
+      /*det_mode=*/(a.exact_f32 != 0));
   return true;
 }
 
@@ -2507,7 +2575,8 @@ template <Fp4WeightLayout WLAY, bool TWO_TERM = false>
 inline bool launch_bw_raw_fp4_linear(
     const uint8_t* w_codes, const uint8_t* w_scales, int N, int K,
     const float* x, int64_t ldx, int M,
-    float* y, int64_t ldy, float out_scale, int epi, cudaStream_t s) {
+    float* y, int64_t ldy, float out_scale, int epi, cudaStream_t s,
+    bool det_mode = false) {
   static_assert(WLAY == Fp4WeightLayout::RawMxfp4 || WLAY == Fp4WeightLayout::RawNvfp4,
                 "launch_bw_raw_fp4_linear requires RawMxfp4 or RawNvfp4");
   if (M <= 0 || N <= 0 || K <= 0 || (K & 127) != 0) return false;
@@ -2548,7 +2617,7 @@ inline bool launch_bw_raw_fp4_linear(
   a.epi = epi;
 
   launch_bw_fp4_dense_adaptive<WLAY, TWO_TERM>(
-      a, w_scales, sc.a1_codes, sc.a1_scales, sc.a2_codes, sc.a2_scales, nullptr, out_scale, dev, dt, s);
+      a, w_scales, sc.a1_codes, sc.a1_scales, sc.a2_codes, sc.a2_scales, nullptr, out_scale, dev, dt, s, det_mode);
   return true;
 }
 

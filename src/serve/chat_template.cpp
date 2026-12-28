@@ -63,10 +63,85 @@ std::string rewrite_py_str_format(const std::string& src) {
   return out;
 }
 
+// Rewrite Jinja2 `is [not] sameas <val>` tests (used by official Muse-Glimmer-1.5 chat_template.jinja)
+// into minja-supported strict equality / `is [not] none` expressions without mutating string literals.
+std::string rewrite_jinja_sameas(const std::string& src) {
+  if (src.find("sameas") == std::string::npos) return src;
+  auto is_ident = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+  };
+  auto is_ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  auto match_word = [&](size_t pos, std::string_view word) -> bool {
+    if (pos + word.size() > src.size()) return false;
+    if (src.compare(pos, word.size(), word) != 0) return false;
+    if (pos > 0 && is_ident(src[pos - 1])) return false;
+    if (pos + word.size() < src.size() && is_ident(src[pos + word.size()])) return false;
+    return true;
+  };
+  std::string out;
+  out.reserve(src.size() + 32);
+  const size_t n = src.size();
+  size_t i = 0;
+  while (i < n) {
+    const char c = src[i];
+    if (c == '\'' || c == '"') {
+      out.push_back(src[i++]);
+      while (i < n) {
+        if (src[i] == '\\' && i + 1 < n) {
+          out.push_back(src[i++]);
+          out.push_back(src[i++]);
+          continue;
+        }
+        const char ch = src[i++];
+        out.push_back(ch);
+        if (ch == c) break;
+      }
+      continue;
+    }
+    if (match_word(i, "is")) {
+      size_t p = i + 2;
+      if (p < n && is_ws(src[p])) {
+        while (p < n && is_ws(src[p])) ++p;
+        bool negated = false;
+        if (match_word(p, "not")) {
+          negated = true;
+          p += 3;
+          while (p < n && is_ws(src[p])) ++p;
+        }
+        if (match_word(p, "sameas")) {
+          p += 6;
+          size_t ws_start = p;
+          while (p < n && is_ws(src[p])) ++p;
+          if (p > ws_start && (match_word(p, "none") || match_word(p, "None"))) {
+            out += negated ? "is not none" : "is none";
+            i = p + 4;
+            continue;
+          }
+          if (p > ws_start && (match_word(p, "false") || match_word(p, "False"))) {
+            out += negated ? "!= false" : "== false";
+            i = p + 5;
+            continue;
+          }
+          if (p > ws_start && (match_word(p, "true") || match_word(p, "True"))) {
+            out += negated ? "!= true" : "== true";
+            i = p + 4;
+            continue;
+          }
+          out += negated ? "!=" : "==";
+          i = ws_start;
+          continue;
+        }
+      }
+    }
+    out.push_back(src[i++]);
+  }
+  return out;
+}
+
 }  // namespace
 
 ChatTemplate::ChatTemplate(const std::string& source, const std::string& bos_text, const std::string& eos_text)
-    : t_(std::make_unique<minja::chat_template>(rewrite_py_str_format(source), bos_text, eos_text)) {}
+    : t_(std::make_unique<minja::chat_template>(rewrite_jinja_sameas(rewrite_py_str_format(source)), bos_text, eos_text)) {}
 
 ChatTemplate::~ChatTemplate() = default;
 

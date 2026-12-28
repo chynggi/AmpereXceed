@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 1.0.1 LANGUAGES CXX)
+project(CUDAXceed VERSION 1.1.0 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
-# Architecture forks (VoltaXceed / AmpereXceed / AdaXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
+# Architecture forks (VoltaXceed / TuringXceed / AmpereXceed / AdaXceed / HopperXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
 include(cmake/arch_pack.cmake)
 if(DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH)
   set(VX_CUDA_ARCH "${CX_CUDA_ARCH}")
@@ -77,6 +77,9 @@ if(NOT DEFINED CX_BRAND_NAME OR "${CX_BRAND_NAME}" STREQUAL "")
   elseif(CX_ARCH_PACK STREQUAL "ada")
     set(CX_BRAND_NAME "AdaXceed")
     set(CX_BRAND_SLUG "adaxceed")
+  elseif(CX_ARCH_PACK STREQUAL "hopper")
+    set(CX_BRAND_NAME "HopperXceed")
+    set(CX_BRAND_SLUG "hopperxceed")
   elseif(CX_ARCH_PACK STREQUAL "blackwell")
     set(CX_BRAND_NAME "BlackwellXceed")
     set(CX_BRAND_SLUG "blackwellxceed")
@@ -278,7 +281,7 @@ if(VX_CUDA)
     set(VX_CUDA_ARCH "${VX_CUDA_ARCHS}")
   endif()
   if(NOT DEFINED VX_CUDA_ARCH)
-    set(_VX_CANDIDATE_ARCHS "61-real;70-real;75-real;80-real;86-real;87-real;89-real;90a-real;100a-real;120a-real;121a-real;90-virtual;120-virtual")
+    set(_VX_CANDIDATE_ARCHS "61-real;70-real;75-real;80-real;86-real;87-real;89-real;90a-real;100a-real;103a-real;120a-real;121a-real;90-virtual;120-virtual")
     set(_VX_MULTI_ARCHS "")
     if(_VX_NVCC_GPU_CODES)
       foreach(_VX_CAND IN LISTS _VX_CANDIDATE_ARCHS)
@@ -320,7 +323,7 @@ if(VX_CUDA)
             if(_VX_CC MATCHES "^([0-9]+)\\.([0-9]+)$")
               set(_VX_CC_NUM "${CMAKE_MATCH_1}${CMAKE_MATCH_2}")
               if(_VX_CC_NUM GREATER_EQUAL 61)
-                if(_VX_CC_NUM STREQUAL "90" OR _VX_CC_NUM STREQUAL "100" OR _VX_CC_NUM STREQUAL "120" OR _VX_CC_NUM STREQUAL "121")
+                if(_VX_CC_NUM STREQUAL "90" OR _VX_CC_NUM STREQUAL "100" OR _VX_CC_NUM STREQUAL "103" OR _VX_CC_NUM STREQUAL "120" OR _VX_CC_NUM STREQUAL "121")
                   list(APPEND _VX_DETECTED_ARCHS "${_VX_CC_NUM}a-real")
                 else()
                   list(APPEND _VX_DETECTED_ARCHS "${_VX_CC_NUM}-real")
@@ -399,7 +402,7 @@ if(VX_CUDA)
             if(_VX_NS_CC MATCHES "^([0-9]+)\\.([0-9]+)$")
               set(_VX_NS_NUM "${CMAKE_MATCH_1}${CMAKE_MATCH_2}")
               if(_VX_NS_NUM GREATER_EQUAL 61)
-                if(_VX_NS_NUM STREQUAL "90" OR _VX_NS_NUM STREQUAL "100" OR _VX_NS_NUM STREQUAL "120" OR _VX_NS_NUM STREQUAL "121")
+                if(_VX_NS_NUM STREQUAL "90" OR _VX_NS_NUM STREQUAL "100" OR _VX_NS_NUM STREQUAL "103" OR _VX_NS_NUM STREQUAL "120" OR _VX_NS_NUM STREQUAL "121")
                   list(APPEND _VX_NAT_ITEMS "${_VX_NS_NUM}a-real")
                 else()
                   list(APPEND _VX_NAT_ITEMS "${_VX_NS_NUM}-real")
@@ -437,11 +440,13 @@ if(VX_CUDA)
       list(APPEND _VX_NORM_ARCHS "90a-real")
     elseif(_VX_ARCH_ITEM STREQUAL "100-real")
       list(APPEND _VX_NORM_ARCHS "100a-real")
+    elseif(_VX_ARCH_ITEM STREQUAL "103-real")
+      list(APPEND _VX_NORM_ARCHS "103a-real")
     elseif(_VX_ARCH_ITEM STREQUAL "120-real")
       list(APPEND _VX_NORM_ARCHS "120a-real")
     elseif(_VX_ARCH_ITEM STREQUAL "121-real")
       list(APPEND _VX_NORM_ARCHS "121a-real")
-    elseif(_VX_ARCH_ITEM STREQUAL "90" OR _VX_ARCH_ITEM STREQUAL "100" OR _VX_ARCH_ITEM STREQUAL "120" OR _VX_ARCH_ITEM STREQUAL "121")
+    elseif(_VX_ARCH_ITEM STREQUAL "90" OR _VX_ARCH_ITEM STREQUAL "100" OR _VX_ARCH_ITEM STREQUAL "103" OR _VX_ARCH_ITEM STREQUAL "120" OR _VX_ARCH_ITEM STREQUAL "121")
       message(STATUS "VX_CUDA_ARCH: preserving '${_VX_ARCH_ITEM}' (SASS + PTX without 'a' tensor-core ISA extensions; pass '${_VX_ARCH_ITEM}a-real;${_VX_ARCH_ITEM}-virtual' for sm_${_VX_ARCH_ITEM}a instructions + PTX).")
       list(APPEND _VX_NORM_ARCHS "${_VX_ARCH_ITEM}")
     elseif(_VX_ARCH_ITEM MATCHES "^([0-9]+)a-virtual$")
@@ -588,6 +593,9 @@ if(VX_CUDA)
     VX_CUDA_VERSION_MINOR=${_VX_EFF_CUDA_MINOR}
     VX_COMPILED_CUDA_ARCHS="${_VX_COMPILED_ARCHS_CSV}"
   )
+  if(VX_CUDA_ARCH STREQUAL "61-real" OR VX_CUDA_ARCH STREQUAL "61")
+    add_compile_definitions(CX_PDL_SM61_RESTRICT=1)
+  endif()
 else()
   add_compile_definitions(VX_COMPILED_CUDA_ARCHS="none")
 endif()
@@ -605,6 +613,7 @@ if(NOT CX_ENABLE_MOE_MODELS)
     src/core/json.cpp
     src/core/sha256.cpp
     src/fitq/fitq_file.cpp
+    src/fitq/fitq2_file.cpp
     src/quant/dequant.cpp
     src/gguf/gguf.cpp
     src/probe/probe_host.cpp
@@ -665,6 +674,29 @@ if(NOT CX_ENABLE_MOE_MODELS)
   add_test(NAME vx-ada-policy-fixture COMMAND vx-ada-policy-fixture)
   set_tests_properties(vx-ada-policy-fixture PROPERTIES TIMEOUT 60)
 
+  add_executable(vx-hopper-policy-fixture tests/hopper_policy_fixture.cpp)
+  target_include_directories(vx-hopper-policy-fixture PRIVATE src)
+  target_link_libraries(vx-hopper-policy-fixture PRIVATE vxhost)
+  add_test(NAME vx-hopper-policy-fixture COMMAND vx-hopper-policy-fixture)
+  set_tests_properties(vx-hopper-policy-fixture PROPERTIES TIMEOUT 60)
+
+  add_executable(vx-fitq2-conformance-fixture tests/fitq2_conformance_fixture.cpp)
+  target_include_directories(vx-fitq2-conformance-fixture PRIVATE src)
+  target_include_directories(vx-fitq2-conformance-fixture SYSTEM PRIVATE third_party)
+  target_link_libraries(vx-fitq2-conformance-fixture PRIVATE vxhost)
+  add_test(NAME vx-fitq2-conformance-fixture COMMAND vx-fitq2-conformance-fixture)
+  set_tests_properties(vx-fitq2-conformance-fixture PROPERTIES TIMEOUT 60)
+
+  add_executable(vx-silicon-atlas-policy-fixture tests/silicon_atlas_policy_fixture.cpp)
+  target_include_directories(vx-silicon-atlas-policy-fixture PRIVATE src)
+  target_link_libraries(vx-silicon-atlas-policy-fixture PRIVATE vxhost)
+  if(VX_CUDA)
+    target_compile_definitions(vx-silicon-atlas-policy-fixture PRIVATE VX_HAVE_CUDA=1)
+    target_link_libraries(vx-silicon-atlas-policy-fixture PRIVATE vxcuda)
+  endif()
+  add_test(NAME vx-silicon-atlas-policy-fixture COMMAND vx-silicon-atlas-policy-fixture)
+  set_tests_properties(vx-silicon-atlas-policy-fixture PROPERTIES TIMEOUT 60)
+
   include(GNUInstallDirs)
   set(_VX_INSTALL_BINS vx)
   if(MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8.manifest")
@@ -694,6 +726,7 @@ add_library(vxhost STATIC
   src/core/json.cpp
   src/core/sha256.cpp
   src/fitq/fitq_file.cpp
+  src/fitq/fitq2_file.cpp
   src/quant/dequant.cpp
   src/gguf/gguf.cpp
   src/model/qwen4exp.cpp
@@ -739,6 +772,13 @@ if(VX_CUDA)
   else()
     set(_CX_DFLASH2_SRC src/spec/dflash2_stub.cpp)
   endif()
+  add_library(vxfitq2_cuda STATIC
+    src/gpu/gpu_fitq2_moe.cu
+  )
+  target_compile_definitions(vxfitq2_cuda PRIVATE VX_HAVE_CUDA=1)
+  target_include_directories(vxfitq2_cuda PUBLIC src)
+  target_link_libraries(vxfitq2_cuda PUBLIC vxhost CUDA::cudart_static)
+
   add_library(vxcuda STATIC
     src/probe/probe_cuda.cu
     src/gpu/engine.cu
@@ -755,6 +795,7 @@ if(VX_CUDA)
     src/gpu/engine_hc3_expert.cu
     src/gpu/engine_kcheck.cu
     src/gpu/engine_pf_gemm.cu
+    src/gpu/qwen4_fitq2_engine.cu
     src/prefill/tpep_pf_ops.cu
     src/vision/vision_cuda.cu
     ${_CX_DFLASH2_SRC})
@@ -763,7 +804,7 @@ if(VX_CUDA)
     target_compile_definitions(vxcuda PRIVATE "VX_CUDA_BIN_DIR=\"${CUDAToolkit_BIN_DIR}\"")
   endif()
   target_include_directories(vxcuda PUBLIC src)
-  target_link_libraries(vxcuda PUBLIC vxhost CUDA::cudart_static)  # static runtime, no other CUDA library
+  target_link_libraries(vxcuda PUBLIC vxfitq2_cuda vxhost CUDA::cudart_static)  # static runtime, no other CUDA library
   target_compile_definitions(vx PRIVATE VX_HAVE_CUDA=1 VX_SERVE_GPU=1)
   target_link_libraries(vx PRIVATE vxcuda)
   target_sources(vx PRIVATE
@@ -874,6 +915,22 @@ if(VX_CUDA)
 endif()
 add_test(NAME vx-fitq1-conformance-fixture COMMAND vx-fitq1-conformance-fixture)
 
+add_executable(vx-fitq2-conformance-fixture tests/fitq2_conformance_fixture.cpp)
+target_include_directories(vx-fitq2-conformance-fixture PRIVATE src)
+target_include_directories(vx-fitq2-conformance-fixture SYSTEM PRIVATE third_party)
+target_link_libraries(vx-fitq2-conformance-fixture PRIVATE vxhost)
+add_test(NAME vx-fitq2-conformance-fixture COMMAND vx-fitq2-conformance-fixture)
+
+add_executable(vx-fitq2-moe-fixture tests/fitq2_moe_fixture.cpp)
+target_include_directories(vx-fitq2-moe-fixture PRIVATE src)
+target_include_directories(vx-fitq2-moe-fixture SYSTEM PRIVATE third_party)
+target_link_libraries(vx-fitq2-moe-fixture PRIVATE vxhost)
+if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
+  target_compile_definitions(vx-fitq2-moe-fixture PRIVATE CX_ENABLE_DS41=1)
+endif()
+add_test(NAME vx-fitq2-moe-fixture COMMAND vx-fitq2-moe-fixture)
+set_tests_properties(vx-fitq2-moe-fixture PROPERTIES TIMEOUT 60)
+
 add_executable(vx-vision-fixture tests/vision_fixture.cpp)
 target_include_directories(vx-vision-fixture PRIVATE src)
 target_link_libraries(vx-vision-fixture PRIVATE vxhost vxserve)
@@ -919,11 +976,76 @@ target_link_libraries(vx-ada-policy-fixture PRIVATE vxhost)
 add_test(NAME vx-ada-policy-fixture COMMAND vx-ada-policy-fixture)
 set_tests_properties(vx-ada-policy-fixture PROPERTIES TIMEOUT 60)
 
+add_executable(vx-hopper-policy-fixture tests/hopper_policy_fixture.cpp)
+target_include_directories(vx-hopper-policy-fixture PRIVATE src)
+target_link_libraries(vx-hopper-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-hopper-policy-fixture COMMAND vx-hopper-policy-fixture)
+set_tests_properties(vx-hopper-policy-fixture PROPERTIES TIMEOUT 60)
+
 add_executable(vx-blackwell-profile-fixture tests/blackwell_profile_fixture.cpp)
 target_include_directories(vx-blackwell-profile-fixture PRIVATE src)
 target_link_libraries(vx-blackwell-profile-fixture PRIVATE vxhost)
 add_test(NAME vx-blackwell-profile-fixture COMMAND vx-blackwell-profile-fixture)
 set_tests_properties(vx-blackwell-profile-fixture PROPERTIES TIMEOUT 60)
+
+add_executable(vx-blackwell-wave4-policy-fixture tests/blackwell_wave4_policy_fixture.cpp)
+target_include_directories(vx-blackwell-wave4-policy-fixture PRIVATE src)
+target_link_libraries(vx-blackwell-wave4-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-blackwell-wave4-policy-fixture COMMAND vx-blackwell-wave4-policy-fixture)
+set_tests_properties(vx-blackwell-wave4-policy-fixture PROPERTIES TIMEOUT 60)
+
+add_executable(vx-silicon-atlas-policy-fixture tests/silicon_atlas_policy_fixture.cpp)
+target_include_directories(vx-silicon-atlas-policy-fixture PRIVATE src)
+target_link_libraries(vx-silicon-atlas-policy-fixture PRIVATE vxhost)
+if(VX_CUDA)
+  target_compile_definitions(vx-silicon-atlas-policy-fixture PRIVATE VX_HAVE_CUDA=1)
+  target_link_libraries(vx-silicon-atlas-policy-fixture PRIVATE vxcuda)
+endif()
+add_test(NAME vx-silicon-atlas-policy-fixture COMMAND vx-silicon-atlas-policy-fixture)
+set_tests_properties(vx-silicon-atlas-policy-fixture PROPERTIES TIMEOUT 60)
+
+add_executable(vx-phase1-roofline-fixture tests/phase1_roofline_fixture.cpp)
+target_include_directories(vx-phase1-roofline-fixture PRIVATE src)
+target_link_libraries(vx-phase1-roofline-fixture PRIVATE vxhost vxserve)
+add_test(NAME vx-phase1-roofline-fixture COMMAND vx-phase1-roofline-fixture)
+set_tests_properties(vx-phase1-roofline-fixture PROPERTIES TIMEOUT 60)
+
+add_test(
+  NAME vx-kernel-stack-ratchet-selftest
+  COMMAND ${CMAKE_COMMAND}
+    -DSELFTEST=ON
+    -DALLOWLIST=${CMAKE_CURRENT_SOURCE_DIR}/scripts/ptxas_spill_allowlist.json
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake
+)
+set_tests_properties(vx-kernel-stack-ratchet-selftest PROPERTIES TIMEOUT 30)
+
+if(VX_CUDA)
+  find_program(_VX_CUOBJDUMP NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}")
+  if(_VX_CUOBJDUMP)
+    set(_VX_STACK_RATCHET_FILTER "(k_head_proxy|k_g4_gemm_q8_0_tc_sm70|k_g4_moe_.*_tc_sm70|k_g4_flash_prefill_sm70|k_g4_.*_sm120|ds_topk_sliced_stage1_kernel|k_bw_tcgen05_.*|k_bw_tma_reduce_.*)")
+    add_custom_target(vx-kernel-stack-ratchet
+      COMMAND ${CMAKE_COMMAND}
+        -DBINARY=$<TARGET_FILE:vx>
+        -DCUOBJDUMP=${_VX_CUOBJDUMP}
+        -DMAX_STACK=0
+        "-DFILTER_REGEX=${_VX_STACK_RATCHET_FILTER}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake
+      DEPENDS vx
+      COMMENT "Auditing compiled CUDA binary kernel stack usage (STACK:0 ratchet) via cuobjdump -res-usage"
+      VERBATIM
+    )
+    add_test(
+      NAME vx-kernel-stack-ratchet
+      COMMAND ${CMAKE_COMMAND}
+        -DBINARY=$<TARGET_FILE:vx>
+        -DCUOBJDUMP=${_VX_CUOBJDUMP}
+        -DMAX_STACK=0
+        "-DFILTER_REGEX=${_VX_STACK_RATCHET_FILTER}"
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake
+    )
+    set_tests_properties(vx-kernel-stack-ratchet PROPERTIES TIMEOUT 120)
+  endif()
+endif()
 
 add_executable(vx-m5-mxfp4-cpu-fixture tests/m5_mxfp4_cpu_fixture.cpp)
 target_include_directories(vx-m5-mxfp4-cpu-fixture PRIVATE src)
@@ -1067,6 +1189,7 @@ set_tests_properties(
   vx-p1-lease-bulk-fixture
   vx-quant-30fmt-fixture
   vx-fitq1-conformance-fixture
+  vx-fitq2-conformance-fixture
   vx-vision-fixture
   vx-serve-protocol-fixture
   vx-solo-fixture

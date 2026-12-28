@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <format>
 #include <limits>
@@ -118,6 +119,8 @@ struct Scheduler::Cached {
   // KV precision and chunk policy belong to this scheduler/backend lifetime; preserve its producer as well.
   PrefillPath prefill_path = PrefillPath::Existing;
   std::string vision_key;         // empty for text-only entries; must match identically for multimodal reuse
+  uint64_t lora_version = 0;      // active LoRA epoch version at insertion (prevents stale KV reuse on swap)
+  uint64_t lora_state_hash = 0;   // active LoRA adapter/scale fingerprint at insertion
 };
 
 struct Scheduler::RadixNode {
@@ -130,6 +133,8 @@ struct Scheduler::RadixNode {
   std::string disk_path;       // non-empty when persisted in L3 NVMe disk cache
   uint64_t disk_token_hash = 0;
   PrefillPath prefill_path = PrefillPath::Existing;
+  uint64_t lora_version = 0;      // active LoRA epoch version at insertion
+  uint64_t lora_state_hash = 0;   // active LoRA adapter/scale fingerprint at insertion
   std::vector<float> logits;
   bool shared = false;
   uint64_t last = 0;
@@ -191,6 +196,14 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
       disk_cache_ = PrefixDiskCache(dir, static_cast<uint64_t>(max_gb * 1024.0 * 1024.0 * 1024.0));
     }
   }
+  try {
+    lora_json_ = b_.lora_json();
+    lora_adapters_ = b_.lora_adapters_state();
+  } catch (...) {
+    lora_json_ = "{\"adapters\":[]}";
+    lora_adapters_.clear();
+  }
+  (void)sync_lora_epoch(lora_adapters_);
   if (radix_on_) {
     b_.set_kv_evict_callback([this](int need_pages) { return evict_radix_leaves(need_pages); });
     if (disk_cache_.enabled()) radix_warm_from_disk();
@@ -209,13 +222,6 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
     if (async_overlap_on_) {
       delivery_th_ = std::thread([this] { delivery_loop(); });
     }
-  }
-  try {
-    lora_json_ = b_.lora_json();
-    lora_adapters_ = b_.lora_adapters_state();
-  } catch (...) {
-    lora_json_ = "{\"adapters\":[]}";
-    lora_adapters_.clear();
   }
   st_.kv_total_pages = b_.kv_total_pages();
   st_.kv_free_pages = b_.kv_free_pages();
@@ -876,9 +882,17 @@ void Scheduler::loop() {
             if (!b_.sleeping()) {
               const std::string refreshed_json = b_.lora_json();
               auto refreshed_ads = b_.lora_adapters_state();
-              std::lock_guard slk(stat_mu_);
-              lora_json_ = refreshed_json;
-              lora_adapters_ = std::move(refreshed_ads);
+              const bool lora_changed = sync_lora_epoch(refreshed_ads);
+              {
+                std::lock_guard slk(stat_mu_);
+                lora_json_ = refreshed_json;
+                lora_adapters_ = std::move(refreshed_ads);
+              }
+              if (lora_changed && !backend_faulted_) {
+                while (!cache_.empty() && !backend_faulted_) drop_cached(cache_.size() - 1);
+                if (!backend_faulted_) clear_radix_cache();
+                if (!backend_faulted_ && radix_on_ && disk_cache_.enabled()) radix_warm_from_disk();
+              }
             }
           } catch (const std::exception& e) {
             latch_if_device_fault(e);
@@ -1046,9 +1060,17 @@ void Scheduler::loop() {
         if (!b_.sleeping()) {
           const std::string refreshed_json = b_.lora_json();
           auto refreshed_ads = b_.lora_adapters_state();
-          std::lock_guard slk(stat_mu_);
-          lora_json_ = refreshed_json;
-          lora_adapters_ = std::move(refreshed_ads);
+          const bool lora_changed = sync_lora_epoch(refreshed_ads);
+          {
+            std::lock_guard slk(stat_mu_);
+            lora_json_ = refreshed_json;
+            lora_adapters_ = std::move(refreshed_ads);
+          }
+          if (lora_changed && !backend_faulted_) {
+            while (!cache_.empty() && !backend_faulted_) drop_cached(cache_.size() - 1);
+            if (!backend_faulted_) clear_radix_cache();
+            if (!backend_faulted_ && radix_on_ && disk_cache_.enabled()) radix_warm_from_disk();
+          }
         }
       } catch (const std::exception& e) {
         latch_if_device_fault(e);
@@ -1494,6 +1516,14 @@ void Scheduler::prune_empty_radix_path(RadixNode* n) {
   }
 }
 
+bool Scheduler::sync_lora_epoch(const std::vector<LoraAdapterState>& ads) {
+  std::lock_guard lk(radix_mu_);
+  const bool changed = lora_epoch_.sync_from(ads);
+  lora_state_hash_atomic_.store(lora_epoch_.state_hash, std::memory_order_release);
+  lora_version_atomic_.store(lora_epoch_.version, std::memory_order_release);
+  return changed;
+}
+
 uint64_t Scheduler::prefix_compat_hash() const {
   const uint64_t base = b_.prefix_compat_hash();
   if (base == 0) return 0;
@@ -1511,6 +1541,8 @@ uint64_t Scheduler::prefix_compat_hash() const {
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(eff_cap)));
   mix_u64(static_cast<uint64_t>(static_cast<int64_t>(c_.prefill_chunk_min)));
   mix_u64((c_.reproducible ? 1ULL : 0ULL) | (b_.info().exact_prompt_reuse_only ? 2ULL : 0ULL));
+  // Isolate persistent L3 NVMe prefixes by active LoRA adapter set & scale fingerprint.
+  mix_u64(lora_state_hash_atomic_.load(std::memory_order_acquire));
   return h ? h : 1ULL;
 }
 
@@ -1554,6 +1586,8 @@ void Scheduler::radix_warm_from_disk() {
       cur->disk_path = std::move(em.path);
       cur->disk_token_hash = em.token_hash;
       cur->prefill_path = em.prefill_path;
+      cur->lora_version = lora_epoch_.version;
+      cur->lora_state_hash = lora_epoch_.state_hash;
       cur->logits = std::move(em.logits);
       cur->shared = em.shared;
       cur->last = ++clock_;
@@ -1888,7 +1922,8 @@ bool Scheduler::radix_has_exact(const std::vector<int32_t>& tokens, PrefillPath 
     if (it == cur->tail_children.end()) return false;
     cur = it->second.get();
   }
-  return cur->has_entry() && cur->prefill_path == path;
+  return cur->has_entry() && cur->prefill_path == path &&
+         lora_epoch_.matches(cur->lora_version, cur->lora_state_hash);
 }
 
 Scheduler::RadixNode* Scheduler::radix_match(const std::vector<int32_t>& prompt, PrefillPath path, size_t* matched_tokens) const {
@@ -1899,7 +1934,8 @@ Scheduler::RadixNode* Scheduler::radix_match(const std::vector<int32_t>& prompt,
   RadixNode* best = nullptr;
   size_t best_len = 0;
   auto consider = [&](RadixNode* n, size_t len) {
-    if (!n || !n->has_entry() || n->prefill_path != path) return;
+    if (!n || !n->has_entry() || n->prefill_path != path ||
+        !lora_epoch_.matches(n->lora_version, n->lora_state_hash)) return;
     if (static_cast<int>(len) < c_.min_reuse_tokens) return;
     if (b_.info().exact_prompt_reuse_only && len != prompt.size()) return;
     if (len == prompt.size() && n->logits.empty()) return;
@@ -1968,7 +2004,8 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
       }
       cur = ch.get();
     }
-    if (cur->prefix_id >= 0 && cur->prefill_path == path) {
+    if (cur->prefix_id >= 0 && cur->prefill_path == path &&
+        lora_epoch_.matches(cur->lora_version, cur->lora_state_hash)) {
       cur->last = ++clock_;
       if (shared) cur->shared = true;
       if (!logits.empty()) cur->logits = logits;
@@ -2004,6 +2041,8 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
     cur->prefix_id = pid;
     cur->in_ram = false;
     cur->prefill_path = path;
+    cur->lora_version = lora_epoch_.version;
+    cur->lora_state_hash = lora_epoch_.state_hash;
     cur->logits = logits;
     cur->shared = shared || cur->shared;
     cur->last = ++clock_;
@@ -2078,6 +2117,7 @@ void Scheduler::lookup_reuse(Req& r) {
     for (size_t i = 0; i < cache_.size(); ++i) {
       const Cached& e = cache_[i];
       if (e.prefill_path != r.prefill_path) continue;
+      if (!lora_epoch_.matches(e.lora_version, e.lora_state_hash)) continue;
       // Multimodal prefix-cache isolation:
       // - text-only requests never reuse a multimodal cached entry
       // - multimodal requests reuse a text-only entry only strictly before the first image token (shared system prompt),
@@ -2563,6 +2603,19 @@ void Scheduler::sample_first(Req& r, const std::vector<float>& logits) {
     const spec::Dist p = spec::truncate_softmax(eff_logits, scfg);
     spec::PhiloxDecider dec(r.g.seed);
     t = p.tok[static_cast<size_t>(dec.pick(p, static_cast<int32_t>(r.g.prompt.size()), 0, 0, spec::Draw::Plain))];
+    // An end token as the very first token gives an empty answer. Seen with prompts of about 500k tokens, where the
+    // first token is nearly a tie; shorter prompts are left alone. Take the best other token instead.
+    // VX_ALLOW_EMPTY_ANSWER=1 restores the old behaviour.
+    constexpr size_t kLongPrompt = 200000;
+    static const bool allow_empty = [] { const char* s = std::getenv("VX_ALLOW_EMPTY_ANSWER"); return s && std::atoi(s) > 0; }();
+    const auto& eos_ids = b_.info().eos;
+    if (!allow_empty && r.g.prompt.size() >= kLongPrompt && !has_grammar && r.g.max_tokens != 1 && std::find(eos_ids.begin(), eos_ids.end(), t) != eos_ids.end()) {
+      for (const int32_t e : eos_ids)
+        if (e >= 0 && static_cast<size_t>(e) < eff_logits.size()) eff_logits[static_cast<size_t>(e)] = -INFINITY;
+      const spec::Dist p2 = spec::truncate_softmax(eff_logits, scfg);
+      t = p2.tok[static_cast<size_t>(dec.pick(p2, static_cast<int32_t>(r.g.prompt.size()), 0, 0, spec::Draw::Plain))];
+      std::fprintf(stderr, "[first-token] end token skipped after %zu prompt tokens\n", r.g.prompt.size());
+    }
     if (r.g.want_top_logprobs >= 0) {
       first_lp.push_back(compute_token_logprob(eff_logits.data(), eff_logits.size(), t, r.g.want_top_logprobs));
     }
@@ -2595,7 +2648,8 @@ void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
   if (!saved_radix && r.g.reuse && c_.max_snapshots > 0 && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens &&
       b_.info().snapshots && can_save_snapshot(r.g.prompt.size(), logits.size()) &&
       std::none_of(cache_.begin(), cache_.end(), [&](const Cached& e) {
-        return e.snap >= 0 && e.prefill_path == r.prefill_path && e.vision_key == r.vision_key && e.tokens == r.g.prompt;
+        return e.snap >= 0 && e.prefill_path == r.prefill_path && e.vision_key == r.vision_key &&
+               lora_epoch_.matches(e.lora_version, e.lora_state_hash) && e.tokens == r.g.prompt;
       })) {
     SnapshotId s = -1;
     try {
@@ -2606,7 +2660,8 @@ void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
     }
     if (backend_faulted_) return;
     if (s >= 0) {
-      cache_.push_back(Cached{r.g.prompt, s, -1, false, logits, ++clock_, r.prefill_path, r.vision_key});
+      cache_.push_back(Cached{r.g.prompt, s, -1, false, logits, ++clock_, r.prefill_path, r.vision_key,
+                              lora_epoch_.version, lora_epoch_.state_hash});
       std::lock_guard lk(stat_mu_);
       st_.snapshots++;
     }
@@ -2807,7 +2862,8 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
                     static_cast<int>(r.hist.size()) >= c_.min_reuse_tokens &&
                     static_cast<int>(r.hist.size()) == slot_pos;
   if (park) {
-    cache_.push_back(Cached{std::move(r.hist), -1, r.slot, false, {}, ++clock_, r.prefill_path, r.vision_key});
+    cache_.push_back(Cached{std::move(r.hist), -1, r.slot, false, {}, ++clock_, r.prefill_path, r.vision_key,
+                            lora_epoch_.version, lora_epoch_.state_hash});
     trim_cache();
   } else if (!backend_faulted_) {
     try {
@@ -3127,7 +3183,8 @@ bool Scheduler::tick() {
             return true;
           }
           if (s >= 0) {
-            cache_.push_back(Cached{pre, s, -1, true, {}, ++clock_, r.prefill_path, {}});
+            cache_.push_back(Cached{pre, s, -1, true, {}, ++clock_, r.prefill_path, {},
+                                    lora_epoch_.version, lora_epoch_.state_hash});
             std::lock_guard lk(stat_mu_);
             st_.snapshots++;
           }
@@ -3821,6 +3878,7 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
     try {
       const std::string refreshed_json = b_.lora_json();
       auto refreshed_ads = b_.lora_adapters_state();
+      (void)sync_lora_epoch(refreshed_ads);
       std::lock_guard slk(stat_mu_);
       lora_json_ = refreshed_json;
       lora_adapters_ = std::move(refreshed_ads);
@@ -3864,9 +3922,10 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
     }
     req.mutated = true;
     try {
+      const std::string refreshed_json = b_.lora_json();
+      auto refreshed_ads = b_.lora_adapters_state();
+      (void)sync_lora_epoch(refreshed_ads);
       if (!req.defer_publish) {
-        const std::string refreshed_json = b_.lora_json();
-        auto refreshed_ads = b_.lora_adapters_state();
         std::lock_guard slk(stat_mu_);
         lora_json_ = refreshed_json;
         lora_adapters_ = std::move(refreshed_ads);
@@ -4003,6 +4062,7 @@ LoraScaleStatus Scheduler::execute_lora_op_on_thread(LoraScaleReq& req) {
     return fail_st;
   }
 
+  (void)sync_lora_epoch(refreshed_ads);
   if (!req.defer_publish) {
     std::lock_guard slk(stat_mu_);
     lora_json_ = std::move(refreshed_json);

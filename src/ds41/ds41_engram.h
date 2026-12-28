@@ -14,6 +14,7 @@
 
 #include "ds41/ds41_config.h"
 #include "ds41/vxds_format.h"
+#include "offload/cpu_fitq2_moe.h"
 
 namespace vx::ds41 {
 
@@ -50,6 +51,10 @@ struct EngramHostRuntime {
   bool use_direct_io = false;
   bool use_io_uring = false;
   int64_t num_embeddings[kNumLayers] = {0, 0};
+
+  // FITQ 2.0 host table views (`packedrow` fq0p5..fq6, `int8row`, or `exact` BF16/F16/F32)
+  bool use_fitq2[kNumLayers] = {false, false};
+  vx::fitq2::cpu::CpuTableView fitq2_tbl[kNumLayers];
 
   // Multi-slot compressed token history caches (`slots[0]` is default single-stream slot)
   std::vector<std::vector<int32_t>> slot_caches;

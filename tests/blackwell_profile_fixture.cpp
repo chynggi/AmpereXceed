@@ -27,18 +27,18 @@ void expect(bool cond, const char* msg) {
 int main() {
   using namespace vx::arch;
 
-  // 1. BlackwellXceed MoE specialization matrix (sm_120a & sm_121a ONLY; sm_100a & Gemma4 non-priority).
+  // 1. BlackwellXceed & VoltaXceed MoE specialization matrix (sm_120a/121a & sm_70 incl. Gemma4Moe).
   const bool has_blackwell_pack = is_pack_compiled("blackwell");
   const bool has_volta_pack = is_pack_compiled("volta");
   const ExecutionTier expected_sm12x =
       has_blackwell_pack ? ExecutionTier::NativeSpecialized : ExecutionTier::PortableCompat;
+  const ExecutionTier expected_sm70 =
+      has_volta_pack ? ExecutionTier::NativeSpecialized : ExecutionTier::PortableCompat;
 #if defined(CX_ENABLE_DS41)
   const ExecutionTier expected_ds_sm12x = expected_sm12x;
-  const ExecutionTier expected_ds_sm70 =
-      has_volta_pack ? ExecutionTier::NativeSpecialized : ExecutionTier::PortableCompat;
+  const ExecutionTier expected_ds_sm70 = expected_sm70;
   const ExecutionTier expected_ds_sm100 = ExecutionTier::PortableCompat;
 #else
-  (void)has_volta_pack;
   const ExecutionTier expected_ds_sm12x = ExecutionTier::Unsupported;
   const ExecutionTier expected_ds_sm70 = ExecutionTier::Unsupported;
   const ExecutionTier expected_ds_sm100 = ExecutionTier::Unsupported;
@@ -53,17 +53,21 @@ int main() {
     expect(m5.tier == expected_sm12x,
            has_blackwell_pack ? "sm_12x Mistral5 NativeSpecialized" : "sm_12x Mistral5 PortableCompat (no blackwell pack)");
     expect(ds.tier == expected_ds_sm12x, "sm_12x DeepSeekV41 tier matches CX_ENABLE_DS41 + blackwell pack");
-    expect(g4.tier == ExecutionTier::PortableCompat, "sm_12x Gemma4Moe stays PortableCompat (non-priority)");
+    expect(g4.tier == expected_sm12x,
+           has_blackwell_pack ? "sm_12x Gemma4Moe NativeSpecialized" : "sm_12x Gemma4Moe PortableCompat (no blackwell pack)");
   }
   {
     const auto q4_b200 = query_model_support(ModelFamily::Qwen4Exp, 10, 0);
     const auto m5_b200 = query_model_support(ModelFamily::Mistral5, 10, 0);
     const auto ds_b200 = query_model_support(ModelFamily::DeepSeekV41, 10, 0);
     const auto ds_v100 = query_model_support(ModelFamily::DeepSeekV41, 7, 0);
+    const auto g4_v100 = query_model_support(ModelFamily::Gemma4Moe, 7, 0);
     expect(q4_b200.tier == ExecutionTier::PortableCompat, "sm_100 Qwen4Exp stays PortableCompat (dropped)");
     expect(m5_b200.tier == ExecutionTier::PortableCompat, "sm_100 Mistral5 stays PortableCompat (dropped)");
     expect(ds_b200.tier == expected_ds_sm100, "sm_100 DeepSeekV41 tier matches CX_ENABLE_DS41");
     expect(ds_v100.tier == expected_ds_sm70, "sm_70 DeepSeekV41 tier matches CX_ENABLE_DS41 + volta pack");
+    expect(g4_v100.tier == expected_sm70,
+           has_volta_pack ? "sm_70 Gemma4Moe NativeSpecialized" : "sm_70 Gemma4Moe PortableCompat (no volta pack)");
   }
 
   // 2. Blackwell hardware bandwidth & UMA profile accuracy (RTX 5090, RTX PRO 6000 96GB, DGX Spark GB10).
@@ -88,18 +92,49 @@ int main() {
     expect(vx::gpu::recommended_pull_ctas_for_cc(28, 86) == 3, "RTX 3060 (28 SMs, sm_86) pull_ctas == 3");
   }
 
-  // 4. Registry includes Blackwell sm_12x 5th-gen FP4 & VTQ MXFP8 entries when blackwell pack is compiled.
+  // 4. Registry includes Blackwell sm_12x 5th-gen FP4/VTQ & Wave 4 Datacenter sm_100a/103a tcgen05/TMA entries.
   if (has_blackwell_pack) {
     const auto& reg = vx::kern::validation_registry();
     bool saw_nvfp4 = false, saw_mxfp4 = false, saw_vtq = false;
+    bool saw_tcgen05_fp16 = false, saw_tcgen05_fp4 = false, saw_tcgen05_attn = false, saw_tma_reduce = false;
     for (const auto& e : reg.entries()) {
       if (e.impl == "bw_mxf4nvf4_sm120" && e.format == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) saw_nvfp4 = true;
       if (e.impl == "bw_mxf4nvf4_sm120" && e.format == static_cast<uint32_t>(vx::GgmlType::MXFP4)) saw_mxfp4 = true;
       if (e.impl == "bw_mxfp8_vtq_sm120" && e.format == static_cast<uint32_t>(vx::GgmlType::VTQ_T4)) saw_vtq = true;
+      if (e.impl == "bw_tcgen05_fp16_sm100" && e.card.min_cc == 100 && e.card.max_cc == 103) saw_tcgen05_fp16 = true;
+      if (e.impl == "bw_tcgen05_fp4_sm100" && e.card.min_cc == 100 && e.card.max_cc == 103) saw_tcgen05_fp4 = true;
+      if (e.impl == "bw_tcgen05_attn_sm100" && e.card.min_cc == 100 && e.card.max_cc == 103) saw_tcgen05_attn = true;
+      if (e.impl == "bw_tma_reduce_splitk" && e.card.min_cc == 90) saw_tma_reduce = true;
     }
     expect(saw_nvfp4, "Registry contains bw_mxf4nvf4_sm120 for GGML_NVFP4");
     expect(saw_mxfp4, "Registry contains bw_mxf4nvf4_sm120 for MXFP4");
     expect(saw_vtq, "Registry contains bw_mxfp8_vtq_sm120 for VTQ_T4");
+    expect(saw_tcgen05_fp16, "Registry contains bw_tcgen05_fp16_sm100 (cc 100..103)");
+    expect(saw_tcgen05_fp4, "Registry contains bw_tcgen05_fp4_sm100 (cc 100..103)");
+    expect(saw_tcgen05_attn, "Registry contains bw_tcgen05_attn_sm100 (cc 100..103)");
+    expect(saw_tma_reduce, "Registry contains bw_tma_reduce_splitk (cc >= 90)");
+  }
+
+  // 5. Registry includes Hopper sm_90a WGMMA, W4A8-FP8 & FP8-KV entries when hopper pack is compiled.
+  if (is_pack_compiled("hopper")) {
+    const auto& reg = vx::kern::validation_registry();
+    bool saw_fp8 = false, saw_fa3 = false, saw_fp8kv = false, saw_nvfp4 = false, saw_mxfp4 = false, saw_s4 = false;
+    for (const auto& e : reg.entries()) {
+      if (e.card.min_cc == 90 && e.card.max_cc == 90) {
+        if (e.impl == "hopper_fp8_wgmma_sm90a") saw_fp8 = true;
+        if (e.impl == "hopper_fa3_mla_wgmma_sm90a") saw_fa3 = true;
+        if (e.impl == "hopper_fa3_mla_fp8kv_wgmma_sm90a") saw_fp8kv = true;
+        if (e.impl == "hopper_nvfp4_w4a8_wgmma_sm90a") saw_nvfp4 = true;
+        if (e.impl == "hopper_mxfp4_w4a8_wgmma_sm90a") saw_mxfp4 = true;
+        if (e.impl == "s4_sm90a") saw_s4 = true;
+      }
+    }
+    expect(saw_fp8, "Registry contains hopper_fp8_wgmma_sm90a");
+    expect(saw_fa3, "Registry contains hopper_fa3_mla_wgmma_sm90a");
+    expect(saw_fp8kv, "Registry contains hopper_fa3_mla_fp8kv_wgmma_sm90a");
+    expect(saw_nvfp4, "Registry contains hopper_nvfp4_w4a8_wgmma_sm90a");
+    expect(saw_mxfp4, "Registry contains hopper_mxfp4_w4a8_wgmma_sm90a");
+    expect(saw_s4, "Registry contains s4_sm90a");
   }
 
   std::printf("blackwell_profile_fixture: %d failure(s)\n", g_fails);

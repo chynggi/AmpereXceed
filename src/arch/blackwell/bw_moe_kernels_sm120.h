@@ -43,6 +43,10 @@ bool bw_try_launch_pf_hc_q8s_mxfp8(const vx::kern::PfGemmArgs& a, bool is_up, co
 bool bw_try_launch_pf_vtq(int vtype, bool hilo,
                           const vx::kern::PfGemmArgs& a, dim3 grid, cudaStream_t s, int cc, bool is_t64);
 
+// Full-Rate MXFP8 XQ v2.2 Blk128F16 (VXQ 80..92 + ATXQ 96..108) MoE/dense prefill GEMM dispatcher.
+bool bw_try_launch_pf_xq(int xtype, bool hilo,
+                         const vx::kern::PfGemmArgs& a, dim3 grid, cudaStream_t s, int cc, bool is_t64);
+
 // Unified Zero-Gather L2-Resident Blackwell MXFP8 VTQ MoE Prefill Runner (aliases PG.h/PB.h -> 0 extra VRAM!).
 // Performs 1x rot+quant(X) -> fused Gate+Up+SwiGLU -> 1x rot+quant(H) -> Down -> yfx.
 bool bw_try_run_vtq_moe_prefill(

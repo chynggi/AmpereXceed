@@ -8,6 +8,7 @@
 #include "platform/ram_probe.h"
 #include "spec/dflash2_bridge.h"
 #include "spec/ple_host_worker.h"
+#include "tier/thp_policy.h"
 #include "vision/vision_cuda.h"
 #include "arch_decode_hooks.cuh"
 #if defined(CX_ARCH_PACK_AMPERE)
@@ -181,48 +182,7 @@ bool s7_opt_env() {
 
 #if defined(__linux__)
 bool host_should_use_madv_hugepage(size_t bytes) {
-  const char* env = std::getenv("VX_THP");
-  if (env && *env) {
-    if (*env == '0') return false;
-    if (*env == '1') return true;
-  }
-  {
-    std::ifstream thp("/sys/kernel/mm/transparent_hugepage/enabled");
-    std::string line;
-    if (std::getline(thp, line)) {
-      if (line.find("[always]") != std::string::npos || line.find("[never]") != std::string::npos) return false;
-    }
-  }
-  bool sync_defrag = false;
-  {
-    std::ifstream df("/sys/kernel/mm/transparent_hugepage/defrag");
-    std::string line;
-    if (std::getline(df, line)) {
-      sync_defrag = (line.find("[madvise]") != std::string::npos || line.find("[always]") != std::string::npos);
-    }
-  }
-  if (sync_defrag && bytes > (256ull << 20)) return false;
-  {
-    std::ifstream bi("/proc/buddyinfo");
-    std::string line;
-    uint64_t free_huge_bytes = 0;
-    bool parsed_any = false;
-    while (std::getline(bi, line)) {
-      const size_t pos = line.find("zone");
-      if (pos == std::string::npos) continue;
-      std::istringstream ss(line.substr(pos + 4));
-      std::string zone_name;
-      if (!(ss >> zone_name)) continue;
-      uint64_t count = 0;
-      for (int order = 0; ss >> count; ++order) {
-        parsed_any = true;
-        if (order >= 9) free_huge_bytes += count * (4096ull << order);
-      }
-    }
-    const uint64_t need = sync_defrag ? static_cast<uint64_t>(bytes) : (static_cast<uint64_t>(bytes) / 2ull);
-    if (parsed_any && free_huge_bytes < need) return false;
-  }
-  return true;
+  return vx::tier::should_use_madv_hugepage_linux(static_cast<uint64_t>(bytes));
 }
 #endif
 
@@ -231,9 +191,7 @@ void* host_pool_alloc(size_t bytes) {
   void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) fail("pinned pool: mmap of {} bytes failed", bytes);
   if (host_should_use_madv_hugepage(bytes)) {
-    madvise(p, bytes, MADV_HUGEPAGE);  // THP + cudaHostRegister only when buddyinfo avoids sync compaction stalls
-  } else {
-    madvise(p, bytes, MADV_NOHUGEPAGE);
+    madvise(p, bytes, MADV_HUGEPAGE);  // Back pinned pool with 2 MB THP when buddyinfo/defrag permits (never MADV_NOHUGEPAGE)
   }
   return p;
 #else
@@ -1450,8 +1408,9 @@ struct Engine::Impl {
       w->row_bytes = static_cast<int64_t>(rb);
       if (!gemv_supported(static_cast<int>(t->type))) fail("gpu: {} has format {} (no GEMV)", t->name, ggml_type_name(t->type));
       if (w->ncols % 32) fail("gpu: {} has {} columns (not a multiple of 32)", t->name, w->ncols);
-      if (static_cast<int>(t->type) >= T_FITQ_T2 && static_cast<int>(t->type) <= T_FITQ_T5) {
-        if (w->ncols % 128) fail("gpu: {} has {} columns (FITQ requires a multiple of 128)", t->name, w->ncols);
+      if ((static_cast<int>(t->type) >= T_FITQ_T2 && static_cast<int>(t->type) <= T_FITQ_T5) ||
+          ggml_is_vxq2(t->type) || ggml_is_atxq(t->type)) {
+        if (w->ncols % 128) fail("gpu: {} has {} columns (FITQ/XQ requires a multiple of 128)", t->name, w->ncols);
         has_fitq_dense = true;
       }
     }
@@ -4206,7 +4165,9 @@ struct Engine::Impl {
 #undef VX_PF_SMEM_CASE
       case T_FITQ_T2: case T_FITQ_T2P5: case T_FITQ_T3: case T_FITQ_T3P5: case T_FITQ_T4: case T_FITQ_T5:
         return 0;
-      default: return std::numeric_limits<size_t>::max();
+      default:
+        if (ggml_is_vxq2(static_cast<uint32_t>(type)) || ggml_is_atxq(static_cast<uint32_t>(type))) return 0;
+        return std::numeric_limits<size_t>::max();
     }
   }
 
@@ -5324,7 +5285,8 @@ struct Engine::Impl {
     kern::hc3::launch_fused_route_prep(
         R, d_hdr, rlog, shl, l, vram_ptr, 0, D.n_expert,
         chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, s,
-        vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2, shg_w, shg_type);
+        kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
+        true, rp_gum == 2, shg_w, shg_type);
     ck();
     return true;
   }
@@ -5423,7 +5385,8 @@ struct Engine::Impl {
       kern::hc3::launch_fused_route_prep(
           R, d_hdr, rlog, shl, l, d_vram_ptr, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, stats, hc3_sc[0], mixed, D, st,
-          vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2,
+          kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
+          true, rp_gum == 2,
           fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
       ck();
       fused_rp = true;

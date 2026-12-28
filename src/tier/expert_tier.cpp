@@ -545,6 +545,7 @@ void ExpertTier::materialize_pool() {
     l2_arena_ = PinnedArena(planned_l2_bytes_, cfg_.touch_cpus);
   if (q_) q_->set_os_standby_l2_bytes(use_os_standby_ ? planned_l2_bytes_ : 0);
   pool_materialized_ = true;
+  init_slot_rotation_table_locked();
   register_uring_buffers();
 }
 
@@ -568,6 +569,7 @@ ExpertTier::~ExpertTier() {
   if (ever_window_ && !joined_drained_) {
     std::fprintf(stderr, "tier: ExpertTier destroyed without proven drain; retaining arenas\n");
     arena_.leak();
+    wb_exchange_arena_.leak();
     l2_arena_.leak();
     gate_arena_.leak();
     pf_arena_.leak();
@@ -601,6 +603,7 @@ ExpertTier::~ExpertTier() {
   if (drain_failed && ((q_ && q_->in_flight() > 0) || inflight_transforms_ > 0)) {
     std::fprintf(stderr, "tier: ExpertTier drain failed in destructor; retaining active IO buffers\n");
     arena_.leak();
+    wb_exchange_arena_.leak();
     l2_arena_.leak();
     gate_arena_.leak();
     pf_arena_.leak();
@@ -622,10 +625,73 @@ ExpertTier::~ExpertTier() {
   if (log_) std::fclose(log_);
 }
 
+void ExpertTier::init_slot_rotation_table_locked() {
+  wb_exchange_.init_classes(cls_slots_.size());
+  wb_staging_.clear();
+  wb_exchange_ready_ = false;
+  if (!arena_.base()) return;
+  for (size_t c = 0; c < cls_slots_.size(); ++c) {
+    const int ns = cls_slots_[c];
+    std::vector<offload::SlotBuf> bufs(static_cast<size_t>(std::max(0, ns)));
+    for (int s = 0; s < ns; ++s) {
+      uint8_t* h = arena_.base() + cls_base_[c] + cls_stride_[c] * static_cast<uint64_t>(s);
+      const uint64_t d = arena_.dev() ? (arena_.dev() + cls_base_[c] + cls_stride_[c] * static_cast<uint64_t>(s))
+                                      : reinterpret_cast<uint64_t>(h);
+      bufs[static_cast<size_t>(s)] = offload::SlotBuf{h, d};
+    }
+    wb_exchange_.set_class_slots(static_cast<int>(c), std::move(bufs));
+  }
+}
+
+void ExpertTier::ensure_wb_exchange_staging_locked() {
+  if (wb_exchange_ready_ || !offload::exchange_rotation_env_on() || !pool_materialized_ || cfg_.static_ram) return;
+  wb_exchange_ready_ = true;
+  // Lazily allocate a small pinned exchange pool (up to 4 slots per active class) within ExpertTier's lifetime so
+  // excl_writeback DMAs into a staging buffer and swaps its pointer into the RAM slot in O(1) (zero host memcpy).
+  std::vector<int> st_counts(cls_slots_.size(), 0);
+  uint64_t total_b = 0;
+  for (size_t c = 0; c < cls_slots_.size(); ++c) {
+    if (cls_slots_[c] <= 0 || cls_stride_[c] == 0) continue;
+    const int k = std::clamp(cls_slots_[c] / 8, 1, 4);
+    st_counts[c] = k;
+    total_b += static_cast<uint64_t>(k) * cls_stride_[c];
+  }
+  if (total_b == 0) return;
+  const uint64_t aligned_b = (total_b + (2ULL << 20) - 1ULL) & ~((2ULL << 20) - 1ULL);
+  try {
+    PinnedArena ex_arena(aligned_b, cfg_.touch_cpus);
+    if (ex_arena.bytes() < total_b) return;
+    if (ops_.reg.reg && !ex_arena.register_with(ops_.reg)) return;
+    wb_exchange_arena_ = std::move(ex_arena);
+  } catch (...) {
+    return;
+  }
+  uint64_t off = 0;
+  for (size_t c = 0; c < cls_slots_.size(); ++c) {
+    if (st_counts[c] <= 0) continue;
+    std::vector<offload::SlotBuf> sbufs(static_cast<size_t>(st_counts[c]));
+    for (int i = 0; i < st_counts[c]; ++i) {
+      uint8_t* h = wb_exchange_arena_.base() + off;
+      const uint64_t d = wb_exchange_arena_.dev() ? (wb_exchange_arena_.dev() + off) : reinterpret_cast<uint64_t>(h);
+      sbufs[static_cast<size_t>(i)] = offload::SlotBuf{h, d};
+      off += cls_stride_[c];
+    }
+    wb_exchange_.set_class_staging(static_cast<int>(c), std::move(sbufs));
+  }
+}
+
 uint8_t* ExpertTier::slot_host(int cls, int slot) const {
+  if (!wb_exchange_.empty()) {
+    const auto sb = wb_exchange_.slot_buf(cls, slot);
+    if (sb.host) return sb.host;
+  }
   return arena_.base() + cls_base_[static_cast<size_t>(cls)] + cls_stride_[static_cast<size_t>(cls)] * static_cast<uint64_t>(slot);
 }
 uint64_t ExpertTier::slot_dev(int cls, int slot) const {
+  if (!wb_exchange_.empty()) {
+    const auto sb = wb_exchange_.slot_buf(cls, slot);
+    if (sb.host) return sb.dev;
+  }
   return arena_.dev() ? arena_.dev() + cls_base_[static_cast<size_t>(cls)] + cls_stride_[static_cast<size_t>(cls)] * static_cast<uint64_t>(slot)
                       : reinterpret_cast<uint64_t>(slot_host(cls, slot));
 }
@@ -1758,6 +1824,13 @@ uint8_t* ExpertTier::writeback_begin(size_t item) {
   mk_->moving(b.item);
   const int s = mk_->slot_of(item);
   wb_[item] = s;
+  ensure_wb_exchange_staging_locked();
+  offload::SlotBuf st_buf{};
+  const int st_idx = wb_exchange_.acquire_staging(c, st_buf);
+  if (st_idx >= 0 && st_buf.valid()) {
+    wb_staging_[item] = st_idx;
+    return st_buf.host;
+  }
   return slot_host(c, s);
 }
 
@@ -1765,13 +1838,28 @@ void ExpertTier::writeback_end(size_t item, bool ok) {
   std::lock_guard<std::mutex> g(mu_);
   const auto it = wb_.find(item);
   if (it == wb_.end()) fail("tier: write-back end of item {} without its begin", item);
+  const int s = it->second;
   wb_.erase(it);
   const int l = static_cast<int>(item / static_cast<size_t>(E_));
+  const int c = cls_of_layer_[static_cast<size_t>(l)];
   const mem::Item x{mem::ItemKind::Expert, l, static_cast<int32_t>(item % static_cast<size_t>(E_))};
   const bool good = ok && !closing_ && !io_fault_;
+  const auto st_it = wb_staging_.find(item);
+  if (st_it != wb_staging_.end()) {
+    const int st_idx = st_it->second;
+    wb_staging_.erase(st_it);
+    if (good) {
+      if (wb_exchange_.commit_rotate(c, s, st_idx, blob(l))) {
+        ++st_.writeback_rotations;
+        st_.writeback_bytes_saved += blob(l);
+      }
+    } else {
+      (void)wb_exchange_.rollback_staging(c, st_idx);
+    }
+  }
   mk_->ready(x, good);  // not good: the slot is free again (the VRAM copy and the SSD stay)
   if (!good) return;
-  host_tab_[item].store(slot_host(cls_of_layer_[static_cast<size_t>(l)], mk_->slot_of(item)), std::memory_order_release);
+  host_tab_[item].store(slot_host(c, mk_->slot_of(item)), std::memory_order_release);
   landed_.push_back(item);  // the device entry at the next prepare_window
   ++st_.writebacks;
   st_.writeback_bytes += blob(l);

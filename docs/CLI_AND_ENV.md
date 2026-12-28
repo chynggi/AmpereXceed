@@ -2,33 +2,42 @@
 
 ---
 
-## 1. Build Instructions (Linux `x86_64` · Ampere `sm_80` + `sm_86` · CUDA 12.9 / 13.x)
+## 1. Build Instructions (Linux `x86_64` · CUDAXceed `v1.1.0` · Multi-Arch `sm_61..sm_121a` · CUDA 12.8–13.x)
 
 ### Prerequisites
 
-- **CMake**: `>= 3.24` (`Ninja` recommended: `-G Ninja`).
-- **CUDA Toolkit**: **CUDA 12.9** or **CUDA 13.x** (static `cudart`, zero compile-time cuBLAS/cuDNN/CUTLASS link dependencies; optional runtime `dlopen` of `libcublas` via `VX_CUBLAS_LIB`).
-- **C++20 Host Compiler**: `GCC >= 13` (`GCC 13–14` for CUDA 12.9; `GCC 13–15+` for CUDA 13.2+) or `Clang >= 17`.
+- **CMake**: `>= 3.26` for default multi-arch and Hopper/Blackwell (`*a`) CUDA builds (`>= 3.24` for host-only `-DVX_CUDA=OFF` or non-`a` builds such as `70-real`/`80-real`/`86-real`/`89-real`; `Ninja` recommended: `-G Ninja`).
+- **CUDA Toolkit**: **CUDA 12.8 / 12.9** or **CUDA 13.x** (static `cudart`, zero compile-time cuBLAS/cuDNN/CUTLASS link dependencies; optional runtime `dlopen` of `libcublas` via `VX_CUBLAS_LIB`).
+- **C++20 Host Compiler**: `GCC >= 13` (`GCC 13–14` for CUDA 12.8/12.9; `GCC 13–15+` for CUDA 13.2+) or `Clang >= 17`.
 
-### Default AmpereXceed `sm_80 + sm_86` Release Build
+### Default CUDAXceed Multi-Arch Release Build
 
-`cmake/fork_default.cmake` sets `CX_ARCH_PACK=ampere` and `CX_CUDA_ARCH="80-real;86-real"`.
-
-This produces native SASS for A100 (40/80 GB), Fully-Unlocked CMP 170HX (64/80 GB), and Consumer/Workstation RTX 30-Series / A40 / A6000:
+The unified hub compiles native SASS across supported architectures (or select a single architecture fork profile via `-DCX_FORK_PROFILE=<profile>`, e.g., `voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `hopperxceed`, `blackwellxceed`, or `*-dense`):
 
 ```bash
-cmake -S . -B build-ampere -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
-cmake --build build-ampere -j
-# Optional install (<prefix>/bin and <prefix>/share/amperexceed)
-cmake --install build-ampere --prefix /opt/amperexceed
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
+cmake --build build -j
+# Optional install (<prefix>/bin and <prefix>/share/cudaxceed)
+cmake --install build --prefix /opt/cudaxceed
 ```
 
-### GA100-Only Cloud Build (`sm_80` Only)
+### Targeted Architecture Builds (Ampere `sm_80/86`, Hopper `sm_90a`, Blackwell `sm_100a/103a/120a`)
 
 ```bash
+# Hopper H100 / H200 (sm_90a) native WGMMA + TMA + FA3 build
+cmake -S . -B build-hopper -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCX_FORK_PROFILE=hopperxceed -DCX_CUDA_ARCH=90a-real -DVX_WERROR=ON
+cmake --build build-hopper -j
+
+# Ampere GA100-only cloud build (sm_80)
 cmake -S . -B build-sm80 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_CUDA_ARCH=80-real -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=amperexceed -DCX_CUDA_ARCH=80-real -DVX_WERROR=ON
 cmake --build build-sm80 -j
+
+# Lean Hopper Dense/VLM fork build (`hxd` binary)
+cmake -S . -B build-hxd -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCX_FORK_PROFILE=hopperxceed-dense -DCX_CUDA_ARCH=90a-real -DVX_WERROR=ON
+cmake --build build-hxd -j
 ```
 
 ### Host-Only Build Without CUDA (`-DVX_CUDA=OFF`)
@@ -40,18 +49,18 @@ ctest --test-dir build-host --output-on-failure
 ./build-host/vx sim
 ```
 
-### Official Docker Image (Ubuntu 22.04 `glibc <= 2.35`, `sm_80 + sm_86`) & Windows Release Packager
+### Official Docker Image (Ubuntu 22.04 `glibc <= 2.35`) & Windows Release Packager
 
 ```bash
-# Build portable AmpereXceed Docker image (default CUDA 12.9.1 + Ubuntu 22.04 + GCC 13)
-docker build -t amperexceed:v0.7.0 .
-docker run --gpus all -p 8080:8080 -v /path/to/models:/models amperexceed:v0.7.0 \
+# Build portable CUDAXceed Docker image (default CUDA 12.9.1 + Ubuntu 22.04 + GCC 13)
+docker build -t cudaxceed:v1.1.0 .
+docker run --gpus all -p 8080:8080 -v /path/to/models:/models cudaxceed:v1.1.0 \
   serve /models/model.gguf --host 0.0.0.0 --port 8080 --api-key "$VX_API_KEY"
 ```
 
 ```powershell
-# Package Windows x64 Ampere release zip + SHA256SUMS.txt (MSVC 2022 + Ninja + CUDA)
-.\scripts\package_windows_release.ps1 -Tag v0.7.0 -Arch "86-real" -BuildDir D:\build-sm86
+# Package Windows x64 release zip + SHA256SUMS.txt (MSVC 2022 + Ninja + CUDA)
+.\scripts\package_windows_release.ps1 -Tag v1.1.0 -Arch "86-real" -BuildDir D:\build-sm86
 ```
 
 ---
@@ -122,14 +131,15 @@ docker run --gpus all -p 8080:8080 -v /path/to/models:/models amperexceed:v0.7.0
   - **Ollama & Ops**: `/api/chat` & `/api/generate` (incl. `images`), `/api/ps`, `/api/show`, `/metrics`, `/health`, `/v1/status`.
 - **`vx run`**: Reads ASCII comma-separated `.tok` files; supports reference KL evaluation (`--kl-ref`) and batch-invariance checks.
 - **`vx ctl`**: Subcommands include `status`, `sleep`, `wake`, `cancel <id>`, `swap <model.gguf>`, and `lora [NAME SCALE]`.
-- **`vx gpu-kcheck`**:
+- **`vx gpu-kcheck`** & **`vx dense kcheck`**:
   - Tests dequantization, all 7 KV modes (`f16`, `k32`, `f32`, `k16v8`, `i8`, `k8v4`, `q4` + QJL), GDN, router sync, and GEMV/MoE accuracy across all 38 `qwen4exp` formats.
-  - Verifies native Ampere Mistral 5 (`FITQ-128`, WY `m16n8k16` GDP, `Q8_0` LM-head, `BF16` cuBLAS, DSA top-k).
-  - Verifies native Ampere **Gemma 4 26B-A4B MoE + DFlash (`B=8/16`)** (SWA/Global `K==V` p-RoPE, offload, snapshot parity).
+  - Verifies native Hopper `sm_90a` WGMMA / FA3 / W4A8-FP8 synthetic kernels (`vx gpu-kcheck --synthetic`), native FITQ 2.0 Dense kernels (`vx dense kcheck`), native Mistral 5 (`FITQ-128`, WY `m16n8k16` GDP, `Q8_0` LM-head, `BF16` cuBLAS, DSA top-k), and native **Gemma 4 26B-A4B MoE + DFlash (`B=8/16`)**.
+- **`vx probe` & `vx arch-matrix`**:
+  - `vx probe [--remeasure] [--json probe.json]` probes local GPUs (40-GPU Silicon Atlas telemetry: `l2_bytes`, `optin_smem_bytes`, bus width, `<30 us` cached `acc_f32_halved` micro-probe), CPU/NUMA topology, host RAM, and PCIe/NVLink links, writing JSON to the specified file path when `--json <path>` is passed.
+  - `vx arch-matrix --live` prints each local GPU's independent `RankRoute` and pairwise `PeerLinkKind`; `vx arch-matrix --json -` prints the static compiled Architecture × Model matrix as JSON to stdout.
 - **`vx pull`**:
   - `--list` auto-annotates VRAM-matched presets (`qwen4-4.2bpw`, `qwen4-dflash2-b16`, `qwen4-dmtp-b16`, `flash-4.2bpw`, `flash-dflash2`, `flash-dmtp-b16`, `gemma4-26b-dflash`).
   - Also supports arbitrary `owner/repo` repositories with resumable SHA-256 verification.
-- **`vx arch-matrix`**: `--live` probes local GPUs to show each card's independent `RankRoute` and pairwise `PeerLinkKind`; `--json -` emits JSON.
 - **`vx env`**: Redacts `VX_API_KEY` automatically.
 
 ### HTTP Loopback Security (`403` / `415`)
@@ -264,6 +274,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_DMTP_BUCKET_COST`** | `1` | Bucket-aware DMTP verify cost model (`1`=on, `0`=off; priors `VX_DMTP_R2_MS`..`R16_MS`). |
 | **`VX_DMTP_BATCH_MIN_CAP`** | `4` | Multi-slot DMTP budget floor. |
 | **`VX_DMTP_MIN_T1_P`** / **`VX_DMTP_MIN_T1_P_RELAX`** | `0.55` / `0.40` | Native MTP `T1` confidence gates (`0.45` strict on Qwen4). |
+| **`VX_ADAPTIVE_DRAFT_K`** | `1` | Adaptive per-slot DFlash2 draft window `K` in `{3/(4), 7, 15}` (`0`=fixed; OFF when `--draft` pinned or strict modes). |
+| **`VX_BATCH_COHORT_K`** | `1` | Heterogeneous per-slot adaptive-`K` micro-cohort partitioning for batched spec decode (`0`=uniform `B`). |
 | **`VX_DMTP_TREE`** / **`VX_DMTP_EWMA`** / **`VX_DMTP_D2D`** | `1` / `1` / `1` | Sibling branching (`0/1/2`), verify-bucket EWMA tracker, and direct VRAM D2D tap staging. |
 
 - **Grammar Jump & Suffix 2.0**:
@@ -297,6 +309,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_MMPROJ`** | *(auto-detect)* | Explicit path to standalone `mmproj-*.gguf` (`0`/`off` disables auto-discovery beside model). |
 | **`VX_VISION_MAX_PIXELS`** | `1003520` | Maximum smart-resized pixel budget (`[65536, 16777216]`) for Qwen4 vision encoding. |
 | **`VX_VISION_CACHE_ENTRIES`** | `16` | SHA-256 LRU vision embedding cache capacity (`0` disables, max `256`). |
+| **`VX_VISION_LAZY`** | `1` | Load embedded FITQ 1.0 vision encoder weights lazily on first image request (`1`=`0 B` on text-only; `0`=eager). |
+| **`VX_VISION_QUANT`** | `int8` | Host linear weight precision for Mistral 5 / Pixtral Vision (`int8` saves 52% RAM, `q4` saves 72% RAM, `fp16` exact). |
 
 ### 4.5 Multi-GPU Parallelism & Interconnect
 
@@ -308,7 +322,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_PP_LANES`** | `1` *(auto-probed)* | Async 2-lane `PP` concurrent serving (`0`=disable; OFF in `reproducible`/`exact`). |
 | **`VX_L1_PW`** | `auto` | Multi-GPU L1 Pipeline Wavefront overlap (`0`=serialized stages, `1`=overlapped). |
 | **`VX_TP_HOST_FP16`** | `0` | Pure-PCIe Host-L3 AllReduce wire (`0`=FP32; `2`=FP16 D2H/FP32 H2D; `1`=Full FP16). |
-| **`VX_TP_LL16`** | `0` | Opt-in release/acquire NVLink `LL16` AllReduce (3 FP32 + 32-bit seq tag; `1`=enable). |
+| **`VX_DECODE_DCP`** | `auto` | Topology-adaptive Decode Context Parallelism across fast P2P/NVLink (`world` in `{2,3,4}` at `ctx>=8192`; `auto\|1\|0`). |
+| **`VX_TP_LL16`** | `1` | NVLink `LL16` low-latency AllReduce for `TP+EP` decode windows (`0`=legacy path). |
 | **`VX_TP_LL16_EAGER`** | `1` | Concurrent peer prefetch on `WORLD=4` `SS4` (`0`=disable). |
 
 ### 4.6 Offloading, Dynamic Budget Planner & Storage
@@ -341,7 +356,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
   - `VX_AUTO_VRAM_PLAN=0` (or `--mode reproducible`/`--mode lossless`/`--mode exact`) disables all dynamic budget rungs.
 - **Workspace Lending (`VX_WS_LEND_ASYNC`)**: Syncs only Wave 0 before Token 0 in non-repro mode to cut post-prefill TTFT.
 
-### 4.7 Ampere Kernel & Model-Specific Controls (`qwen4exp`, `mistral5`, `gemma4`)
+### 4.7 Architecture-Native & Model-Specific Controls (`Ampere`, `Ada`, `Hopper`, `Blackwell`, `Dense`, `mistral5`, `gemma4`)
 
 #### Ampere `sm_80+` Core Kernels
 
@@ -351,6 +366,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_L2_PERSIST`** / **`VX_L2_PERSIST_MB`** | `0` / *(auto)* | Opt-in (`1`) `sm_80+` L2 cache persistence window (optional cap, e.g. `16` MB on A100 40 MB). |
 | **`VX_FITQ_IMMA`** | `1` *(auto)* | FITQ-128 HC3 `mma.m16n8k32.u8.s8` (`0`=`dp4a`, `1`=auto `rows >= 32`, `2`=force `rows >= 1`). |
 | **`VX_FITQ_AMPERE_R1`** | `1` *(on `sm_80+`)* | Ampere `R=1..16` 2-stage `cp.async.cg.16B` fused `gate+up+SwiGLU` + FWHT128 `down` (`0`=Volta). |
+| **`VX_FITQ_FUSED_GU_SWIGLU`** | `0` | Opt-in small-`M` (`M=1..16`) fused FITQ-128 MoE Gate+Up+SwiGLU epilogue (`0` default on `cc<90` keeps lock-free `fitq_hc3_gu_swiglu_ampere_kernel`; `1`=opt-in; OFF in strict modes). |
 | **`VX_ROUTER_BF16_TC`** | `1` *(on `sm_80+`)* | Ampere BF16 TC 2-limb (`hi+lo`) router+shg GEMM w/ SM-dynamic Split-K (`0`=`gemv2`). |
 | **`VX_P15_FUSED_RP`** | `1` *(on `sm_80+`)* | 1-launch fused `route + plan + Groups prep + xq/FitqAct128` (EP-4 `<=128` & 1-GPU `E<=512`). |
 | **`VX_P15_HC_Q8S`** / **`VX_P15_SS4`** | `1` *(on `sm_80+`)* | Ampere 16B-aligned Split-Q8_0 (`Q8S`) Fused HC (`R=1`..`16`) + multi-GPU SS4 fusion. |
@@ -365,22 +381,40 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
   - `VX_TC2_16816_R16`: `EpStore` + `EpInject` across 11 quantized/FP16/BF16/FP4 formats.
   - `VX_PF_AMPERE_T64`: Dense + MoE prefill including `Q4_K`/`Q5_K`/`Q3_K`/`Q2_K` (`0` = generic `pf_gemm_kernel`).
 
-#### Mistral 5 (`mistral5`) Ampere Controls
+#### Mistral 5 (`mistral5`) Controls
 
 | Variable | Default | Description |
 |---|---|---|
 | **`VX_M5_GRAPH`** | `1` | CUDA Graph decode capture (`0`=off; MTP captures independently when VRAM-resident). |
 | **`VX_M5_LL8`** | `1` | Double-buffered `LL8` AllReduce on `TP+EP` (VRAM P2P on NVLink, mapped host RAM on PCIe). |
 | **`VX_M5_LL8_F16`** | `auto` | `LL8` FP16 wire packing (`auto`=PCIe `LL128-F16`/NVLink FP32; `0`=FP32; `1`=FP16). |
+| **`VX_M5_LL128`** / **`VX_M5_LL16_FUSED`** | `1` / `1` | 128B coalesced NVLink2 `LL128_BF16` AllReduce and fused BF16 `LL16` AllReduce + residual/RMSNorm (`0`=off). |
 | **`VX_M5_P2P`** | `auto` | IOMMU-safe BAR1 P2P (`auto`=pure NVLink only; `1`=PCIe BAR1 opt-in; `0`=disable P2P). |
 | **`VX_M5_Q8_IMMA`** | `1` | Ampere direct `mma.m16n8k32` INT8 TC dense `Q8_0` prefill (`0`=FP16 cuBLAS / `dp4a` fallback). |
 | **`VX_M5_ROUTER_F32`** | `0` | MoE router precision (`0`=FP16 saving `91 MB/GPU`; `1`=FP32; always FP32 in strict modes). |
-| **`VX_M5_MMAP_OFFLOAD`** | `0` | Zero-copy `mmap` host expert offload (`1`=force; auto-fallback if pinned alloc fails). |
-| **`VX_M5_CPU_HYBRID`** | `auto` | Concurrent GPU + CPU AVX2 FITQ 1.0 MoE offload (`auto`=when offloading; `0`=GPU; `1`=force). |
-| **`VX_M5_CPU_THREADS`** | `auto` | CPU hybrid worker count (`auto` = physical P-cores minus 1 on `>= 6`-core CPUs). |
+| **`VX_M5_MMAP_OFFLOAD`** / **`VX_M5_PIN_PCT`** | `0` / `auto` | Zero-copy `mmap` host expert offload (`1`=force) and host RAM pinning cap percentage (`[1..90]`). |
+| **`VX_M5_THP`** | `0` | Opt-in Linux `MADV_HUGEPAGE` on NUMA-interleaved host expert buffers (`0` default avoids compaction stalls). |
+| **`VX_M5_CPU_HYBRID`** / **`VX_M5_CPU_MOE`** | `auto` / `1` | Concurrent GPU + CPU AVX2 FITQ 1.0 / S3 miss MoE offload (`0`=GPU only; `1`=force). |
+| **`VX_M5_CPU_THREADS`** / **`VX_M5_PREFILL_CPU_PCT`** | `auto` / `auto` | CPU offload worker thread count and prefill missed-expert CPU share percentage cap (`0..100`). |
+| **`VX_M5_CPU_T4`** | `1` | Whole-block AVX2 INT8 kernels for `VTQ_T4` CPU experts, bit-identical results (`0`=generic kernels). |
+| **`VX_M5_DYN_CACHE`** / **`VX_M5_OVERLAP_SC`** | `1` / `1` | Async LFU/LRU dynamic VRAM hot-expert promotion and cross-stage Shortcut-MoE prelaunch (`0`=off). |
 | **`VX_M5_SUPER_CHUNK`** | `auto` | Layer-First super-chunk prefill capacity for offloaded FITQ 1.0 (`auto` up to `16384`; `0`=off). |
-| **`VX_M5_DRAFT_LM_Q4`** | `auto` | Draft-only group-32 Q4 shortlist `lm_head` for MTP (`auto` `vocab >= 65536`; `1`=lift; `0`=off). |
-| **`VX_M5_ADAPTIVE_DEPTH`** | `1` | Acceptance-aware adaptive MTP depth (`1`=on, `0`=fixed base depth; fixed in `reproducible`). |
+| **`VX_M5_DSA_SLICE`** / **`VX_M5_DSA_SPLIT`** | `512` / `1` | Prefill DSA score/select row slice (`0`=whole chunk) and multi-block decode DSA scoring at `ctx > 8192`. |
+| **`VX_M5_MOE_TC`** / **`VX_M5_MOE_GRP`** | `1` / `16` | INT8 TC `MXFP4` routed-expert MoE on `sm_75+` (`0`=`dp4a`) and cell group size (`16` vs `4`). |
+| **`VX_M5_VTQ_CUBLAS_MIN_NC`** | `48` | Minimum active cells/expert to route ragged `VTQ` prefill through Volta TC cuBLAS GEMM (`0`=off). |
+| **`VX_M5_DRAFT_LM_Q4`** / **`VX_M5_FUSED_MTP`** | `auto` / `1` | Draft-only group-32 Q4 shortlist `lm_head` (`auto` `vocab>=65536`) and 1-Graph GPU-fused MTP chain+verify. |
+| **`VX_M5_ADAPTIVE_DEPTH`** / **`VX_M5_MTP_KV`** | `1` / `f16` | Acceptance-aware adaptive MTP depth (`0`=fixed) and single-layer MTP MQA KV precision (`f16`\|`i8`). |
+| **`VX_M5_EP_AUX`** / **`VX_M5_EP_AUX_EXPS`** | `auto` / `auto` | Asymmetric `TP(N)-NVLink + EP(N+K)-Asym` hybrid mode and PCIe auxiliary expert count override. |
+| **`VX_M5_REMOTE_AUX`** / **`VX_M5_RDMA`** | *(unset)* / `1` | 2-server RemoteAux `host:port` endpoint (`--remote-aux`) and zero-copy RoCEv2 `ibverbs` RDMA (`0`=TCP). |
+| **`VX_M5_REMOTE_AUX_FP32`** / **`VX_M5_RA_BALANCE`** | `0` / `1` | Force FP32 RemoteAux wire transport (`0`=FP16) and NVLink-first post-placement VRAM rebalancing. |
+| **`VX_M5_REMOTE_AUX_SPIN_MS`** / **`VX_M5_REMOTE_AUX_TIMEOUT_MS`** | `25` / `60000` | RemoteAux client I/O busy-spin window (`0..500` ms) and per-RPC socket timeout (`1..3600000` ms). |
+| **`VX_M5_PP`** / **`VX_M5_PP_PEER`** / **`VX_M5_PP_HYBRID`** | `0` / *(unset)* / `0` | Multi-stage Hybrid `TP x PP` (`1`\|`pure`\|`0`), 2-node PP `host:port` (`--pp-peer`), and legacy `1+(W-1)` PP. |
+| **`VX_M5_PP_MB`** / **`VX_M5_PP_FP32`** | `512` / `0` | Multi-stage PP prefill micro-batch rows (`[64..2048]`) and FP32 inter-stage wire transport (`0`=FP16). |
+| **`VX_M5_PP_STAGES`** / **`VX_M5_PP_REMOTE_STAGES`** / **`VX_M5_PP_CUTS`** | *(auto)* | Explicit local/remote GPU stage groupings (e.g. `0,5\|1,2,3,4`) and ascending layer cut boundaries. |
+| **`VX_M5_SEG_GRAPHS`** / **`VX_M5_PROFILE`** | `1` / `0` | Per-layer segmented CUDA Graphs for 2-server All-VRAM decode (`R<16`) and per-phase microsecond profiler. |
+| **`VX_M5_VISION_RESERVE_MB`** / **`VX_M5_DENSE_SHARE`** | `640` / *(unset)* | Rank-0 vision scratch reserve (MiB) and colon-separated per-rank dense TP weights (`1..16`, e.g. `2:1`). |
+| **`VX_M5_SPLIT_USER_CHARS`** | `0` | Opt-in: splits one user message above this size (bytes, `> 44000`) near its end and repeats its start there (`800000` suits 500K prompts). |
+| **`VX_ALLOW_EMPTY_ANSWER`** | `0` | `1` allows an end token as first token after prompts of `200,000`+ tokens (all models). |
 
 - **Mistral 5 Detailed Rules**:
   - **`VX_M5_LL8` / `VX_M5_LL8_F16`**:
@@ -397,7 +431,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
     - Requires MTP sidecar + FITQ 1.0 `plain8` `lm_head` (`rot_out=1`, `D%32==0`, `D<=8192`) in non-`exact`/non-`reproducible` mode.
     - No-op on `Q8_0` GGUF `lm_head`; target verification always uses the full `lm_head`.
 
-#### Gemma 4 26B-A4B MoE (`gemma4`) Ampere Controls
+#### Gemma 4 26B-A4B MoE (`gemma4`) Controls
 
 | Variable | Default | Description |
 |---|---|---|
@@ -416,6 +450,41 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_ADA_FP8_ACC`** | `auto` | FP8 QMMA accumulate precision (`auto`=live 4-warp `f32/f16` cycle-ratio probe selecting `F16Block128` on GeForce / `F32Direct` on L40S; `f16`\|`f32` override). |
 | **`VX_ADA_L2_PERSIST`** / **`VX_ADA_L2_FRAC`** | `auto` / *(auto)* | CUDA-Graph-safe & WDDM-safe L2 persistence guard (`auto`=`0.50` WDDM / `0.70` Linux-TCC; `VX_ADA_L2_FRAC` in `[0.0, 0.90]`). |
 | **`VX_ADA_STRIP_ROWS`** | *(auto)* | Optional 64-aligned row-strip override for L2-resident FP8 weight strips (default auto-sized to `<= 25%` of live GPU L2). |
+
+#### Hopper (`sm_90a`, `HopperXceed` / `HopperXceed-Dense`) Runtime Controls
+
+| Variable | Default | Description |
+|---|---|---|
+| **`VX_HOPPER_ENABLE`** | `auto` | Master switch for Hopper `sm_90a` native architecture pack (`auto`=enabled on `sm_90a`; `0`=force Ampere/portable fallback; `1`=force on). |
+| **`VX_HOPPER_PDL`** | `auto` | Programmatic Dependent Launch (`griddepcontrol`) kernel launch overlap on `sm_90a` (`auto`\|`0`\|`1`). |
+| **`VX_HOPPER_TMA`** | `auto` | Tensor Memory Accelerator 2D bulk async transfers via dynamic driver entry point (`auto`\|`0`\|`1`). |
+| **`VX_HOPPER_WGMMA`** | `auto` | Warpgroup MMA (`wgmma.mma_async` FP8/INT8/FP16) kernels on `sm_90a` (`auto`\|`0`\|`1`). |
+| **`VX_HOPPER_L2_PERSIST`** / **`VX_HOPPER_L2_FRAC`** | `auto` / *(unset)* | Hopper 50 MiB L2 persistence planner (`auto`\|`0`\|`1`) and optional window fraction override in `[0.0, 0.85]` (leave unset/empty for workload-adaptive auto). |
+| **`VX_HOPPER_FA3_MLA`** | `auto` | Policy & synthetic verification switch for Hopper 228 KiB SMEM FlashAttention-3 / MLA WGMMA kernels (`auto`\|`0`\|`1`; `vx gpu-kcheck --synthetic` / policy path, not wired to general serving dispatch). |
+| **`VX_HOPPER_MOE_GROUPED`** | `auto` | Hopper grouped MoE WGMMA kernels (live Mistral 5 MXFP4 MoE dispatch plus synthetic FP8/W4A8 verification; `auto`\|`0`\|`1`). |
+| **`VX_HOPPER_W4A8_FP8`** | `auto` | Native Hopper `W4A8-FP8` (`NVFP4`/`MXFP4` -> E4M3 WGMMA) prefill, HBM3 decode, and Mistral 5 MoE paths (`auto`\|`0`\|`1`). |
+| **`VX_HOPPER_FP8_KV`** | `auto` | Policy & synthetic verification switch for Hopper native FP8 E4M3 KV cache FlashAttention-3 / MLA QGMMA path (`auto`\|`0`\|`1`; `vx gpu-kcheck --synthetic` / policy path, not wired to general serving dispatch). |
+
+#### Blackwell (`sm_100a` / `sm_103a` / `sm_120a`) Wave 4 & Dense Runtime Controls
+
+| Variable | Default | Description |
+|---|---|---|
+| **`VX_BW_TMA_REDUCE_ADD`** | *(unset)* | Hardware 1D TMA Reduce-Add Split-K epilogue (`cp.reduce.async.bulk.add`) on `sm_90a/100a/103a/120a` (unset/empty=auto; `0`=off, `1`=on; live FITQ 2.0/NVFP4/MoE dispatch with fail-closed deterministic fallback in strict modes). |
+| **`VX_BW_TCGEN05`** | *(unset)* | Policy & synthetic verification switch for datacenter Blackwell `sm_100a`/`sm_103a` `tcgen05`/TMEM GEMM & attention kernels (unset/empty=auto; `0`=off, `1`=on; `kcheck`/policy path, not wired to general serving dispatch). |
+| **`VX_BW_PDL`** | *(unset)* | Policy & synthetic verification switch for datacenter Blackwell Programmatic Dependent Launch overlap (unset/empty=auto; `0`=off, `1`=on; `kcheck`/policy path, not wired to general serving dispatch). |
+| **`VX_BW_CLC`** | *(unset)* | Policy & synthetic verification switch for Blackwell Cluster Launch Control persistent tile scheduling on `sm_103a` (unset/empty=auto; `0`=off, `1`=on; `kcheck`/policy path, not wired to general serving dispatch). |
+| **`VX_BW_ULTRA_K96`** | *(unset)* | Policy & synthetic verification switch for Blackwell Ultra `sm_103a` `K=96` FP4 `tcgen05` MMA path on CUDA 12.9+ / PTX ISA 8.8+ (unset/empty=auto; `0`=off, `1`=on; `kcheck`/policy path, not wired to general serving dispatch). |
+| **`BXD_MXFP8_NATIVE`** | `1` | Consumer GeForce `sm_120a` unit-scale UE8M0 (`0x7F7F7F7F`) `MXFP8` `2.00x` GEMM path (`1`=on, `0`=fallback). |
+| **`BXD_MXFP8_VTQ_PREFILL`** / **`BXD_MXFP8_VTQ_MIN_M`** | `1` / `257` | Enable `VTQ -> MXFP8` unit-scale prefill bridge on `sm_120a` (`0`=off) and minimum row threshold `M >= 32` (`257` default). |
+
+#### Universal Dense & VLM (`vx dense` / `*-Dense` Forks) Controls
+
+| Variable | Default | Description |
+|---|---|---|
+| **`AXD_ADAPTIVE_DRAFT_K`** | `0` | Opt-in adaptive draft `K` for Dense DFlash2 (`0` default keeps full `B=16` since Dense weight transfer is `B`-invariant for `B<=16`; `1`=opt-in). |
+| **`AXD_VOLTA_Q4K_TC_INT8`** | `0` | Opt-in (`1`) Volta `sm_70` `Q4_K` Tensor Core decode path when using INT8 KV cache (`0` keeps parity-safe path with INT8 KV). |
+| **`AXD_VOLTA_Q4K_MMQ_INT8`** | `0` | Opt-in (`1`) Volta `sm_70` `Q4_K` MMQ prompt reduction order when using INT8 KV cache (`0` keeps default prompt reduction order). |
+| **`AXD_VOLTA_Q4K_DRAFT_TC`** | `1` | Volta `sm_70` `Q4_K` Tensor Core drafter path (`1`=enabled; `0`=keeps FP32 drafter path). |
 
 ### 4.8 Platform, Diagnostics & Windows WDDM
 

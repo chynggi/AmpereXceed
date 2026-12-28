@@ -739,12 +739,15 @@
 
   // Late PLE defers direct-SSD PLE gather past cudaGraphLaunch so layers 0..ple_layer-1 overlap I/O.
   // Disabled on Windows WDDM (cudaGraphLaunch may block synchronously inside WDDM under memory pressure,
-  // deadlocking s7_ple_wait_copy_kernel before the calling thread reaches ple_finish()) and when PLE is
-  // already RAM-resident (E->ple_reader == nullptr, <5 us memcpy).
+  // deadlocking s7_ple_wait_copy_kernel before the calling thread reaches ple_finish()) and by default when
+  // PLE is already RAM-resident (E->ple_reader == nullptr, <5 us inline memcpy + async DMA, zero CFS contention
+  // against S3 cpu_lane busy-spin). Explicit VX_S7_LATE_PLE=1 opts RAM-resident PLE in; VX_S7_LATE_PLE=0 disables.
   bool s7_late_ple_on() const {
-    return !wddm_driver && vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 &&
-           (E->ple_reader != nullptr || E->ple_tab != nullptr) && E->d_ple_tab == nullptr &&
-           (h_ple_stage_dev[0] != nullptr || h_in_dev != nullptr);
+    return should_enable_s7_late_ple(
+        wddm_driver, vx_s7_opt_on(), s3_tier, E ? E->ple_layer : -1,
+        E && E->ple_reader != nullptr, E && E->ple_tab != nullptr, E && E->d_ple_tab != nullptr,
+        h_ple_stage_dev[0] != nullptr || h_in_dev != nullptr,
+        std::getenv("VX_S7_LATE_PLE"));
   }
 
   void main_input(int R) {
@@ -1035,7 +1038,7 @@
         kern::hc3::launch_fused_route_prep_ep4(
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, ep_n,
             chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
-            vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)),
+            kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)),
             inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : T_F32, rp_gum == 2);
         ck();
         fused_rp = true;
@@ -1319,7 +1322,7 @@
       kern::hc3::launch_fused_route_prep(
           R, d_hdr, rlog, shl, l, svp, 0, D.n_expert,
           chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
-          vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2,
+          kern::hc3::needs_r128_act(static_cast<int>(w.t_gu)), true, rp_gum == 2,
           fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
       ck();
       fused_rp = true;

@@ -1,6 +1,7 @@
 #include "ds41/vxds_format.h"
 #include "ds41/ds41_config.h"
 #include "ds41/ds41_sidecar_select.h"
+#include "fitq/fitq2_file.h"
 #include "platform/platform.h"
 
 #include <algorithm>
@@ -821,12 +822,24 @@ bool is_dir_metadata_json_filename(const std::filesystem::path& p) {
 
 }  // namespace
 
+bool is_fitq2_ds41_dir(const std::filesystem::path& dir) {
+  if (!vx::fitq2::is_fitq2_dir(dir)) return false;
+  if (sidecar::dir_has_verified_ds41_config(dir)) return true;
+  const std::string mtxt = read_small_file_text(dir / vx::fitq2::kFitq2ManifestName, 256ULL * 1024ULL);
+  return mtxt.find("\"deepseek_v41\"") != std::string::npos ||
+         mtxt.find("\"deepseek_v41_text\"") != std::string::npos;
+}
+
 bool is_deepseek_v41_model_path(const std::filesystem::path& path) {
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) return false;
 
   if (std::filesystem::is_regular_file(path, ec)) {
     const std::string ext = to_lower_ascii(path_u8(path.extension()));
+    const std::string fn = to_lower_ascii(path_u8(path.filename()));
+    if (fn == "fitq_manifest.json") {
+      return is_fitq2_ds41_dir(normalize_existing_dir(path));
+    }
     if (ext == ".vxds" || ext == ".vxengram" || ext == ".vxvis") return true;
     if (ext == ".gguf") {
       const std::string arch = peek_gguf_architecture(path);
@@ -840,6 +853,9 @@ bool is_deepseek_v41_model_path(const std::filesystem::path& path) {
 
   if (std::filesystem::is_directory(path, ec)) {
     const std::filesystem::path norm_dir = normalize_existing_dir(path);
+    if (is_fitq2_ds41_dir(norm_dir)) {
+      return true;
+    }
     // Use the exact same structural `config.json` & manifest validators as `bundle_discovery.cpp`
     // so every DS41 alias (`deepseek-v41`, `ds41`, `deepseek-v4`, `deepseek-v4.1`, etc.) agrees 100%.
     if (sidecar::dir_has_verified_ds41_config(norm_dir)) {
@@ -891,6 +907,20 @@ bool resolve_deepseek_v41_paths(const std::filesystem::path& input_path,
   auto apply_engram_override = [&]() {
     if (!explicit_engram_override.empty()) out->engram_path = explicit_engram_override;
   };
+
+  // Case -1: native FITQ 2.0 `deepseek_v41` directory (`fitq_manifest.json` + sharded `.safetensors`).
+  // Checked BEFORE Case 0 (`RawSafetensors`) so passing the directory or `fitq_manifest.json` never misroutes.
+  if (is_fitq2_ds41_dir(dir) &&
+      (is_dir || to_lower_ascii(path_u8(norm_input.filename())) == "fitq_manifest.json" || is_explicit_safetensors)) {
+    out->format = SourceFormat::Fitq2;
+    out->core_paths.push_back(dir);
+    if (opts.discover_dspark) out->dspark_path = dir;
+    if (opts.discover_engram) out->engram_path = dir;
+    if (opts.discover_vision) out->vision_path = dir;
+    out->tokenizer_path = dir;
+    apply_engram_override();
+    return true;
+  }
 
   // Case 0: explicit `model.safetensors.index.json` / `model.safetensors` locks RawSafetensors format
   // (never hijacked by co-located `.gguf` files in the same directory!).
@@ -1059,7 +1089,8 @@ VxdsShard::VxdsShard(VxdsShard&& o) noexcept
       mem_bufs_(std::move(o.mem_bufs_)),
       memory_backed_(o.memory_backed_),
       expected_split_count_(o.expected_split_count_),
-      seen_split_nos_(std::move(o.seen_split_nos_)) {
+      seen_split_nos_(std::move(o.seen_split_nos_)),
+      fitq2_(std::move(o.fitq2_)) {
   o.base_ = nullptr;
   o.size_ = 0;
   o.fd_ = -1;
@@ -1092,6 +1123,7 @@ VxdsShard& VxdsShard::operator=(VxdsShard&& o) noexcept {
     memory_backed_ = o.memory_backed_;
     expected_split_count_ = o.expected_split_count_;
     seen_split_nos_ = std::move(o.seen_split_nos_);
+    fitq2_ = std::move(o.fitq2_);
     o.base_ = nullptr;
     o.size_ = 0;
     o.fd_ = -1;
@@ -1145,8 +1177,78 @@ void VxdsShard::close() {
   memory_backed_ = false;
   expected_split_count_ = 0;
   seen_split_nos_.clear();
+  fitq2_.reset();
   kind_ = ShardKind::Unknown;
   format_ = SourceFormat::Unknown;
+}
+
+bool VxdsShard::open_fitq2_dir(const std::filesystem::path& dir_or_manifest_path,
+                               const std::filesystem::path& engram_meta_bin_opt,
+                               std::string* err) {
+  close();
+  try {
+    auto f2 = std::make_shared<vx::fitq2::Fitq2Model>(vx::fitq2::Fitq2Model::open(dir_or_manifest_path));
+    path_ = f2->folder();
+    format_ = SourceFormat::Fitq2;
+    kind_ = ShardKind::FullSingleNode;
+    meta_json_ = f2->manifest_text();
+    uint64_t total_sz = f2->manifest_bytes();
+    for (const auto& sd : f2->shards()) total_sz += sd.bytes;
+    size_ = total_sz;
+
+    for (const auto& rec : f2->records()) {
+      TensorView tv{};
+      tv.name = rec.name;
+      tv.ndim = static_cast<uint32_t>(std::min<size_t>(rec.shape.size(), 4u));
+      for (uint32_t i = 0; i < tv.ndim; ++i) tv.shape[i] = rec.shape[i];
+      uint64_t nb = 0;
+      for (const auto& [_, pl] : rec.parts) nb += pl.nbytes;
+      tv.nbytes = nb;
+      if (rec.kind == vx::fitq2::StorageKind::Exact) {
+        tv.ptr = f2->data_ptr(rec);
+        tv.file_offset = rec.data.file_offset;
+        switch (rec.dtype) {
+          case vx::fitq2::ExactDtype::F32: tv.dtype = DType::F32; break;
+          case vx::fitq2::ExactDtype::F16: tv.dtype = DType::F16; break;
+          case vx::fitq2::ExactDtype::BF16: tv.dtype = DType::BF16; break;
+          case vx::fitq2::ExactDtype::I32: tv.dtype = DType::I32; break;
+          case vx::fitq2::ExactDtype::I64: tv.dtype = DType::I64; break;
+          default: tv.dtype = DType::F32; break;
+        }
+      } else if (rec.kind == vx::fitq2::StorageKind::Packed || rec.kind == vx::fitq2::StorageKind::PackedRow) {
+        tv.ptr = reinterpret_cast<const uint8_t*>(f2->streams_ptr(rec));
+        tv.file_offset = rec.streams.file_offset;
+        tv.dtype = DType::VTQ_T4;
+      } else if (rec.kind == vx::fitq2::StorageKind::Plain8 || rec.kind == vx::fitq2::StorageKind::Int8Row) {
+        tv.ptr = f2->u8_ptr(rec);
+        tv.file_offset = rec.u8.file_offset;
+        tv.dtype = DType::Q8P_BLK32;
+      } else if (rec.kind == vx::fitq2::StorageKind::Signs) {
+        tv.ptr = f2->signs_bits_bytes(rec);
+        tv.file_offset = rec.bits.file_offset;
+        tv.dtype = DType::I32;
+      }
+      add_tensor_if_absent(std::move(tv));
+    }
+    fitq2_ = std::move(f2);
+
+    const std::filesystem::path meta_p =
+        engram_meta_bin_opt.empty() ? find_bundled_asset(path_, "VXDS_ENGRAM_META", "deepseek_v41_engram_meta.bin")
+                                    : engram_meta_bin_opt;
+    if (!meta_p.empty() && std::filesystem::exists(meta_p)) {
+      std::string merr;
+      if (!attach_engram_meta_bin(meta_p, &merr)) {
+        if (err) *err = merr;
+        close();
+        return false;
+      }
+    }
+    return true;
+  } catch (const std::exception& e) {
+    if (err) *err = e.what();
+    close();
+    return false;
+  }
 }
 
 bool VxdsShard::map_file_ro(const std::filesystem::path& p, ExtraMapping* out, std::string* err) {
@@ -1990,6 +2092,9 @@ bool VxdsShard::open_any(const std::filesystem::path& path,
   std::error_code ec;
   if (std::filesystem::is_regular_file(path, ec)) {
     const std::string fn = to_lower_ascii(path_u8(path.filename()));
+    if (fn == "fitq_manifest.json" || is_fitq2_ds41_dir(normalize_existing_dir(path))) {
+      return open_fitq2_dir(path, engram_meta_bin_opt, err);
+    }
     if (is_safetensors_entrypoint_filename(path) ||
         ends_with(fn, ".safetensors") ||
         ends_with(fn, ".safetensors.index.json")) {
@@ -2001,9 +2106,15 @@ bool VxdsShard::open_any(const std::filesystem::path& path,
     }
   }
   if (std::filesystem::is_directory(path, ec)) {
+    if (is_fitq2_ds41_dir(path)) {
+      return open_fitq2_dir(path, engram_meta_bin_opt, err);
+    }
     ResolvedDs41Paths rp{};
     const ResolveDs41Options core_only{false, false, false};
     if (!resolve_deepseek_v41_paths(path, &rp, err, core_only)) return false;
+    if (rp.format == SourceFormat::Fitq2) {
+      return open_fitq2_dir(path, engram_meta_bin_opt.empty() ? rp.engram_meta_bin_path : engram_meta_bin_opt, err);
+    }
     if (rp.format == SourceFormat::RawSafetensors) {
       const std::filesystem::path st_target = rp.core_paths.empty() ? path : rp.core_paths.front();
       return open_safetensors_dir(
@@ -2253,6 +2364,7 @@ const char* VxdsShard::source_format_name(SourceFormat f) {
     case SourceFormat::Vxds: return "VXDS";
     case SourceFormat::VtqGguf: return "VTQ_GGUF";
     case SourceFormat::RawSafetensors: return "RAW_SAFETENSORS";
+    case SourceFormat::Fitq2: return "FITQ2";
     default: return "UNKNOWN";
   }
 }

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.0.1 Ecosystem.
+"""Deterministic SSOT Fork Exporter for the CUDAXceed v1.1.0 Ecosystem.
 
 Exports specialized repositories directly from the unified CUDAXceed source tree:
-  - MoE + Dense specialized repos (`voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `blackwellxceed`):
+  - MoE + Dense specialized repos (`voltaxceed`, `turingxceed`, `amperexceed`, `adaxceed`, `hopperxceed`, `blackwellxceed`):
       Full CUDAXceed source tree + active `fork/profile.cmake` + architecture-tailored CI & Release workflows.
   - Lean standalone Dense/VLM repos (`voltaxceed-dense`, `turingxceed-dense`, `amperexceed-dense`,
-    `adaxceed-dense`, `blackwellxceed-dense`):
+    `adaxceed-dense`, `hopperxceed-dense`, `blackwellxceed-dense`):
       Lightweight ~175-file Dense-only tree (`src/dense/*` -> `src/*` + exact shared core
-      closure + standalone `CMakeLists.txt` v1.0.1 + unified CI/Release workflows + `ptxas` zero-spill gate),
+      closure + standalone `CMakeLists.txt` v1.1.0 + unified CI/Release workflows + `ptxas` zero-spill gate),
       completely free of MoE source bloat.
 
 Usage:
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Iterable
 
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 INCLUDE_DENSE_RE = re.compile(r'^(\s*#\s*include\s+")dense/([^"]+")', re.M)
 
@@ -39,8 +39,8 @@ class TargetSpec:
     brand_name: str
     cmake_project: str
     scope: str  # "dense" or "moe"
-    bin_name: str  # primary executable: vxd / txd / axd / adx / bxd / vx
-    prefix: str  # CMake option prefix: VXD / TXD / AXD / ADX / BXD / VX
+    bin_name: str  # primary executable: vxd / txd / axd / adx / hxd / bxd / vx
+    prefix: str  # CMake option prefix: VXD / TXD / AXD / ADX / HXD / BXD / VX
     arch_packs: str  # semicolon-separated packs
     default_cuda_arch: str  # default CUDA arch spec
     arm64_cuda_arch: str  # optional ARM64 override (e.g. 121a-real for GB10)
@@ -117,6 +117,22 @@ TARGETS: dict[str, TargetSpec] = {
         ci_cuda_dir="/usr/local/cuda-12.9",
         ci_cuda_arch="89-real",
     ),
+    "hopperxceed": TargetSpec(
+        slug="hopperxceed",
+        repo_name="HopperXceed",
+        brand_name="HopperXceed",
+        cmake_project="HopperXceed",
+        scope="moe",
+        bin_name="vx",
+        prefix="VX",
+        arch_packs="hopper;ampere;portable",
+        default_cuda_arch="90a-real",
+        arm64_cuda_arch="",
+        cuda_desc="Hopper sm_90a (H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200) MoE + Dense",
+        ci_cuda_pkg="12-9",
+        ci_cuda_dir="/usr/local/cuda-12.9",
+        ci_cuda_arch="90a-real",
+    ),
     "blackwellxceed": TargetSpec(
         slug="blackwellxceed",
         repo_name="BlackwellXceed",
@@ -128,7 +144,7 @@ TARGETS: dict[str, TargetSpec] = {
         arch_packs="blackwell;ampere;portable",
         default_cuda_arch="120a-real",
         arm64_cuda_arch="121a-real",
-        cuda_desc="Blackwell sm_120a/sm_121a (RTX 50xx / DGX Spark GB10) MoE + Dense",
+        cuda_desc="Blackwell sm_120a/sm_121a/sm_100a/sm_103a (RTX 50xx / PRO 6000 / DGX Spark GB10 / B200 / B300 Ultra) MoE + Dense",
         ci_cuda_pkg="12-9",
         ci_cuda_dir="/usr/local/cuda-12.9",
         ci_cuda_arch="120a-real",
@@ -199,6 +215,22 @@ TARGETS: dict[str, TargetSpec] = {
         ci_cuda_dir="/usr/local/cuda-12.9",
         ci_cuda_arch="89-real",
     ),
+    "hopperxceed-dense": TargetSpec(
+        slug="hopperxceed-dense",
+        repo_name="HopperXceed-Dense",
+        brand_name="HopperXceed-Dense",
+        cmake_project="HopperXceedDense",
+        scope="dense",
+        bin_name="hxd",
+        prefix="HXD",
+        arch_packs="hopper;ampere;portable",
+        default_cuda_arch="90a-real",
+        arm64_cuda_arch="",
+        cuda_desc="Hopper sm_90a (H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200) Universal Dense/VLM Engine",
+        ci_cuda_pkg="12-9",
+        ci_cuda_dir="/usr/local/cuda-12.9",
+        ci_cuda_arch="90a-real",
+    ),
     "blackwellxceed-dense": TargetSpec(
         slug="blackwellxceed-dense",
         repo_name="BlackwellXceed-Dense",
@@ -210,7 +242,7 @@ TARGETS: dict[str, TargetSpec] = {
         arch_packs="blackwell;ampere;portable",
         default_cuda_arch="120a-real",
         arm64_cuda_arch="121a-real",
-        cuda_desc="Blackwell sm_120a (RTX 50xx / PRO 6000) & sm_121a (DGX Spark GB10) Universal Dense/VLM Engine",
+        cuda_desc="Blackwell sm_120a/sm_121a (RTX 50xx / PRO 6000 / DGX Spark) & sm_100a/sm_103a (B200 / B300 Ultra) Universal Dense/VLM Engine",
         ci_cuda_pkg="12-9",
         ci_cuda_dir="/usr/local/cuda-12.9",
         ci_cuda_arch="120a-real",
@@ -228,9 +260,27 @@ DENSE_SHARED_SRC_FILES = [
     "arch/ada/ada_l2_policy.cuh",
     "arch/ada/ada_nvfp4_e4m3_sm89.cuh",
     "arch/ada/ada_policy.h",
+    "arch/ada/ada_xq_fp8_sm89.cuh",
     "arch/ada/adapair_s8_imma_sm89.cuh",
+    "arch/blackwell/bw_datacenter_policy.h",
+    "arch/blackwell/bw_tcgen05_sm100.cuh",
+    "arch/blackwell/bw_tcgen05_sm100.h",
+    "arch/blackwell/bw_tma_reduce.cuh",
+    "arch/blackwell/bxq_tcgen05_sm100.cuh",
+    "arch/blackwell/bxq_xq_mxfp8_sm120.cuh",
     "arch/blackwell/gpu_mxfp8_gemm_sm120.cuh",
     "arch/blackwell/gpu_vtq_sm120.cuh",
+    "arch/hopper/hopper_fitq2_sm90.cuh",
+    "arch/hopper/hopper_fp8_sm90.cuh",
+    "arch/hopper/hopper_kernels.h",
+    "arch/hopper/hopper_nvfp4_e4m3_sm90.cuh",
+    "arch/hopper/hopper_fa3_d128_sm90.cuh",
+    "arch/hopper/hopper_m5_mxfp4_sm90.cuh",
+    "arch/hopper/hopper_pdl.cuh",
+    "arch/hopper/hopper_policy.h",
+    "arch/hopper/hopper_tma.cuh",
+    "arch/hopper/hopper_wgmma.cuh",
+    "arch/hopper/hxq_wgmma_sm90.cuh",
     "arch/turing/turingq_imma4_sm75.cuh",
     "core/cuda_arch_compat.h",
     "core/error.h",
@@ -244,13 +294,27 @@ DENSE_SHARED_SRC_FILES = [
     "core/sha256.cpp",
     "core/sha256.h",
     "core/version.h",
+    "exec/window.h",
     "fitq/fitq_file.cpp",
     "fitq/fitq_file.h",
+    "fitq/fitq2_codec.h",
+    "fitq/fitq2_file.cpp",
+    "fitq/fitq2_file.h",
     "gguf/gguf.cpp",
     "gguf/gguf.h",
     "gpu/arch_policy.cuh",
     "gpu/device_ctx.cuh",
     "kern/expert_lane_layout.h",
+    "kern/dense_gemv_dec.cuh",
+    "kern/dense_tc2_mma.cuh",
+    "kern/deq.cuh",
+    "kern/fitq_common.cuh",
+    "kern/fitq_kernels.cuh",
+    "kern/gemv.cuh",
+    "kern/kcommon.cuh",
+    "kern/vtq_common.cuh",
+    "kern/vtq_kernels.cuh",
+    "kern/xq_moe_common.cuh",
     "multi/peer_link_policy.h",
     "platform/platform.h",
     "platform/platform_common.cpp",
@@ -270,6 +334,10 @@ DENSE_SHARED_SRC_FILES = [
     "quant/nvfp4.h",
     "quant/nvfp4_bxd.h",
     "quant/vtq.h",
+    "quant/xq/atxq.h",
+    "quant/xq/txq.h",
+    "quant/xq/vxq.h",
+    "quant/xq/xq_common.h",
 ]
 
 DENSE_SHARED_THIRD_PARTY_FILES = [
@@ -824,6 +892,35 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
       endif()
     endforeach()
   endif()"""
+    elif spec.slug == "hopperxceed-dense":
+        arch_select_block = f"""  if(NOT DEFINED {pfx}_CUDA_ARCH)
+    if({pfx}_NATIVE_ARCH)
+      set({pfx}_CUDA_ARCH "${{_XCEED_NATIVE_SM}}")
+    elseif(DEFINED VX_CUDA_ARCH)
+      set({pfx}_CUDA_ARCH "${{VX_CUDA_ARCH}}")
+    elseif(DEFINED CX_CUDA_ARCH)
+      set({pfx}_CUDA_ARCH "${{CX_CUDA_ARCH}}")
+    elseif(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${{CMAKE_CUDA_ARCHITECTURES}}" STREQUAL "" AND NOT "${{CMAKE_CUDA_ARCHITECTURES}}" STREQUAL "52")
+      set({pfx}_CUDA_ARCH "${{CMAKE_CUDA_ARCHITECTURES}}")
+    else()
+      set({pfx}_CUDA_ARCH "90a-real")
+    endif()
+  endif()
+  set(_hp_norm_archs "")
+  foreach(_hp_arch IN LISTS {pfx}_CUDA_ARCH)
+    if(_hp_arch STREQUAL "90-real")
+      list(APPEND _hp_norm_archs "90a-real")
+    elseif(_hp_arch STREQUAL "90a-virtual")
+      list(APPEND _hp_norm_archs "90-virtual")
+    elseif(_hp_arch STREQUAL "90")
+      message(FATAL_ERROR
+        "{spec.brand_name}: {pfx}_CUDA_ARCH='${{_hp_arch}}' lacks the Hopper 'a' suffix needed for WGMMA. "
+        "Use -D{pfx}_CUDA_ARCH=90a-real (or '90a-real;90-virtual') instead.")
+    elseif(NOT _hp_arch STREQUAL "")
+      list(APPEND _hp_norm_archs "${{_hp_arch}}")
+    endif()
+  endforeach()
+  set({pfx}_CUDA_ARCH "${{_hp_norm_archs}}")"""
     elif spec.slug == "blackwellxceed-dense":
         arch_select_block = f"""  if(NOT DEFINED {pfx}_CUDA_ARCH)
     if({pfx}_NATIVE_ARCH)
@@ -849,17 +946,25 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
   endif()
   set(_bw_norm_archs "")
   foreach(_bw_arch IN LISTS {pfx}_CUDA_ARCH)
-    if(_bw_arch STREQUAL "120-real")
+    if(_bw_arch STREQUAL "100-real")
+      list(APPEND _bw_norm_archs "100a-real")
+    elseif(_bw_arch STREQUAL "103-real")
+      list(APPEND _bw_norm_archs "103a-real")
+    elseif(_bw_arch STREQUAL "120-real")
       list(APPEND _bw_norm_archs "120a-real")
     elseif(_bw_arch STREQUAL "121-real")
       list(APPEND _bw_norm_archs "121a-real")
+    elseif(_bw_arch STREQUAL "100a-virtual")
+      list(APPEND _bw_norm_archs "100-virtual")
+    elseif(_bw_arch STREQUAL "103a-virtual")
+      list(APPEND _bw_norm_archs "103-virtual")
     elseif(_bw_arch STREQUAL "120a-virtual")
       list(APPEND _bw_norm_archs "120-virtual")
     elseif(_bw_arch STREQUAL "121a-virtual")
       list(APPEND _bw_norm_archs "121-virtual")
-    elseif(_bw_arch STREQUAL "120" OR _bw_arch STREQUAL "121")
+    elseif(_bw_arch STREQUAL "100" OR _bw_arch STREQUAL "103" OR _bw_arch STREQUAL "120" OR _bw_arch STREQUAL "121")
       message(FATAL_ERROR
-        "{spec.brand_name}: {pfx}_CUDA_ARCH='${{_bw_arch}}' lacks the Blackwell 'a' suffix needed for block-scaled MMA. "
+        "{spec.brand_name}: {pfx}_CUDA_ARCH='${{_bw_arch}}' lacks the Blackwell 'a' suffix needed for block-scaled / tcgen05 MMA. "
         "Use -D{pfx}_CUDA_ARCH=${{_bw_arch}}a-real (or '${{_bw_arch}}a-real;${{_bw_arch}}-virtual') instead.")
     elseif(NOT _bw_arch STREQUAL "")
       list(APPEND _bw_norm_archs "${{_bw_arch}}")
@@ -881,6 +986,26 @@ def render_dense_cmakelists(spec: TargetSpec) -> str:
     endif()
   endif()"""
 
+    extra_cuda_src = ""
+    if spec.slug == "hopperxceed-dense":
+        extra_cuda_src = "    src/arch/hopper/hopper_kernels.cu\n"
+    elif spec.slug == "blackwellxceed-dense":
+        extra_cuda_src = "    src/arch/blackwell/bw_tcgen05_sm100.cu\n"
+    extra_hopper_test = ""
+    if spec.slug == "hopperxceed-dense":
+        extra_hopper_test = f"""
+add_executable(hopper_policy_fixture tests/hopper_policy_fixture.cpp ${{_XCEED_WIN_MANIFEST}})
+target_compile_definitions(hopper_policy_fixture PRIVATE CX_DENSE_STANDALONE=1)
+target_link_libraries(hopper_policy_fixture PRIVATE {host_lib})
+add_test(NAME hopper-policy-fixture COMMAND hopper_policy_fixture)
+"""
+    elif spec.slug == "blackwellxceed-dense":
+        extra_hopper_test = f"""
+add_executable(blackwell_wave4_policy_fixture tests/blackwell_wave4_policy_fixture.cpp ${{_XCEED_WIN_MANIFEST}})
+target_compile_definitions(blackwell_wave4_policy_fixture PRIVATE CX_DENSE_STANDALONE=1)
+target_link_libraries(blackwell_wave4_policy_fixture PRIVATE {host_lib})
+add_test(NAME blackwell-wave4-policy-fixture COMMAND blackwell_wave4_policy_fixture)
+"""
     return f"""# Auto-generated from CUDAXceed v{VERSION} SSOT via scripts/export_fork.py ({spec.slug})
 cmake_minimum_required(VERSION 3.24)
 project({spec.cmake_project} VERSION {VERSION} LANGUAGES CXX)
@@ -1047,7 +1172,7 @@ if({pfx}_CUDA)
     )
     if(_xceed_nvsmi_rc EQUAL 0 AND _xceed_nvsmi_out MATCHES "([0-9]+)\\.([0-9]+)")
       set(_xceed_cc "${{CMAKE_MATCH_1}}${{CMAKE_MATCH_2}}")
-      if(_xceed_cc STREQUAL "90" OR _xceed_cc STREQUAL "100" OR _xceed_cc STREQUAL "120" OR _xceed_cc STREQUAL "121")
+      if(_xceed_cc STREQUAL "90" OR _xceed_cc STREQUAL "100" OR _xceed_cc STREQUAL "103" OR _xceed_cc STREQUAL "120" OR _xceed_cc STREQUAL "121")
         set(_XCEED_NATIVE_SM "${{_xceed_cc}}a-real")
       else()
         set(_XCEED_NATIVE_SM "${{_xceed_cc}}-real")
@@ -1176,6 +1301,7 @@ add_library({host_lib} STATIC
   src/gguf/gguf.cpp
   src/gguf/gguf_writer.cpp
   src/fitq/fitq_file.cpp
+  src/fitq/fitq2_file.cpp
   src/fitq/fitq_dense_model.cpp
   src/probe/probe_host.cpp
   src/quant/dequant.cpp
@@ -1188,6 +1314,7 @@ add_library({host_lib} STATIC
   src/engine/kv_page_pool.cpp
   src/kern/cpu_fitq_avx2.cpp
   src/kern/cpu_fitq1_avx2.cpp
+  src/kern/cpu_fitq2_avx2.cpp
   src/spec/batch_scheduler_core.cpp
   src/spec/json_grammar.cpp
   src/spec/prose.cpp
@@ -1209,12 +1336,14 @@ else()
 endif()
 
 if({pfx}_CUDA)
-  target_compile_definitions({host_lib} PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
+  target_compile_definitions({host_lib} PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 HXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
   add_library({cuda_lib} STATIC
     src/probe/probe_cuda.cu
     src/quant/fitq_encoder_128.cu
     src/quant/vtq_encoder_sm70.cu
+    src/quant/xq_encoder.cu
     src/kern/gpu_fitq1.cu
+    src/kern/gpu_fitq2.cu
     src/engine/hybrid_engine.cu
     src/engine/fitq1_engine_backend.cu
     src/engine/fitq1_tp2_backend.cu
@@ -1225,8 +1354,8 @@ if({pfx}_CUDA)
     src/spec/speculative.cpp
     src/spec/batch_scheduler.cpp
     src/cli/axd_kcheck.cu
-  )
-  target_compile_definitions({cuda_lib} PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 {pack_defs_str})
+{extra_cuda_src}  )
+  target_compile_definitions({cuda_lib} PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 HXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 {pack_defs_str})
   if(DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${{CUDAToolkit_LIBRARY_DIR}}" STREQUAL "")
     target_compile_definitions({cuda_lib} PUBLIC "VXD_CUDATOOLKIT_LIBDIR=\\"${{CUDAToolkit_LIBRARY_DIR}}\\"")
   endif()
@@ -1299,7 +1428,7 @@ else()
   target_link_libraries(dense_hyper_w3_fixture PRIVATE {host_lib})
 endif()
 add_test(NAME dense-hyper-w3-fixture COMMAND dense_hyper_w3_fixture)
-
+{extra_hopper_test}
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_FOUND AND EXISTS "${{CMAKE_CURRENT_SOURCE_DIR}}/tests/test_no_global_cuda_static.py")
   add_test(NAME vx-no-global-cuda-static
@@ -1403,7 +1532,7 @@ FORK_HUB_BANNERS: dict[str, str] = {
     "README.md": (
         f"{FORK_HUB_BANNER_MARKER}\n"
         f"> 🚀 **Unified Hub `v{VERSION}` is Live:** Built from **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** "
-        f"(all 5 NVIDIA architectures `sm_70..sm_121a` + `sm_61`, MoE + Dense + Mixed-GPU). "
+        f"(all 6 NVIDIA architectures `sm_70..sm_121a` + `sm_61`, MoE + Dense + Mixed-GPU). "
         f"Star & Watch **[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)** · "
         f"[Interactive Setup Hub](https://wjsghk7664.github.io/CUDAXceed/) · "
         f"[XceedSimulator](https://karwin7664-xceed-simulator.static.hf.space) · "
@@ -1412,7 +1541,7 @@ FORK_HUB_BANNERS: dict[str, str] = {
     ),
     "README.ko.md": (
         f"{FORK_HUB_BANNER_MARKER}\n"
-        f"> 🚀 **통합 본진 `CUDAXceed v{VERSION}` 출시:** 이 세대 특화 포크는 5개 네이티브 아키텍처(`sm_70..sm_121a` + `sm_61`) 통합 엔진 "
+        f"> 🚀 **통합 본진 `CUDAXceed v{VERSION}` 출시:** 이 세대 특화 포크는 6개 네이티브 아키텍처(`sm_70..sm_121a` + `sm_61`) 통합 엔진 "
         f"**[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**에서 빌드됩니다. "
         f"**[본진 Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · "
         f"[인터랙티브 셋업 허브](https://wjsghk7664.github.io/CUDAXceed/) · "
@@ -1422,7 +1551,7 @@ FORK_HUB_BANNERS: dict[str, str] = {
     ),
     "README.zh-CN.md": (
         f"{FORK_HUB_BANNER_MARKER}\n"
-        f"> 🚀 **统一主仓库 `CUDAXceed v{VERSION}` 发布：** 本架构专用分支构建自 5 大原生架构（`sm_70..sm_121a` + `sm_61`）统一引擎 "
+        f"> 🚀 **统一主仓库 `CUDAXceed v{VERSION}` 发布：** 本架构专用分支构建自 6 大原生架构（`sm_70..sm_121a` + `sm_61`）统一引擎 "
         f"**[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**。"
         f"**[主仓库 Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · "
         f"[交互式配置中心](https://wjsghk7664.github.io/CUDAXceed/) · "
@@ -1432,7 +1561,7 @@ FORK_HUB_BANNERS: dict[str, str] = {
     ),
     "README.ja.md": (
         f"{FORK_HUB_BANNER_MARKER}\n"
-        f"> 🚀 **統合ハブ `CUDAXceed v{VERSION}` リリース：** 本アーキテクチャ特化フォークは 5 世代ネイティブ統合エンジン "
+        f"> 🚀 **統合ハブ `CUDAXceed v{VERSION}` リリース：** 本アーキテクチャ特化フォークは 6 世代ネイティブ統合エンジン "
         f"**[CUDAXceed](https://github.com/wjsghk7664/CUDAXceed)**（`sm_70..sm_121a` + `sm_61`）からビルドされています。"
         f"**[統合ハブを Star & Watch](https://github.com/wjsghk7664/CUDAXceed)** · "
         f"[インタラクティブセットアップハブ](https://wjsghk7664.github.io/CUDAXceed/) · "
@@ -1507,6 +1636,20 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
             raise FileNotFoundError(f"Missing shared source file: {src_f}")
         copy_file_maybe_rewrite(src_f, dest / "src" / rel_s, rewrite_dense_inc=True)
         copied += 1
+    if spec.slug == "hopperxceed-dense":
+        copy_file_maybe_rewrite(
+            cx_root / "src" / "arch" / "hopper" / "hopper_kernels.cu",
+            dest / "src" / "arch" / "hopper" / "hopper_kernels.cu",
+            rewrite_dense_inc=True,
+        )
+        copied += 1
+    elif spec.slug == "blackwellxceed-dense":
+        copy_file_maybe_rewrite(
+            cx_root / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.cu",
+            dest / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.cu",
+            rewrite_dense_inc=True,
+        )
+        copied += 1
 
     # 4. Generate lightweight arch-pack stub (zero MoE dependency)
     write_text_lf(dest / "src" / "arch" / "arch_pack_dense_stub.cpp", render_arch_pack_dense_stub(spec))
@@ -1562,6 +1705,16 @@ def export_dense_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existi
         tf = cx_root / "tests" / rel_ts
         if tf.is_file():
             copy_file_maybe_rewrite(tf, dest / "tests" / rel_ts, rewrite_dense_inc=True)
+            copied += 1
+    if spec.slug == "hopperxceed-dense":
+        htf = cx_root / "tests" / "hopper_policy_fixture.cpp"
+        if htf.is_file():
+            copy_file_maybe_rewrite(htf, dest / "tests" / "hopper_policy_fixture.cpp", rewrite_dense_inc=True)
+            copied += 1
+    elif spec.slug == "blackwellxceed-dense":
+        btf = cx_root / "tests" / "blackwell_wave4_policy_fixture.cpp"
+        if btf.is_file():
+            copy_file_maybe_rewrite(btf, dest / "tests" / "blackwell_wave4_policy_fixture.cpp", rewrite_dense_inc=True)
             copied += 1
 
     # 8b. Ensure MIT license, third-party notices, and LF attributes are always present.
@@ -1673,7 +1826,7 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
     if ci_src.is_file():
         ci_txt = ci_src.read_text(encoding="utf-8")
         ci_txt = re.sub(
-            r"\b(share|licenses)/(?:cudaxceed|voltaxceed|turingxceed|amperexceed|adaxceed|blackwellxceed)\b",
+            r"\b(share|licenses)/(?:cudaxceed|voltaxceed|turingxceed|amperexceed|adaxceed|hopperxceed|blackwellxceed)\b",
             rf"\1/{spec.slug}",
             ci_txt,
         )
@@ -1694,12 +1847,12 @@ def export_moe_target(cx_root: Path, spec: TargetSpec, dest: Path, sync_existing
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.0.1 repos from CUDAXceed SSOT")
+    ap = argparse.ArgumentParser(description="Export specialized Xceed v1.1.0 repos from CUDAXceed SSOT")
     ap.add_argument(
         "--target",
         required=True,
-        help="Target slug (voltaxceed, turingxceed, amperexceed, adaxceed, blackwellxceed, "
-        "voltaxceed-dense, turingxceed-dense, amperexceed-dense, adaxceed-dense, blackwellxceed-dense, "
+        help="Target slug (voltaxceed, turingxceed, amperexceed, adaxceed, hopperxceed, blackwellxceed, "
+        "voltaxceed-dense, turingxceed-dense, amperexceed-dense, adaxceed-dense, hopperxceed-dense, blackwellxceed-dense, "
         "all-dense, all-moe, or all)",
     )
     ap.add_argument("--dest", help="Destination directory (single target)")

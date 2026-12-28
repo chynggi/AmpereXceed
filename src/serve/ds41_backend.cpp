@@ -1,6 +1,7 @@
 #include "serve/ds41_backend.h"
 
 #include "core/error.h"
+#include "ds41/ds41_fitq2_engine.h"
 
 #include <cuda_runtime.h>
 
@@ -3319,6 +3320,12 @@ std::unique_ptr<Backend> make_ds41_backend(
     const std::vector<int32_t>& eos_tokens,
     const std::map<std::string, std::string>& opt,
     std::string& notes) {
+  ds41::ResolvedDs41Paths rp{};
+  std::string rerr;
+  if (ds41::resolve_deepseek_v41_paths(platform::utf8_path(model_path), &rp, &rerr) &&
+      rp.format == ds41::SourceFormat::Fitq2) {
+    return ds41::make_ds41_fitq2_backend(rp, eos_tokens, opt, notes);
+  }
   return std::make_unique<Ds41Backend>(model_path, eos_tokens, opt, notes);
 }
 

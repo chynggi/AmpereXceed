@@ -1,10 +1,10 @@
-# CUDAXceed v1.0.0 — Verified Multi-Architecture Physical Benchmarks
+# CUDAXceed v1.1.0 — Verified Multi-Architecture Physical Benchmarks
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp; <a href="BENCHMARKS.ko.md">한국어</a> &nbsp;|&nbsp; <a href="BENCHMARKS.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="BENCHMARKS.ja.md">日本語</a>
 </p>
 
-All numbers below are transcribed verbatim from the frozen `CUDAXceed v1.0.0` physical benchmark campaign (**12 physical hardware rigs / 13 master summary profiles**, covering all 5 native NVIDIA GPU architectures: **Volta `sm_70`**, **Turing `sm_75`**, **Ampere `sm_80/86`**, **Ada `sm_89`**, and **Blackwell `sm_120a`**). No estimates, extrapolations, or unmeasured comparisons are included.
+All numbers below are transcribed verbatim from the verified `CUDAXceed v1.0.0–v1.1.0` physical benchmark campaign (**13 physical hardware rigs / 14 master summary profiles**, covering all **6 native NVIDIA GPU architectures**: **Volta `sm_70`**, **Turing `sm_75`**, **Ampere `sm_80/86`**, **Ada `sm_89`**, **Hopper `sm_90a`**, and **Blackwell `sm_120a`**). No estimates, extrapolations, or unmeasured comparisons are included.
 
 ---
 
@@ -12,9 +12,9 @@ All numbers below are transcribed verbatim from the frozen `CUDAXceed v1.0.0` ph
 
 - **Standard Prompt Suites**: TensorFold `sparkDash` (EN) + `sparkDash-KO` (KO) only (legacy `bench12` excluded).
 - **Pure Prefill**: Measured TTFT-separated via `vx-prefill` across `4K / 8K / 16K / 32K` context lengths.
-- **Decode & Speculative Decoding**: Best-of-3 excluding warmup (`--reps 4`), strictly lossless (`--no-relax`, `E[τ]` verified), reporting `T=0.0` and multi-user continuous batching (`C=4/8/16`) with exact quantization format, bit-width (`bpw`), VRAM/RAM placement, and interconnect.
-- **Physical Roofline Convergence**: Multi-cycle CUPTI (`dropped=0`), zero-spill `ptxas`, and `<2%` remaining physical roofline headroom proof across flagship multi-GPU workloads.
-- **Upcoming Quantization Note**: Dedicated **`FITQ 2.0`** quantization format support is scheduled for the upcoming **`v1.1`** release; all `v1.0.0` measurements use `VTQ 1.0`, `TuringQ TQ4`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, or standard GGUF.
+- **Decode & Speculative Decoding**: Best-of-3 excluding warmup (`--reps 4`, or Best-of-2 excluding warmup where explicitly noted), strictly lossless (`--no-relax`, `E[τ]` verified), reporting `T=0.0` / `T=0.7` and multi-user continuous batching (`C=1/2/4/8/16`) with exact quantization format, bit-width (`bpw`), VRAM/RAM placement, and interconnect.
+- **Physical Roofline Convergence**: Multi-cycle CUPTI (`dropped=0`), zero-spill `ptxas` (`STL=0`), and `<2%` remaining physical roofline headroom proof across flagship single-GPU and multi-GPU workloads.
+- **Quantization Format Coverage (`v1.1.0`)**: Dedicated **`FITQ 2.0`** (`Container v2`, 15-code trellis, Block-128 A8, Dense/MoE/AVX2) is shipped and physically verified in **`v1.1.0`**, alongside `VTQ 1.0`, `TuringQ TQ4`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, and standard GGUF.
 
 ---
 
@@ -22,20 +22,23 @@ All numbers below are transcribed verbatim from the frozen `CUDAXceed v1.0.0` ph
 
 | Gate / Target | Platform & Toolchain | Verified Result |
 | :--- | :--- | :--- |
-| **Linux 6-Arch CUDA Build** | GCC 13.3 + CUDA 12.9 (`70;75;80;86;89;120a`, `-DVX_WERROR=ON`) | **247/247 targets**, 0 errors, 0 warnings, **30/30 CTest**, `119,938` kernels (`0` >64 KiB static SMEM) |
+| **Linux 7-Arch CUDA & H100 `sm_90a` Gate (`v1.1.0`)** | GCC 13.3 + CUDA 12.9 (`70;75;80;86;89;90a;120a`, `-DVX_WERROR=ON`) | **37/37 CTest** (H100 `47.02 s`), `vx dense kcheck` `0 failure(s)`, `vx gpu-kcheck --synthetic` Hopper `0 failure(s)`, `CUPTI dropped=0`, WGMMA `STL=0`, FITQ 2.0 `0 B` spills (`sm_70`/`sm_86` `296` Dense + `119` MoE kernels) |
+| **Linux 6-Arch CUDA Baseline (`v1.0.0`)** | GCC 13.3 + CUDA 12.9 (`70;75;80;86;89;120a`, `-DVX_WERROR=ON`) | **247/247 targets**, 0 errors, 0 warnings, **30/30 CTest**, `119,938` kernels (`0` >64 KiB static SMEM) |
 | **Windows MSVC + CUDA Build** | MSVC 19.44 `/W4 /WX` + CUDA 12.9 (`sm_86`) | **236/236 targets**, 0 errors, 0 warnings, **30/30 CTest** |
-| **GPU Synthetic Kernel Checks** | Live Tesla V100 (`sm_70`) & RTX 3060 (`sm_86` WDDM) | **0 failures** (`vx gpu-kcheck --synthetic` & `vx dense kcheck`) |
+| **GPU Synthetic Kernel Checks** | Live Tesla V100 (`sm_70`), RTX 3060 (`sm_86` WDDM) & H100 SXM5 (`sm_90a`) | **0 failures** (`vx gpu-kcheck --synthetic` & `vx dense kcheck`) |
 | **3-Lane Real-World E2E QA** | Lane A Mock (Linux+Win `39/39`) · Lane B V100 (`48/48` + `44/44`) · Lane C Win11 RTX 3060 (`47/47`) | **178/178 passed, 0 failed** (OpenAI, Anthropic, Responses, Ollama, Vision, DFlash2, Tool Calling, Router Mode) |
-| **Codex PR Review Gate v2.1** | `gpt-6.3-astra` (3 bounded rounds + final 5 P1 closures & line-by-line Self-Audit) | **`P0=0 / P1=0`** · MIT license & `THIRD_PARTY_NOTICES.md` · Banned-license scan `0 hits` |
+| **Codex PR Review Gate v2.1** | `gpt-6.3-astra` (bounded rounds, `-s read-only`) | **`P0=0 / P1=0`** · MIT license & `THIRD_PARTY_NOTICES.md` · Banned-license scan `0 hits` |
 
 ---
 
-## 3. Single-GPU Verified Physical Benchmarks (8 Profiles)
+## 3. Single-GPU Verified Physical Benchmarks (9 Profiles)
 
 ### Volta (`sm_70`) — 1x Tesla V100 (SXM2 16GB 300W / PCIe 32GB 250W)
 
 | Model | Quantization & Placement | Pure Prefill (`tok/s`) | Lossless RAW Decode (`T=0.0`, `tok/s`) | Lossless Spec Decode (`T=0.0`, `tok/s` & `E[τ]`) | Multi-User Serve (`tok/s`) | C1 → Final / Convergence |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Muse-Glimmer-1.5-30B`** | **FITQ 2.0** (1× V100 `sm_70`, `0 B` spills) | 4K: **`626.2`** *(DirectRegTC `HMMA.884`)* | `M=1`: **`51.80`** *(72.5% of `71.4` roofline; GEMV `89.6%` HBM2)* | — | C=2 agg **`55.90`** / pure **`75.60`** · C=4 **`66.48`** · C=8 **`78.65`** | 4K PF `152.4→626.2` (`4.11×`); RAW `20.81→51.80` (`2.49×`); C=2 `7.62×` / `9.00×` |
+| **`Muse-Glimmer-1.5-30B`** | **FITQ 2.0** (1× V100 + 64-core EPYC 7452, 65.1% FFN AVX2 offload) | — | E2E **`9.60`** *(CPU kernel `47.3 ms/tok`, PCIe H2D roofline saturated)* | — | — | E2E `0.42→9.60` (`22.9×`); CPU kernel `1,580.3→47.3 ms/tok` (`33.4×`) |
 | **`Muse-Glimmer-1.5-30B`** | VTQ T3.5 (~3.5 bpw, V100-SXM2-16GB 300W) | — | mean `41.89` / max `42.50` (10p) | DFlash2 (Lossless): mean `192.72` / max `322.72`, E[τ] mean 9.69 / max 15.94 | — | RAW `25.33→41.89` (1.65×); Spec `146.80→192.72` (1.31×) |
 | **`Muse-Glimmer-1.5-30B`** | VTQ T4 (4.0 bpw, V100-PCIE-32GB 250W, int8 KV) | 4K: `1,351.4` / 16K: `1,265.4` / 32K: `1,100.1` | EN Struct `36.26` | DFlash2 (Lossless): mean `180.38` / max `339.94`, E[τ] mean 9.25 / max 15.94 | C=4 `186.32 → 330.51`; C=16 agg `420.29` / pure `544.76` | — |
 | **`VX-P6-120B (MoE)`** | VTQ 3.4 bpw (V100-PCIE-32GB 250W, f16 KV) | 4K: `898.8` / 16K: `857.5` / 32K: `840.0` | EN Struct `35.70` / EN Code `40.52` | DFlash2 (Lossless): mean `56.84` / max `77.02`, E[τ] mean 6.32 / max 11.09 | — | C1 P0 hang fixed |
@@ -86,6 +89,15 @@ All numbers below are transcribed verbatim from the frozen `CUDAXceed v1.0.0` ph
 | **`Gemma-4-12B-IT`** | NVFP4 (100% Full-VRAM) | 4K: `9,258.1` / 16K: `7,825.8` / 32K: `6,544.4` | mean `111.58` / max `112.39` (10p) | DFlash2 (Lossless): mean `603.87` / max `916.40`, E[τ] mean 7.41 / max 10.62 | C=16 agg `2,916.33` / pure `3,087.22` (E[τ]=9.13) | — |
 | **`Muse-Glimmer-1.5-30B`** | Ada-NVFP4 (100% Full-VRAM) | 4K: `4,837.3` / 16K: `4,549.2` / 32K: `4,329.1` | mean `55.67` / max `55.76` (10p) | DFlash2 (Lossless): mean `404.29` / max `687.88`, E[τ] mean 9.54 / max 15.94 | C=16 agg `1,888.63` / pure `2,591.13` (E[τ]=15.94) | 4K PF `4,323.2→4,837.3` (1.12×); Spec `429.17→404.29` (0.94×) |
 | **`Gemma-4-31B-IT`** | NVFP4 (100% Full-VRAM) | 4K: `3,675.6` / 16K: `3,100.9` / 32K: `2,592.7` | — | DFlash2 (Lossless): mean `317.32` / max `563.67`, E[τ] mean 8.29 / max 14.17 | C=8 agg `908.50` / pure `1,106.28` (E[τ]=12.44) | 4K PF `3,277.9→3,675.6` (1.12×); Spec `297.76→317.32` (1.07×) |
+
+### Hopper (`sm_90a`) — 1x NVIDIA H100 80GB HBM3 SXM5 (132 SMs, measured HBM3 ~2,905–2,972 GB/s, `CUPTI dropped=0`, `STL=0`)
+
+| Model | Quantization & Placement | Pure Prefill (`tok/s`) | Lossless RAW Decode (`T=0.0`, `tok/s`) | Lossless Spec Decode (`T=0.0` / `T=0.7`, `tok/s` & `E[τ]`) | Multi-User Serve (`T=0.0`, `tok/s`) | C0 → Cycle 5 Final |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`Muse-Glimmer-1.5-30B-FITQ2-16G-32k`** *(W1)* | **FITQ 2.0** (`3.61 bpw`, `11.69 GiB`, 100% HBM3, INT8 KV) | 4K: **`9,883.1`** / 16K: **`8,960.1`** / 32K: **`8,095.9`** | `M=1` Struct: **`125.71`** | — | Pure-AR `C=1`: `101.65`/`106.15` · `C=4`: `222.76`/`231.63` · `C=8`: `394.13`/`424.69` · `C=16`: **`677.23`** agg / **`764.40`** pure | 4K/16K/32K PF **`5.80× / 5.35× / 4.94×`** (C0 `1,704.5/1,673.9/1,639.9`); `C=16` **`4.91×`**; RAW `121.47→125.71` |
+| **`AX-Muse-Glimmer-1.5-30B-NVFP4`** *(W2)* | **NVFP4-SP** (`W4A8-FP8` WGMMA, `4.50 bpw`, `14.60 GiB`, 100% HBM3, INT8 KV) | 4K: **`10,067.4`** / 16K: **`8,938.4`** / 32K: **`8,074.0`** | `M=1` Struct: **`84.76`** | — | Pure-AR `C=1`: `76.93`/`78.48` · `C=4`: `247.56`/`256.78` · `C=8`: `471.54`/`500.80` (`13.62×`) · `C=16`: **`789.15`** agg / **`870.93`** pure | 4K/16K/32K PF **`5.41× / 4.91× / 4.55×`** (C0 `1,859.5`); RAW `22.00→84.76` (**`3.85×`**); `C=16` **`3.20× / 2.93×`** |
+| **`VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw`** *(W3)* | **FITQ-128** `3.4 bpw` (100% HBM3 `10,240` experts `13.27 GB`, `f16` KV) + `DFlash2-B16` | 4K: **`21,598.8`** / 16K: **`19,169.8`** / 32K: **`18,093.4`** | EN Struct **`229.50`** / Code **`228.34`** / Prose **`229.53`** | `DFlash2-B16` (Lossless) EN `T=0.0`: Struct **`671.62`** (`E[τ]=9.07`), Code **`569.80`** (`7.94`), Prose **`258.93`** (`2.23`); EN `T=0.7`: Code **`640.66`** (`9.77`); KO `T=0.0`: Struct **`630.33`** (`8.47`), Code **`601.29`** (`7.94`) | — | 4K/16K/32K PF **`+20.0% / +16.9% / +17.3%`** (C0 `17,998.1/16,400.4/15,422.8`); `CUPTI dropped=0` |
+| **`BX-NemoChonk-Nano-95B-Uncensored-MXFP4`** *(W4)* | **MXFP4** (`W4A8-FP8` WGMMA, 100% HBM3 `47.92 GiB` experts, `f16` KV) | 4K: **`9,933.2`** / 16K: **`9,812.0`** *(4/4 deterministic `next=23683`)* | `T=0.0` Struct: **`200.64`** *(min TTFT `61 ms`)* | — | — | 4K/16K PF **`5.03× / 5.00×`** (C0 `1,975.9/1,963.9`); RAW `200.48→200.64`; `CUPTI dropped=0` |
 
 ### Blackwell (`sm_120a`) — 1x RTX 5060 Ti 16GB (180W, 386.6 GB/s GDDR7, PCIe 5.0 x8)
 
@@ -183,5 +195,74 @@ Verified parity: `cos >= 0.999978`, `max_spill_bytes = 0`.
 | Serve C=16 MTP Structured (steady) | **`1,194.81`** | `950.86` | **`+25.7%`** |
 | Serve C=16 MTP Structured (overlap decode) | **`1,282.02`** | `1,103.21` | **`+16.2%`** |
 
+### 5.4 Hopper `sm_90a` (1× H100 80GB SXM5): `VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw` Lossless `DFlash2-B16` EN/KO (`T=0.0` vs `T=0.7`)
+
+Measured Best-of-2 excluding warmup on 100% HBM3 `VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw` (`13.27 GB` experts, `f16` KV, `CUPTI dropped=0`):
+
+| Prompt Suite & Domain | `T=0.0` Throughput (`tok/s`) | `T=0.0` `E[τ]` | `T=0.7` Throughput (`tok/s`) | `T=0.7` `E[τ]` |
+| :--- | ---: | ---: | ---: | ---: |
+| `sparkDash` EN — Structured (`structured_c1.json`) | **`671.62`** | `9.07` | **`631.97`** | `9.07` |
+| `sparkDash` EN — Code (`code_c1.json`) | **`569.80`** | `7.94` | **`640.66`** | `9.77` |
+| `sparkDash` EN — Prose (`prose_c1.json`) | **`258.93`** | `2.23` | **`233.24`** | `2.19` |
+| `sparkDash-KO` KO — Structured (`structured_c1.json`) | **`630.33`** | `8.47` | **`590.91`** | `8.47` |
+| `sparkDash-KO` KO — Code (`code_c1.json`) | **`601.29`** | `7.94` | **`535.10`** | `7.26` |
+| `sparkDash-KO` KO — Prose (`prose_c1.json`) | **`249.13`** | `2.19` | **`188.33`** | `1.83` |
+
+### 5.5 Volta `sm_70` (Tesla V100): `FITQ 2.0` (`Muse-Glimmer-1.5-30B`) Physical Roofline Progression
+
+Verified `0 B` spills/stack across `296` Dense + `119` MoE FITQ 2.0 kernels on `sm_70` and `sm_86`:
+
+| Workload & Topology | Baseline (`tok/s`) | Final `v1.1.0` (`tok/s`) | Speedup & Roofline Evidence |
+| :--- | ---: | ---: | :--- |
+| 1× V100 `M=1` Decode (Lossless RAW) | `20.81` | **`51.80`** | **`2.49×`** (`72.5%` of `71.4 tok/s` HBM2 roofline, GEMV `89.6%` HBM2) |
+| 2× V100 NVLink TP2 `M=1` Decode (Lossless RAW) | `31.11` | **`74.39`** | **`2.39×`** (exact greedy `T=0.0` parity) |
+| 1× V100 4K Pure Prefill (`HMMA.884` DirectRegTC) | `152.4` | **`626.2`** | **`4.11×`** |
+| 2× V100 NVLink TP2 4K Pure Prefill | `296.6` | **`1,133.3`** | **`3.82×`** |
+| 1× V100 Serve `C=2` (agg / pure decode) | `7.34 / 8.40` | **`55.90 / 75.60`** | **agg `7.62×` / pure `9.00×`** (`C=4`: `66.48` `5.13×`; `C=8`: `78.65` `3.75×`) |
+| 1× V100 + 64-core EPYC 7452 CPU AVX2 Offload (`65.1%` FFN) | `0.42` | **`9.60`** | **E2E `22.9×`** (CPU kernel `1,580.3 → 47.3 ms/tok`, `33.4×`, PCIe H2D roofline saturated) |
+
+### 5.6 XQ v2.2 (`VXQ v2.1` / `ATXQ v2` / `TXQ v1` + `XQ-Forge v2.2`): `Qwen3-8B` Quality & Real-Silicon Speed
+
+All `Qwen3-8B` (36 layers / 252 linear projections, `Q8_0` LM head) checkpoints were quantized with `XQ-Forge v2.2` (Block-ActOrder Schur-Complement LDLQ + Asymmetric GPTAQ `asym_alpha=0.25` + `+0 B` Dimensionless Multiplicative-Gain E2E Forward-KL Healing on strictly disjoint `wiki.train.raw`, `64 × 2048 = 131,072` tokens) and evaluated on `wiki.test.raw` (`299,078` total BPE tokens → `146` non-overlapping `2048`-token chunks = `299,008` input tokens with trailing `70` tokens dropped; `146 × 2047 = 298,862` scored next-token targets for both PPL and full-vocab Top-64+tail Forward-KL). All 270 `M=1` instantiations of the `TXQ v1` Roofline decode kernel (`k_txq_dp4a_gemv<KS, 1, NWARPS, ..., SK>` in `src/dense/kern/gpu_xq_v22.cuh`, `KS=3..8`, `(NWARPS, SK) ∈ {(1,1),(2,1),(4,1),(8,1),(8,3)}`) across all 9 GPU architectures (`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`) compile with `0 B` register spills (`39–66 regs`, `<= 8,704 B` SMEM).
+
+#### 5.6.1 `Qwen3-8B` WikiText-2 Test Quality (`seq = 2048`, `146` Chunks = `299,008` Input / `298,862` Scored Tokens)
+
+| Configuration | Eff. `bpw` | GGUF Size | Scale Mode | Pre-Heal PPL | Pre-Heal Test KL | Post `+0 B` Heal PPL | Post-Heal Test KL |
+| :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: |
+| `Q8_0` Teacher Reference | `8.500` | `8.11 GiB` | `Blk32` | `9.7397` | `0.0000` | — | — |
+| **`VXQ_T4.0-Fast`** (`Q2` 1-IMAD) | `4.125` | `4.574 GiB` | `Blk128F16` | **`9.8598`** | **`0.0162`** | **`9.6218`**\* | **`0.0170`** |
+| **`VXQ_T3.5`** | `3.625` | `4.169 GiB` | `Blk128F16` | **`9.9761`** | **`0.0325`** | **`9.6068`**\* | **`0.0307`** |
+| **`VXQ_T3.0`** | `3.125` | `3.765 GiB` | `Blk128F16` | **`10.1784`** | **`0.0625`** | **`9.7137`**\* | **`0.0546`** |
+| **`TXQ_T3.0` (`1D-0OutHad`)** | **`3.008`** | **`3.669 GiB`** | `RowF32` | **`10.1843`** | **`0.0703`** | **`9.8376`** (`+1.00%`) | **`0.0602`** (`-14.4%`) |
+| **`TXQ_T2.5` (`1D-0OutHad`)** | **`2.508`** | **`3.265 GiB`** | `RowF32` | **`10.7298`** | **`0.1344`** | **`10.0698`** (`+3.39%`) | **`0.1050`** (`-21.9%`) |
+| **`VXQ_T2.0`** | **`2.125`** | **`2.957 GiB`** | `Blk128F16` | **`11.7020`** | **`0.2716`** | **`10.4818`** (`+7.62%`) | **`0.1904`** (`-29.9%`) |
+| **`TXQ_T2.0` (`1D-0OutHad`)** | **`2.008`** | **`2.861 GiB`** | `RowF32` | **`11.9490`** | **`0.2886`** | **`10.6359`** (`+9.20%`) | **`0.1956`** (`-32.2%`) |
+| `TXQ-2D` (2D Double-Had A/B) | `2.008` | — | `RowF32` | `11.8066` | `0.2646` | `10.6517` (`+9.36%`) | `0.1939` |
+| `TXQ_T2.0` RTN (Ablation) | `2.008` | — | `RowF32` | `45.9511` | `1.7604` | `45.9511` | `1.7604` |
+
+> *\*`VXQ` (`Blk128F16`, `54.26M` FP16 block scales) lowers Teacher Forward-KL while gaining mild in-domain calibration on `wiki.test.raw`, so Pre-Heal PPL, Post-Heal PPL, and Teacher Forward-KL are all reported side by side.*
+
+#### 5.6.2 Real-Silicon Runtime Speed (`Qwen3-8B`, 100% Full-VRAM, `sparkDash` / `sparkDash-KO` `code_c1` & `code_c16`, Pure-AR `T=0.0`, `--no-drafter`, Best-of-3)
+
+**Volta `sm_70` (`Tesla V100-SXM2-16GB`, 80 SMs, `815 GB/s` HBM2, `Q8_0` LM head)**:
+
+| Configuration | Size | `1×` Decode (EN / KO) | `2× NVLink TP=2` | `4K / 16K / 32K` Pure Prefill (`tok/s`) | `C=16` Pure Decode (`agg`, `TTFT`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `Q8_0` Reference | `8.11 GiB` | `80.26` | `119.63` | `3,473.1 / 2,428.4 / 1,780.6` | `249.82` (`167.50`, `255.8 ms`) |
+| **`VXQ_T4.0-Fast`** | `4.57 GiB` | **`127.20`** / `126.65` | **`166.22`** | `3,591.0 / 2,485.9 / 1,804.7` | **`881.45`** (`774.65`, `21.1 ms`, `4.62×`) |
+| **`VXQ_T3.5`** | `4.17 GiB` | **`117.09`** / `116.88` | **`153.44`** | `3,571.8 / 2,487.7 / 1,810.2` | **`853.74`** (`753.69`, `21.1 ms`, `4.50×`) |
+| **`VXQ_T3.0`** | `3.77 GiB` | **`120.42`** / `120.33` | **`175.86`** | `3,571.4 / 2,486.1 / 1,809.4` | **`851.18`** (`751.71`, `21.1 ms`, `4.49×`) |
+| **`VXQ_T2.0`** | `2.96 GiB` | **`150.50`** / `150.64` (`1.88×`) | **`207.66`** (`1.74×`) | `3,593.4 / 2,487.9 / 1,803.9` | **`932.66`** (`814.31`, `21.0 ms`, **`4.86×`**) |
+| **`TXQ_T3.0`** (`PRMT` `W=8/SK=3`) | `3.67 GiB` | **`132.14`** (`+19.3%`) | **`169.20`** | **`3,619.0 / 2,504.0 / 1,807.7`** | `576.77` (`462.79`, `56.4 ms`, `2.76×`) |
+| **`TXQ_T2.5`** (`PRMT` `W=8/SK=3`) | `3.27 GiB` | **`135.78`** / `135.30` | **`170.94`** | — | — |
+| **`TXQ_T2.0`** (`PRMT` `W=8/SK=3`) | `2.86 GiB` | **`141.96`** / `141.76` (`1.77×`) | **`191.36`** (`1.60×`) | `3,610.2 / 2,495.2 / 1,812.1` | `535.92` (`429.64`, `54.9 ms`, `2.56×`) |
+
+**Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, 28 SMs, `335 GB/s` GDDR6, Windows 11 WDDM, MSVC 19.44 `/W4 /WX` + CUDA 12.9, `Q8_0` LM head)**:
+
+| Configuration | Size | `1×` Decode (EN / KO) | `4K / 16K / 32K` Pure Prefill (`tok/s`) | `C=16` Pure Decode (`agg`, `kv=int8 ctx=1024`) |
+| :--- | ---: | ---: | ---: | ---: |
+| **`TXQ_T3.0`** (`PRMT` `W=8/SK=3`) | `3.67 GiB` | **`69.16`** / **`69.38`** (`+10.8%`) | **`2,067.6 / 1,472.9 / 1,051.5`** | **`564.30`** (`496.09`, `TTFT 32.9 ms`) |
+| **`TXQ_T2.0`** (`PRMT` `W=8/SK=3`) | `2.86 GiB` | **`75.03`** / **`75.24`** (`+16.4%`) | **`2,126.0 / 1,592.1 / 1,065.5`** | **`546.38`** (`481.12`, `TTFT 32.0 ms`) |
+
 > [!NOTE]
-> All figures above are self-contained standalone CUDAXceed measurements recorded verbatim in the 13 frozen master summary JSONs.
+> All figures above are self-contained standalone CUDAXceed measurements transcribed verbatim from the verified campaign logs across 13 physical rigs / 14 profiles (including `v1.1.0` H100 80GB SXM5 Cycle 5 Final, V100 FITQ 2.0 roofline, and verified XQ v2.2 real-silicon verification logs).

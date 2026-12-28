@@ -3,6 +3,7 @@
 # Note: x86 SIMD (AVX2 / AVX-VNNI / AVX512-VNNI / AVX512-VBMI) and ARM64 SIMD (NEON / SDOT / I8MM) use per-function
 # target attributes/pragmas and runtime CPUID/XGETBV/AT_HWCAP2 guards (never global -mavx512f or /arch:AVX512).
 target_sources(vxhost PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}/cpu_fitq2_moe.cpp
   ${CMAKE_CURRENT_LIST_DIR}/cpu_kernels.cpp
   ${CMAKE_CURRENT_LIST_DIR}/cpu_lane.cpp
   ${CMAKE_CURRENT_LIST_DIR}/market_dyn.cpp

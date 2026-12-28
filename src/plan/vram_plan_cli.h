@@ -456,13 +456,6 @@ inline void validate_mistral5_cli_opts(const std::map<std::string, std::string>&
     return it == opts.end() ? nullptr : &it->second;
   };
 
-  if (const auto* mm = find_opt("mmproj")) {
-    if (!is_disabled_tok(*mm)) {
-      fail("mistral5: --mmproj '{}' is not supported on mistral5 models (text-only architecture)", *mm);
-    }
-  } else if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !is_disabled_tok(*env_mm)) {
-    fail("mistral5: VX_MMPROJ='{}' is not supported on mistral5 models (text-only architecture)", *env_mm);
-  }
   if (const auto* lr = find_opt("lora")) {
     if (!is_disabled_tok(*lr)) {
       fail("mistral5: --lora '{}' is not yet supported by the mistral5 backend", *lr);

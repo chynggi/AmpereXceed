@@ -7,6 +7,7 @@
 
 #include "arch/blackwell/bw_fp4_moe_sm120.cuh"
 #include "arch/blackwell/bw_mxfp8_vtq_moe_sm120.cuh"
+#include "arch/blackwell/bw_mxfp8_xq_moe_sm120.cuh"
 
 namespace vx::arch::blackwell {
 
@@ -114,6 +115,11 @@ bool bw_try_launch_pf_vtq(int vtype, bool hilo,
   }
 }
 
+bool bw_try_launch_pf_xq(int xtype, bool hilo,
+                         const vx::kern::PfGemmArgs& a, dim3 grid, cudaStream_t s, int cc, bool is_t64) {
+  return launch_bw_pf_xq_mxfp8(xtype, hilo, a, grid, s, cc, is_t64);
+}
+
 bool bw_try_run_vtq_moe_prefill(
     int gu_type, int down_type,
     const float* raw_x,
@@ -166,10 +172,11 @@ bool bw_try_run_vtq_moe_prefill(
   const size_t total_pg = static_cast<size_t>(npos) * static_cast<size_t>(H) * 2u;
   const size_t x_used_b = x_codes_b + align256(static_cast<size_t>(n_f) * static_cast<size_t>(H >> 5));
   const size_t plan_b = align256(sizeof(BwVtqBatchPlan) + static_cast<size_t>(max_tiles_gy) * sizeof(BwVtqBatchTile));
-  // Pack #7A: Adaptive L2 batch cap (auto: 40 MiB for E<=256 avoids L2 thrashing alongside y_f32/hbuf_h16;
-  // 68 MiB for E>256 slashes batch count 43->26 on E=512 Flash-Next for +6.4% prefill!).
+  // Pack #7A + Silicon Atlas L2 Policy: Dynamically size L2 batch budget from physical `l2_bytes` (~70% cap)
+  // so 24..48 MiB SKUs (Spark / RTX 5060..5070 Ti) never thrash L2 while 96..128 MiB SKUs (5090 / PRO 6000) scale fully.
+  const auto dt_l2 = query_device_traits(-1, s);
   static const int env_l2_mb = bw_env_int("VX_BW_VTQ_L2_CAP_MB", 0);
-  const int l2_mb = (env_l2_mb > 0) ? std::clamp(env_l2_mb, 16, 68) : ((eff_max_exp > 256) ? 68 : 40);
+  const int l2_mb = recommended_vtq_l2_cap_mb(static_cast<size_t>(dt_l2.l2_bytes), eff_max_exp, env_l2_mb);
   const size_t l2_cap_bytes = static_cast<size_t>(l2_mb) * 1024u * 1024u;
   const size_t free_pg_gu = (total_pg > x_used_b + plan_b) ? (total_pg - x_used_b - plan_b) : 0u;
   const size_t l2_cap_gu = std::min<size_t>(free_pg_gu, l2_cap_bytes);

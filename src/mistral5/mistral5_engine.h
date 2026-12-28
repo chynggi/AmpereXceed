@@ -12,11 +12,13 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "core/error.h"
+#include "core/ggml_types.h"
 #include "core/kv_mode.h"
 #include "vision/vision_types.h"
 
@@ -45,6 +47,7 @@ struct Mistral5Config {
   double expert_vram_gb = -1.0;     // < 0: auto-size per GPU from free VRAM minus margin
   double vram_margin_gb = 0.35;     // VRAM safety margin left free per GPU
   bool vram_margin_explicit = false; // true when --vram-margin-gb was passed explicitly
+  int vision_reserve_mb = 0;        // MiB kept free on rank 0 for vision scratch (explicit --mmproj only; VX_M5_VISION_RESERVE_MB)
   std::string drafter_path;         // "" = auto-discover via mistral5.mtp.file; "none"/"off" = disable
   int draft_depth = 3;              // native mistral5_mtp draft depth (0 = disable)
   bool draft_depth_explicit = false;// true when --draft / --draft-depth was explicitly provided
@@ -390,6 +393,44 @@ class Mistral5Engine {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Compute strictly increasing split boundaries cuts[0..W] partitioning n units across W ranks
+// with cuts[0]=0, cuts[W]=n, and cuts[r+1]-cuts[r] >= 1 for every rank r (requires n >= W >= 1).
+inline std::vector<int> compute_m5_tp_cuts(int n, int W, const int* w) {
+  std::vector<int> cuts(static_cast<size_t>(W) + 1, 0);
+  cuts[static_cast<size_t>(W)] = n;
+  if (!w) {
+    for (int r = 1; r < W; ++r) cuts[static_cast<size_t>(r)] = (r * n) / W;
+    return cuts;
+  }
+  int64_t tot = 0;
+  for (int i = 0; i < W; ++i) tot += w[i];
+  int64_t cum = 0;
+  for (int r = 1; r < W; ++r) {
+    cum += w[r - 1];
+    const int target = static_cast<int>((2 * cum * n + tot) / (2 * tot));
+    const int lo = cuts[static_cast<size_t>(r - 1)] + 1;
+    const int hi = n - (W - r);
+    cuts[static_cast<size_t>(r)] = std::clamp(target, lo, hi);
+  }
+  return cuts;
+}
+
+// Column-slice alignment unit (in elements) combining a kernel tile base unit with a tensor's quantization block size.
+inline int m5_col_slice_unit(int base_unit, uint32_t ggml_type, bool is_fitq) {
+  int blk = is_fitq ? 128 : 1;
+  if (!is_fitq) {
+    if (const auto info = ggml_type_info(ggml_type); info.has_value() && info->block_elems > 0) {
+      blk = static_cast<int>(info->block_elems);
+    }
+  }
+  return std::lcm(std::max(1, base_unit), std::max(1, blk));
+}
+
+// External mmproj detection & engine selection helpers (shared by backend dispatch & plan_fixture tests).
+bool m5_has_active_external_mmproj(const std::map<std::string, std::string>& opt, bool* is_explicit_out = nullptr);
+bool m5_select_vtq_mod_engine(bool has_vtq_routed_experts, bool has_embedded_vision, bool has_ragged_exp_ff,
+                              int primary_cc_major, const std::map<std::string, std::string>& opt);
 
 // Serving backend factory for vx serve / vx chat / vx bench.
 std::unique_ptr<serve::Backend> make_gpu_backend(

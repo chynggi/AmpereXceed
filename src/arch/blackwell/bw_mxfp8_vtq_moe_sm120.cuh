@@ -3,9 +3,10 @@
 // BlackwellXceed Full-Rate MXFP8 (`mma.m16n8k32.kind::mxf8f6f4.block_scale.scale_vec::1X`) & VTQ 1.0 MoE Engine (sm_120a / sm_121a).
 //
 // Why MXFP8 on consumer/workstation Blackwell (sm_120a / sm_121a):
-//   Plain FP8->FP32 (`mma.m16n8k32.f32.e4m3`) and FP16->FP32 (`mma.m16n8k16.f32.f16`) are HALF-RATE on GeForce/Workstation
-//   Blackwell! Switching to block-scaled `kind::mxf8f6f4.block_scale.scale_vec::1X.ue8m0` restores FULL 2x RATE (838-920 TFLOPS
-//   FP32-accum) while natively consuming:
+//   Plain FP8->FP32 (`mma.m16n8k32.f32.e4m3`) and FP16->FP32 (`mma.m16n8k16.f32.f16`) are HALF-RATE (0.50x) on Consumer
+//   GeForce Blackwell (`acc_f32_halved == true`), while Workstation RTX PRO 6000 runs full-rate (1.00x).
+//   Switching to block-scaled `kind::mxf8f6f4.block_scale.scale_vec::1X.ue8m0` guarantees FULL 2.00x RATE on BOTH
+//   Consumer GeForce & Workstation Blackwell (2,044-2,046 F/SM/c with identical FP32 accumulation) while natively consuming:
 //     1. DeepSeek-V4.1-Flash-1214 raw HF SafeTensors FP8 E4M3 + UE8M0 (32x32 block-wise or 1x32 row-wise) with ZERO conversion!
 //     2. GGML_MXFP8 (id 70, 33 B / 32 elems) native dense/MoE tensors!
 //     3. VTQ 1.0 (VTQ_T2..T5, ids 64..69) MoE prefill (on-the-fly in-CTA decode to MXFP8, ~3.8x faster than FP16-F32)!

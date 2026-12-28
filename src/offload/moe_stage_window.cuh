@@ -130,6 +130,7 @@
       const double* mk_vals = mk->raw_values();
       const int* mk_slots = mk->raw_slot_of();
       const uint64_t* hptrs = host_ptr.data();
+      const bool peer_dedup_on = cfg.peer_cache && cfg.peer_cache->active() && disjoint_expert_cache_env_on();
       for (int l = 0; l < NL; ++l) {
         const size_t c = static_cast<size_t>(cls_of_layer[l]);
         if (tier_fill_only && free_c[c] <= 0) continue;
@@ -138,11 +139,16 @@
         const double inv_b = 1.0 / b;
         const double val_thr = std::max(0.0, cfg.sched.g2_hyst * rent[c] * b);
         const size_t base_i = static_cast<size_t>(l) * E;
+        const int gl = cfg.global_layer_begin + l;
         for (int e = 0; e < E; ++e) {
           const size_t i = base_i + e;
           const double v = mk_vals[i];
           if (v <= val_thr) continue;
           if (mk_slots[i] >= 0 || !hptrs[i]) continue;
+          if (peer_dedup_on && cfg.peer_cache->peer_holds(cfg.peer_rank, gl, e)) {
+            cfg.peer_cache->note_dedup_skip();
+            continue;
+          }
           g2c.push_back({v * inv_b, i});
         }
       }
@@ -451,6 +457,14 @@
     // Absent without promoting any zero-filled slot, restores untouched victims to Ready, and closes window_open_ cleanly.
     std::vector<RefillTicket> next_refills;
     mk->end_window(epoch, landed, popped, (!win_failed && cfg.g2_async) ? &next_refills : nullptr);
+    if (cfg.peer_cache && cfg.peer_cache->active() && disjoint_expert_cache_env_on()) {
+      for (int l = 0; l < NL; ++l) {
+        const int gl = cfg.global_layer_begin + l;
+        for (int e = 0; e < E; ++e) {
+          cfg.peer_cache->set_resident(cfg.peer_rank, gl, e, mk->resident(l, e));
+        }
+      }
+    }
     if (cfg.pf_slots && !D.pf_no_promo)  // the ring the GPU left: exchanged victims are pf slots now, promoted slots are cache slots
       for (int c = 0; c < static_cast<int>(cls_bytes.size()) && c < gpu::kMaxCls; ++c) {
         std::vector<int> s;

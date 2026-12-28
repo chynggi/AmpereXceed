@@ -73,7 +73,32 @@ BW_HD constexpr bool fp4_layout_is_mxfp4(Fp4WeightLayout wlay) {
   return wlay == Fp4WeightLayout::GgmlMxfp4 || wlay == Fp4WeightLayout::RawMxfp4;
 }
 
+// Dynamic L2 cache budget (in MiB) for micro-batched VTQ->MXFP8 dequant on sm_120a/sm_121a.
+// Keeps ~70% cap of physical L2 MiB so 24..48 MiB SKUs (DGX Spark / RTX 5060..5070 Ti) never overflow L2,
+// while 96..128 MiB SKUs (RTX 5090 / RTX PRO 6000) exploit full L2 capacity.
+inline constexpr int recommended_vtq_l2_cap_mb(size_t l2_bytes, int eff_max_exp, int env_override_mb = 0) {
+  const int l2_mib = static_cast<int>(l2_bytes / (1024ull * 1024ull));
+  const int max_safe_mb = (l2_mib > 0) ? ((l2_mib * 70) / 100) : 24;
+  const int clamped_max = (max_safe_mb < 16) ? 16 : ((max_safe_mb > 96) ? 96 : max_safe_mb);
+  if (env_override_mb > 0) {
+    return (env_override_mb < 12) ? 12 : ((env_override_mb > clamped_max) ? clamped_max : env_override_mb);
+  }
+  const int base_mb = (l2_mib * 45) / 100;
+  const int auto_mb = (eff_max_exp > 256) ? clamped_max : (base_mb > 48 ? 48 : base_mb);
+  return (auto_mb < 12) ? 12 : ((auto_mb > clamped_max) ? clamped_max : auto_mb);
+}
+
+inline constexpr int recommended_l2_group_m(size_t l2_bytes) {
+  const size_t l2_mib = l2_bytes / (1024ull * 1024ull);
+  if (l2_mib >= 72ull) return 8;
+  if (l2_mib >= 40ull) return 6;
+  return 4;
+}
+
 #if defined(__CUDACC__)
+
+using vx::gpu::kMxfp8UnitScaleUe8m0;
+using vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120;
 
 // ---- L1-Bypass Streaming Read-Only Loads (keeps hot activations/KV/code in L1/L2 while streaming MoE weights) ----
 __device__ __forceinline__ uint32_t ld_nc_noalloc_u32(const void* p) {

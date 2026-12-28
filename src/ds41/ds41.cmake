@@ -31,6 +31,7 @@ if(UNIX)
   find_package(Threads REQUIRED)
   target_link_libraries(vxds_host PUBLIC Threads::Threads)
 endif()
+target_link_libraries(vxds_host PUBLIC vxhost)
 target_link_libraries(vxhost PUBLIC vxds_host)
 
 if(VX_CUDA)
@@ -42,6 +43,7 @@ if(VX_CUDA)
     src/ds41/ds41_remote_aux.cu
     src/ds41/ds41_remote_pp.cu
     src/ds41/ds41_engine.cu
+    src/ds41/ds41_fitq2_engine.cu
     src/serve/ds41_backend.cpp
   )
   set_source_files_properties(
@@ -59,6 +61,6 @@ if(VX_CUDA)
   endif()
   target_include_directories(vxds_cuda PUBLIC src)
   target_include_directories(vxds_cuda SYSTEM PRIVATE third_party)
-  target_link_libraries(vxds_cuda PUBLIC vxds_host vxspec vxhost CUDA::cudart_static)
+  target_link_libraries(vxds_cuda PUBLIC vxfitq2_cuda vxds_host vxspec vxhost CUDA::cudart_static)
   target_link_libraries(vxcuda PUBLIC vxds_cuda)
 endif()

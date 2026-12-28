@@ -1701,14 +1701,17 @@ inline bool fitq_gu_quant_enabled() {
   return on;
 }
 
-// Pillar 5C: Skinny MoE Small-M fused Gate+Up+SwiGLU -> FitqAct128 toggle (default 1; respects explicit VX_FITQ_GU_QUANT=0).
-inline bool fitq_fused_gu_swiglu_env_on() {
-  static const bool on = [] {
-    if (const char* s = std::getenv("VX_FITQ_FUSED_GU_SWIGLU"); s && *s) return std::atoi(s) != 0;
-    if (const char* q = std::getenv("VX_FITQ_GU_QUANT"); q && *q) return std::atoi(q) != 0;
-    return true;
+// Pillar 5C: Skinny MoE Small-M fused Gate+Up+SwiGLU -> FitqAct128 toggle.
+// Defaults OFF on cc < 90 (Ampere/Ada/Volta/Turing) to avoid per-(ec, b128) global atomicAdd + __threadfence()
+// contention and preserve lock-free fitq_hc3_gu_swiglu_ampere_kernel; still opt-in via VX_FITQ_FUSED_GU_SWIGLU=1.
+inline bool fitq_fused_gu_swiglu_env_on(int cc = 0) {
+  static const int ov = [] {
+    if (const char* s = std::getenv("VX_FITQ_FUSED_GU_SWIGLU"); s && *s) return std::atoi(s) != 0 ? 1 : 0;
+    if (const char* q = std::getenv("VX_FITQ_GU_QUANT"); q && *q) return std::atoi(q) != 0 ? 1 : 0;
+    return -1;
   }();
-  return on;
+  if (ov >= 0) return ov != 0;
+  return vx::kern::hc3::resolve_fitq_fused_gu_swiglu_default(cc);
 }
 
 // Zero-stack variant of quant_act128_in_reg for small-M fused GU+SwiGLU+quant kernels:
@@ -2096,10 +2099,11 @@ inline bool launch_fitq_ampere_gu_swiglu(int max_groups, int rows, cudaStream_t 
                                          const FitqAct128* xq, int64_t up_off, int64_t gu_row,
                                          int n_ff, int n_embd, float* hbuf_entries,
                                          int max_entries = 0, FitqAct128* hq_scratch = nullptr,
-                                         int sms = 0, bool allow_fused_gu_swiglu = true, int ep_world = 1) {
+                                         int sms = 0, bool allow_fused_gu_swiglu = true, int ep_world = 1,
+                                         int cc = 0) {
   const auto sp = vx::kern::hc3::plan_skinny_moe_fitq(
       sms > 0 ? sms : 80, rows, std::max(1, max_entries > 0 ? max_entries : max_groups), n_embd, n_ff, ep_world,
-      true, true, allow_fused_gu_swiglu, !allow_fused_gu_swiglu, fitq_fused_gu_swiglu_env_on());
+      true, true, allow_fused_gu_swiglu, !allow_fused_gu_swiglu, fitq_fused_gu_swiglu_env_on(cc));
 #if defined(CX_ARCH_PACK_AMPERE)
   const bool want_fused_quant = sp.use_fused_gu_swiglu || fitq_gu_quant_enabled();
   if (hq_scratch && max_entries > 0 && max_entries <= kFitqGuMaxEntries &&
@@ -2190,7 +2194,7 @@ inline void launch_fitq_ampere_down_fused(int max_groups, cudaStream_t s,
     const auto sp = vx::kern::hc3::plan_skinny_moe_fitq(
         sms > 0 ? sms : 80, rows, std::max(1, max_entries > 0 ? max_entries : max_groups), n_embd, n_ff, ep_world,
         true, true, true, false, true);
-    const int gy_dn_cap = (rows <= 16) ? sp.dn_gy : ((sms > 48) ? 128 : 64);
+    const int gy_dn_cap = vx::kern::hc3::resolve_fitq_ampere_dn_gy_cap(sms, rows, ep_world, sp.dn_gy);
     const int gy_dn = std::max(1, std::min(max_groups, gy_dn_cap));
     const bool do_direct = (direct_ybuf != nullptr && ent_tok != nullptr && direct_wts != nullptr);
     if (do_direct) {

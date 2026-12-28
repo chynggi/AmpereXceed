@@ -26,6 +26,7 @@
 #include <nlohmann/json.hpp>
 
 #include "ds41/ds41_sidecar_select.h"
+#include "fitq/fitq2_file.h"
 #include "gguf/gguf.h"
 #include "platform/platform.h"
 #include "spec/dmtp_policy.h"
@@ -826,9 +827,7 @@ std::string detect_main_model_arch_hint(const fs::path& main_model) {
 }
 
 bool is_text_only_architecture(std::string_view arch) {
-  return arch.find("mistral5") != std::string_view::npos ||
-         arch.find("nemochonk") != std::string_view::npos ||
-         arch.find("deepseek_v41") != std::string_view::npos;
+  return arch.find("deepseek_v41") != std::string_view::npos;
 }
 
 bool names_share_model_prefix(std::string_view main_stem, std::string_view sidecar_name) {
@@ -893,8 +892,18 @@ bool is_vision_compatible_with_main(const fs::path& main_model,
            sig.find("mistral") != std::string::npos) &&
           (sig.find("gemma") == std::string::npos);
       if (looks_other) return false;
+    } else if (main_arch.find("mistral5") != std::string::npos || main_arch.find("nemochonk") != std::string::npos) {
+      const bool looks_other =
+          (sig.find("qwen") != std::string::npos || sig.find("gemma") != std::string::npos ||
+           sig.find("minicpm") != std::string::npos) &&
+          (sig.find("pixtral") == std::string::npos && sig.find("mistral") == std::string::npos);
+      if (looks_other) return false;
     }
   } catch (const std::exception&) {
+    // Mistral 5 requires a readable, compatible GGUF projector header for auto-discovery; never attach broken files.
+    if (main_arch.find("mistral5") != std::string::npos || main_arch.find("nemochonk") != std::string::npos) {
+      return false;
+    }
     // Synthetic / non-GGUF test file: fall back to filename family checks.
     if (main_arch.find("qwen") != std::string::npos &&
         (mm_name.find("gemma") != std::string::npos || mm_name.find("mistral") != std::string::npos)) {
@@ -2333,6 +2342,27 @@ std::vector<ScannedServeEntry> scan_runnable_entries_in_dir(const fs::path& dir,
     if (!dir_has_non_ds41_models(dir, enforce_canon_root, &ds41_skip_files)) {
       return out;
     }
+  } else if (fitq2::is_fitq2_dir(dir)) {
+    uint64_t sum = 0;
+    int shard_cnt = 0;
+    for (const auto& ent : fs::directory_iterator(dir, ec)) {
+      if (ec) break;
+      if (!ent.is_regular_file(ec)) continue;
+      const std::string fn = vx::platform::path_to_utf8(ent.path().filename());
+      if (ends_with_ci(fn, ".safetensors")) {
+        ++shard_cnt;
+        const auto sz = fs::file_size(ent.path(), ec);
+        if (!ec) sum += sz;
+      }
+    }
+    ScannedServeEntry f2e;
+    f2e.path = strip_trailing_separators(dir);
+    f2e.base_name = dir_label_for_model_id(f2e.path);
+    f2e.total_bytes = sum;
+    f2e.shard_count = std::max(1, shard_cnt);
+    f2e.is_fitq = true;
+    out.push_back(std::move(f2e));
+    return out;
   } else if (ds_eval.status == Ds41CheckStatus::Invalid || ds_eval.status == Ds41CheckStatus::DirAmbiguous) {
     if (ds_eval.status == Ds41CheckStatus::Invalid) {
       ds41_skip_files = ds_eval.corrupted_filenames;

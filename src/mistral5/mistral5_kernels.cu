@@ -1015,9 +1015,9 @@ static void call_m5_std_moe_ggml_down_cells(int ng_max, int K, int M, size_t rb,
       ptrs, starts, cell_row, cell_w, x_f32, out, ng_max, K, M, rb, d_counts);
 }
 
-// Grouped standard GGUF (Q8_0, MXFP4, BF16, F16, F32) routed-expert Up / Down kernel (8 warps/CTA, 4 cells/pass).
+// Grouped standard GGUF (Q8_0, MXFP4, BF16, F16, F32) routed-expert Up / Down kernel (8 warps/CTA, kGrpNc cells per weight pass).
 // Supports optional per-expert ragged intermediate width (`exp_ff_opt` + `h_stride`) on all architectures (incl. Ampere sm_80).
-template <int WTYPE, bool IsDown, bool AtomicOut, bool UseQ8Dp4a>
+template <int WTYPE, bool IsDown, bool AtomicOut, bool UseQ8Dp4a, int kGrpNc = 4>
 __global__ void __launch_bounds__(256) m5_std_moe_kernel(
     const uint64_t* __restrict__ ptrs, const int* __restrict__ starts,
     const int* __restrict__ cell_row, const float* __restrict__ cell_w,
@@ -1026,7 +1026,7 @@ __global__ void __launch_bounds__(256) m5_std_moe_kernel(
     const int* __restrict__ exp_ff_opt = nullptr, int h_stride = 0) {
   static_assert(WTYPE == 0 || WTYPE == 1 || WTYPE == 8 || WTYPE == 30 || WTYPE == 39,
                 "m5_std_moe_kernel supports F32(0), F16(1), Q8_0(8), BF16(30), MXFP4(39)");
-  constexpr int kGrpNc = 4;
+  static_assert(kGrpNc == 4 || (kGrpNc == 16 && UseQ8Dp4a), "16-cell groups are for the INT8 activation path only");
 
   const int ng = d_counts ? d_counts[0] : ng_max;
   const int g = static_cast<int>(blockIdx.y);
@@ -1170,6 +1170,96 @@ __global__ void __launch_bounds__(256) m5_std_moe_kernel(
       }
     }
   }
+}
+
+// C7 candidate: MXFP4 routed-expert GEMM on INT8 tensor cores. One CTA = 64 output rows x up to 32 cells of one expert.
+// Needs M % 64 == 0, K % 128 == 0 and 4-byte aligned experts; the caller keeps the dp4a kernel otherwise.
+template <bool IsDown>
+__global__ void __launch_bounds__(128) c7_moe_tc_kernel(
+    const uint64_t* __restrict__ ptrs, const int* __restrict__ starts, const int* __restrict__ cell_row,
+    const float* __restrict__ cell_w, const M5Q8Act32* __restrict__ x_q8, float* __restrict__ out, int ng, int K, int M) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  __shared__ uint32_t sm_w[64][33];
+  __shared__ float sm_ws[64][4];
+  __shared__ int32_t sm_x[32][33];
+  __shared__ float sm_xs[32][4];
+  // ponytail: linear scan over the experts of this batch; pass a host-made table if ng grows past ~100
+  int g = 0, grp = static_cast<int>(blockIdx.y);
+  for (; g < ng; ++g) {
+    const int n = (starts[g + 1] - starts[g] + 31) >> 5;
+    if (grp < n) break;
+    grp -= n;
+  }
+  if (g >= ng) return;
+  const int ec0 = starts[g] + grp * 32;
+  const int nc = min(32, starts[g + 1] - ec0);
+  const int nb = K >> 5;
+  const int m0 = static_cast<int>(blockIdx.x) * 64;
+  const uint8_t* base = reinterpret_cast<const uint8_t*>(ptrs[g]) + static_cast<int64_t>(m0) * nb * 17;
+  const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
+  const int g_id = lane >> 2, t_id = lane & 3;
+  const int r_lo = warp * 16 + g_id, r_hi = r_lo + 8;
+  float acc[4][4] = {};
+
+  for (int b0 = 0; b0 < nb; b0 += 4) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {   // 16 rows x 4 blocks per warp, 2 blocks per lane
+      const int i = lane + 32 * j, r = warp * 16 + (i >> 2), bi = i & 3;
+      const uintptr_t bp = reinterpret_cast<uintptr_t>(base + (static_cast<int64_t>(r) * nb + b0 + bi) * 17);
+      const uint32_t* p = reinterpret_cast<const uint32_t*>(bp & ~uintptr_t(3));
+      const int off = static_cast<int>(bp & 3);
+      uint32_t w[5];
+#pragma unroll
+      for (int k = 0; k < 5; ++k) w[k] = __ldg(p + k);
+      sm_ws[r][bi] = vx::quant::nvfp::ue8m0_to_f32_half(static_cast<uint8_t>(w[0] >> (8 * off)));
+      const int sh = 8 * ((off + 1) & 3);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const uint32_t raw = off == 3 ? w[k + 1] : __funnelshift_r(w[k], w[k + 1], sh);
+        sm_w[r][bi * 8 + k] = vx::quant::nvfp::e2m1_nibbles4_to_i8x4(raw & 0x0F0F0F0Fu);
+        sm_w[r][bi * 8 + k + 4] = vx::quant::nvfp::e2m1_nibbles4_to_i8x4((raw >> 4) & 0x0F0F0F0Fu);
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {   // 8 cells x 4 blocks per warp
+      const int c = warp * 8 + u;
+      const M5Q8Act32* ax = nullptr;
+      if (c < nc) ax = x_q8 + static_cast<int64_t>(IsDown ? (ec0 + c) : cell_row[ec0 + c]) * nb + b0;
+      sm_x[c][lane] = ax ? __ldg(&ax[lane >> 3].q[lane & 7]) : 0;
+      if (lane < 4) sm_xs[c][lane] = ax ? __ldg(&ax[lane].d) : 0.0f;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const float s_lo = sm_ws[r_lo][s], s_hi = sm_ws[r_hi][s];
+      const int k0 = 8 * s + t_id;
+      const int32_t a0 = sm_w[r_lo][k0], a1 = sm_w[r_hi][k0], a2 = sm_w[r_lo][k0 + 4], a3 = sm_w[r_hi][k0 + 4];
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        vx::gpu::mma_m16n8k32_s32_s8(d0, d1, d2, d3, a0, a1, a2, a3, sm_x[8 * nt + g_id][k0], sm_x[8 * nt + g_id][k0 + 4]);
+        const float x0 = sm_xs[8 * nt + 2 * t_id][s], x1 = sm_xs[8 * nt + 2 * t_id + 1][s];
+        acc[nt][0] = fmaf(static_cast<float>(d0), s_lo * x0, acc[nt][0]);
+        acc[nt][1] = fmaf(static_cast<float>(d1), s_lo * x1, acc[nt][1]);
+        acc[nt][2] = fmaf(static_cast<float>(d2), s_hi * x0, acc[nt][2]);
+        acc[nt][3] = fmaf(static_cast<float>(d3), s_hi * x1, acc[nt][3]);
+      }
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int c = 8 * nt + 2 * t_id + (q & 1), o = m0 + ((q & 2) ? r_hi : r_lo);
+      if (c >= nc) continue;
+      if constexpr (IsDown) atomicAdd(out + static_cast<int64_t>(cell_row[ec0 + c]) * M + o, acc[nt][q] * cell_w[ec0 + c]);
+      else out[static_cast<int64_t>(ec0 + c) * M + o] = acc[nt][q];
+    }
+  }
+#else
+  (void)ptrs; (void)starts; (void)cell_row; (void)cell_w; (void)x_q8; (void)out; (void)ng; (void)K; (void)M;
+#endif
 }
 
 // Generic warp-vectorized Split-K GEMV for BF16, F16, and F32 (handles 1..4 rows + optional dual output!).
@@ -3285,9 +3375,10 @@ __global__ void __launch_bounds__(256) m5_gdp_chain_fused_kernel(
 // 2-kernel design: (1) 100%-parallel WY prep across Grid=(n_chunks, H_l) with parallel W+U solve & 0-bank-conflict TC,
 // (2) 4-way Dv-split register-state sweep across Grid=(H_l, 4) cutting chunk_ws HBM re-reads 2x & running 8/8 warps!
 constexpr int kWyM = 16;
-constexpr int kWyC = 48;
 // FP16-packed W_tilde [48,128], pre-transposed K_T [128,48], and Q [16,128] -> 128-bit coalesced loads!
 constexpr size_t kWyChunkFloats = 11040;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+constexpr int kWyC = 48;
 constexpr size_t kWyOffW_f    = 0;      // [48 * 128] __half = 3072 floats
 constexpr size_t kWyOffU      = 3072;   // [48 * 64]  float  = 3072 floats
 constexpr size_t kWyOffKt_f   = 6144;   // [128 * 48] __half = 3072 floats (pre-transposed!)
@@ -3306,7 +3397,6 @@ __device__ __forceinline__ void m5_warp_mma_16x8(
     const __half* __restrict__ A_sm, int ldA,
     const __half* __restrict__ B_sm, int ldB,
     int lane, float& d0, float& d1, float& d2, float& d3) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int a_r = lane & 15;
   const int a_c8 = (lane >> 4) << 3;
   const int b_r = lane & 7;
@@ -3324,23 +3414,6 @@ __device__ __forceinline__ void m5_warp_mma_16x8(
                  : "=r"(b0), "=r"(b1) : "r"(sb));
     vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
   }
-#else
-  const int g = lane >> 2;
-  const int t4 = lane & 3;
-  const __half* a_lo = A_sm + g * ldA;
-  const __half* a_hi = A_sm + (g + 8) * ldA;
-  const __half* b_row = B_sm + g * ldB;
-#pragma unroll
-  for (int k0 = 0; k0 < K_DIM; k0 += 16) {
-    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(a_lo + k0 + 2 * t4);
-    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(a_hi + k0 + 2 * t4);
-    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(a_lo + k0 + 2 * t4 + 8);
-    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(a_hi + k0 + 2 * t4 + 8);
-    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(b_row + k0 + 2 * t4);
-    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(b_row + k0 + 2 * t4 + 8);
-    vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-  }
-#endif
 }
 
 // Zero-bank-conflict XOR-swizzled K=128 Ampere TC helper: A_sm/B_sm rows have ld=128 with 16B chunk c8 stored at
@@ -3349,7 +3422,6 @@ __device__ __forceinline__ void m5_warp_mma_16x8_swz128(
     const __half* __restrict__ A_sm,
     const __half* __restrict__ B_sm,
     int lane, float& d0, float& d1, float& d2, float& d3) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int a_r = lane & 15;
   const int a_c8_lo = lane >> 4;
   const int a_swz = a_r & 7;
@@ -3368,31 +3440,14 @@ __device__ __forceinline__ void m5_warp_mma_16x8_swz128(
                  : "=r"(b0), "=r"(b1) : "r"(sb));
     vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
   }
-#else
-  const int g = lane >> 2;
-  const int t4 = lane & 3;
-  const __half* a_lo = A_sm + g * 128;
-  const __half* a_hi = A_sm + (g + 8) * 128;
-  const __half* b_row = B_sm + g * 128;
-#pragma unroll
-  for (int k8 = 0; k8 < 16; k8 += 2) {
-    const int off0 = ((k8 ^ g) << 3) + 2 * t4;
-    const int off1 = (((k8 + 1) ^ g) << 3) + 2 * t4;
-    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(a_lo + off0);
-    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(a_hi + off0);
-    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(a_lo + off1);
-    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(a_hi + off1);
-    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(b_row + off0);
-    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(b_row + off1);
-    vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
-  }
-#endif
 }
+#endif
 
 __global__ void __launch_bounds__(256) m5_gdp_wy_prep_kernel(
     const float* __restrict__ qkv_conv, const float* __restrict__ a_in, const float* __restrict__ b_in,
     const float* __restrict__ ssm_a, const float* __restrict__ dt_bias, float decay_min,
     int T, int H_l, int n_chunks, float* __restrict__ ws) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   __shared__ alignas(16) float buf[kWyC][128];     // 24 KB: k -> W_tilde
   __shared__ alignas(16) union {
     __half k_h[kWyC][128];                         // 12 KB: XOR-swizzled FP16 k (Steps 2..4b)
@@ -3608,6 +3663,10 @@ __global__ void __launch_bounds__(256) m5_gdp_wy_prep_kernel(
       chunk_ws[kWyOffU + static_cast<size_t>(i) * 64 + col] = u_sm[i][col];
     }
   }
+#else
+  (void)qkv_conv; (void)a_in; (void)b_in; (void)ssm_a; (void)dt_bias; (void)decay_min;
+  (void)T; (void)H_l; (void)n_chunks; (void)ws;
+#endif
 }
 
 // Upgraded 4-Way Dv-Split Register-State WY Sweep (Grid: dim3(H_l, 4), Block: 256, 30.8 KB SMEM -> 3 CTAs/SM sm_86!):
@@ -3618,6 +3677,7 @@ __global__ void __launch_bounds__(256, 2) m5_gdp_wy_sweep_dvsplit_kernel(
     const float* __restrict__ ws, const float* __restrict__ z_in,
     int T, int H_l, int n_chunks, float* __restrict__ S_live_slot,
     float* __restrict__ u_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   constexpr int kKtLd = 56;  // 56 halfs = 112 B = 28 banks (-4 mod 32) -> 0-bank-conflict ldmatrix & 16B aligned!
   union WOrKt {
     alignas(16) __half w_h[kWyC][128];        // 12,288 B (XOR-swizzled W_tilde)
@@ -3812,6 +3872,9 @@ __global__ void __launch_bounds__(256, 2) m5_gdp_wy_sweep_dvsplit_kernel(
 
   *reinterpret_cast<float4*>(S_base + sr_r0 * 128 + lane * 4) = s_r0;
   *reinterpret_cast<float4*>(S_base + sr_r1 * 128 + lane * 4) = s_r1;
+#else
+  (void)ws; (void)z_in; (void)T; (void)H_l; (void)n_chunks; (void)S_live_slot; (void)u_out;
+#endif
 }
 
 // Fast per-head Dv=64 RMSNorm in-place on u_out [T, H_l, 64] (1 warp per (t, h), 8 warps/CTA).
@@ -4163,8 +4226,9 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_tc_kernel(
     const float* __restrict__ q_idx, const float* __restrict__ w_idx,
     const __half* __restrict__ idx_k_pool,
     const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
-    int R, int max_ctx, int n_kv_layers, int kv_l, int topk, int k_splits,
+    int R, int max_ctx, int score_stride, int n_kv_layers, int kv_l, int topk, int k_splits,
     float* __restrict__ scores_scratch) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   extern __shared__ __half sm_dsa_dyn[];
   __half (*q_h)[128] = reinterpret_cast<__half (*)[128]>(sm_dsa_dyn);                      // [IDX_H * 16][128]
   __half (*k_h)[128] = reinterpret_cast<__half (*)[128]>(sm_dsa_dyn + IDX_H * 16 * 128);   // [64][128]
@@ -4263,7 +4327,7 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_tc_kernel(
         const int pos_r = pos_sm[r_loc];
         const int s_glob = s0 + c_loc;
         if (pos_r + 1 > topk && s_glob <= pos_r) {
-          uint32_t* keys_r = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_loc) * max_ctx);
+          uint32_t* keys_r = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r0 + r_loc) * score_stride);
           keys_r[s_glob] = float_to_ordered_u32(val);
         }
       }
@@ -4274,11 +4338,16 @@ __global__ void __launch_bounds__(256) m5_dsa_score_prefill_tc_kernel(
     emit_sc(r_hi, c_loc1, tot3);
     __syncthreads();
   }
+#else
+  (void)q_idx; (void)w_idx; (void)idx_k_pool; (void)slot_ids; (void)pos_ids;
+  (void)R; (void)max_ctx; (void)score_stride; (void)n_kv_layers; (void)kv_l;
+  (void)topk; (void)k_splits; (void)scores_scratch;
+#endif
 }
 
 
 __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
-    const int32_t* __restrict__ pos_ids, int R, int max_ctx, int topk,
+    const int32_t* __restrict__ pos_ids, int R, int score_stride, int topk,
     const float* __restrict__ scores_scratch, int32_t* __restrict__ idx_out) {
   __shared__ uint32_t hist[2048];
   __shared__ uint32_t sh_warp_sum[8];
@@ -4289,15 +4358,150 @@ __global__ void __launch_bounds__(256) m5_dsa_radix_select_kernel(
   const int r = static_cast<int>(blockIdx.x);
   if (r >= R) return;
   const int kv_len = pos_ids[r] + 1;
-  if (kv_len <= topk) return;
+  if (kv_len <= topk || kv_len > score_stride) return;
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const uint32_t* keys = reinterpret_cast<const uint32_t*>(scores_scratch + static_cast<int64_t>(r) * max_ctx);
+  const uint32_t* keys = reinterpret_cast<const uint32_t*>(scores_scratch + static_cast<int64_t>(r) * score_stride);
   int32_t* out = idx_out + static_cast<int64_t>(r) * topk;
   m5_dsa_radix_select_body(keys, kv_len, topk, tid, warp, lane, hist, sh_warp_sum, sh_warp_cnt,
                            sh_b1, sh_b2, sh_b3, sh_thresh, sh_rem, sh_out_cnt, sh_eq_cnt, out);
+}
+
+constexpr int kSelSplits = 64;
+constexpr int kSelRow = 2048 + 2048 + 1024 + 2 * kSelSplits;   // u32 per row: 3 histograms, {gt, eq} count per split
+
+// Split decode DSA selection: the passes of m5_dsa_radix_select_body, one launch per pass, each row spread over
+// kSelSplits blocks. STAGE 0..2 fill histogram STAGE, 3 counts per split, 4 emits in the same order as the single block.
+template <int STAGE>
+__global__ void __launch_bounds__(256) m5_dsa_select_split_kernel(
+    const int32_t* __restrict__ pos_ids, int R, int stride, int topk,
+    const uint32_t* __restrict__ keys_all, uint32_t* __restrict__ ws, int32_t* __restrict__ idx_out) {
+  __shared__ uint32_t hist[2048], sh_warp_sum[8], sh_bin;
+  __shared__ int sh_rem, sh_warp_cnt[8], sh_gt, sh_eq;
+  const int r = static_cast<int>(blockIdx.y), sp = static_cast<int>(blockIdx.x);
+  const int kv_len = pos_ids[r] + 1;
+  if (r >= R || kv_len <= topk || kv_len > stride) return;
+  const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+  const uint32_t* keys = keys_all + static_cast<int64_t>(r) * stride;
+  uint32_t* W = ws + static_cast<int64_t>(r) * kSelRow;
+  uint32_t* cnt = W + 5120;
+  const int per = ((kv_len + kSelSplits - 1) / kSelSplits + 7) & ~7;
+  const int s0 = sp * per, s1 = min(kv_len, s0 + per);
+
+  // Prefix (and remaining rank) fixed by the finished histograms; every block derives the same values.
+  uint32_t pre = 0u;
+  int rem = topk;
+  for (int j = 0; j < min(STAGE, 3); ++j) {
+    const int nb = j < 2 ? 2048 : 1024;
+    for (int i = tid; i < nb; i += 256) hist[i] = W[2048 * j + i];
+    __syncthreads();
+    m5_hist_find_bin_desc(hist, nb, rem, tid, warp, lane, sh_warp_sum, sh_bin, sh_rem);
+    pre = (pre << (j < 2 ? 11 : 10)) | sh_bin;
+    rem = sh_rem;
+    __syncthreads();
+  }
+  if constexpr (STAGE < 3) {
+    constexpr int kShift = STAGE == 0 ? 21 : (STAGE == 1 ? 10 : 0), kBins = STAGE < 2 ? 2048 : 1024;
+    for (int i = tid; i < kBins; i += 256) hist[i] = 0u;
+    __syncthreads();
+    for (int s = s0 + tid; s < s1; s += 256) {
+      const uint32_t k = keys[s];
+      if (STAGE == 0 || (k >> (STAGE == 1 ? 21 : 10)) == pre) atomicAdd(&hist[(k >> kShift) & (kBins - 1)], 1u);
+    }
+    __syncthreads();
+    for (int i = tid; i < kBins; i += 256) if (hist[i]) atomicAdd(&W[2048 * STAGE + i], hist[i]);
+  } else if constexpr (STAGE == 3) {
+    int gt = 0, eq = 0;
+    for (int s = s0 + tid; s < s1; s += 256) { gt += keys[s] > pre; eq += keys[s] == pre; }
+    if (gt) atomicAdd(&cnt[2 * sp], static_cast<uint32_t>(gt));
+    if (eq) atomicAdd(&cnt[2 * sp + 1], static_cast<uint32_t>(eq));
+  } else {
+    if (tid == 0) {
+      int g = 0, e = 0;
+      for (int i = 0; i < sp; ++i) { g += cnt[2 * i]; e += cnt[2 * i + 1]; }
+      sh_gt = g;
+      sh_eq = topk - rem + e;   // topk - rem = keys above the threshold in the whole row; ties follow them
+    }
+    __syncthreads();
+    int32_t* out = idx_out + static_cast<int64_t>(r) * topk;
+    auto emit = [&](bool hit, int s, int& sh_base) {   // ascending index order inside the split
+      const uint32_t m = __ballot_sync(0xffffffffu, hit);
+      if (lane == 0) sh_warp_cnt[warp] = __popc(m);
+      __syncthreads();
+      int off = sh_base;
+      for (int w = 0; w < warp; ++w) off += sh_warp_cnt[w];
+      const int dst = off + __popc(m & ((1u << lane) - 1u));
+      if (hit && dst < topk) out[dst] = s;
+      __syncthreads();
+      if (tid == 0) for (int w = 0; w < 8; ++w) sh_base += sh_warp_cnt[w];
+      __syncthreads();
+    };
+    for (int b = s0; b < s1; b += 256) {
+      const int s = b + tid;
+      const uint32_t k = s < s1 ? keys[s] : 0u;
+      emit(s < s1 && k > pre, s, sh_gt);
+      emit(s < s1 && k == pre, s, sh_eq);
+    }
+  }
+}
+
+// Split decode DSA scorer: same per-position arithmetic as m5_dsa_topk_kernel (bit-identical keys), but the
+// positions of one row are spread over n_splits blocks instead of one block (= one SM) scanning the whole context.
+// Grid (n_splits, R) is fixed at launch, the range comes from pos_ids on the device -> CUDA-graph safe.
+__global__ void __launch_bounds__(256) m5_dsa_score_split_kernel(
+    const float* __restrict__ q_idx, const float* __restrict__ w_idx,
+    const void* __restrict__ idx_k_pool,
+    const int32_t* __restrict__ slot_ids, const int32_t* __restrict__ pos_ids,
+    int R, int max_ctx, int n_kv_layers, int kv_l, int idx_H, int idx_D, int topk, int n_splits,
+    bool kv_is_f32, float* __restrict__ scores_scratch) {
+  const int r = static_cast<int>(blockIdx.y);
+  if (r >= R) return;
+  const int kv_len = pos_ids[r] + 1;
+  if (kv_len <= topk || kv_len > max_ctx) return;
+  const int per = ((kv_len + n_splits - 1) / n_splits + 7) & ~7;
+  const int s0 = static_cast<int>(blockIdx.x) * per;
+  const int s1 = min(kv_len, s0 + per);
+  if (s0 >= s1) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  constexpr int kH = 4, kD = 128;
+  // idx_H * idx_D must stay run-time values: a folded rsqrtf(512) rounds differently from the device instruction.
+  const float w_scale = rsqrtf(static_cast<float>(idx_H * idx_D));
+  const float* qr = q_idx + static_cast<int64_t>(r) * kH * kD + lane * 4;
+  const float4 q0 = make_float4(qr[0], qr[1], qr[2], qr[3]);
+  const float4 q1 = make_float4(qr[128], qr[129], qr[130], qr[131]);
+  const float4 q2 = make_float4(qr[256], qr[257], qr[258], qr[259]);
+  const float4 q3 = make_float4(qr[384], qr[385], qr[386], qr[387]);
+  const float* wr = w_idx + static_cast<int64_t>(r) * kH;
+  const float w0 = wr[0] * w_scale, w1 = wr[1] * w_scale, w2 = wr[2] * w_scale, w3 = wr[3] * w_scale;
+  uint32_t* keys = reinterpret_cast<uint32_t*>(scores_scratch + static_cast<int64_t>(r) * max_ctx);
+  const int64_t pool_base = (static_cast<int64_t>(slot_ids[r]) * n_kv_layers + kv_l) * max_ctx * 128;
+  for (int s = s0 + warp; s < s1; s += 8) {
+    float k0, k1, k2, k3;
+    const int64_t koff = pool_base + static_cast<int64_t>(s) * 128 + lane * 4;
+    if (kv_is_f32) {
+      const float4 kv = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(idx_k_pool) + koff));
+      k0 = kv.x; k1 = kv.y; k2 = kv.z; k3 = kv.w;
+    } else {
+      const uint2 raw = __ldg(reinterpret_cast<const uint2*>(static_cast<const __half*>(idx_k_pool) + koff));
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      k0 = f0.x; k1 = f0.y; k2 = f1.x; k3 = f1.y;
+    }
+    const float d0 = m5_warp_sum(fmaf(q0.x, k0, fmaf(q0.y, k1, fmaf(q0.z, k2, q0.w * k3))));
+    const float d1 = m5_warp_sum(fmaf(q1.x, k0, fmaf(q1.y, k1, fmaf(q1.z, k2, q1.w * k3))));
+    const float d2 = m5_warp_sum(fmaf(q2.x, k0, fmaf(q2.y, k1, fmaf(q2.z, k2, q2.w * k3))));
+    const float d3 = m5_warp_sum(fmaf(q3.x, k0, fmaf(q3.y, k1, fmaf(q3.z, k2, q3.w * k3))));
+    if (lane == 0) {
+      const float total = fmaf(w0, fmaxf(0.0f, d0),
+                          fmaf(w1, fmaxf(0.0f, d1),
+                          fmaf(w2, fmaxf(0.0f, d2), w3 * fmaxf(0.0f, d3))));
+      keys[s] = float_to_ordered_u32(total);
+    }
+  }
 }
 
 // Computes exact DSA scores and selects exact top-k positions (deterministic lowest-index tie-break)
@@ -8361,6 +8565,36 @@ static inline int m5_device_cc() {
   return 0;
 }
 
+template <typename KernelPtr>
+static bool m5_kernel_sm75_ok(KernelPtr fn, std::atomic<int> (&cache)[64]) {
+  if (m5_device_cc() < 75) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  const int cached = cache[dev].load(std::memory_order_acquire);
+  if (cached != 0) return cached > 0;
+  cudaFuncAttributes fa{};
+  if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) {
+    (void)cudaGetLastError();
+    cache[dev].store(-1, std::memory_order_release);
+    return false;
+  }
+  const bool ok = (fa.binaryVersion >= 75) && (fa.ptxVersion == 0 || fa.ptxVersion >= 75);
+  cache[dev].store(ok ? 1 : -1, std::memory_order_release);
+  return ok;
+}
+
+static bool m5_dsa_tc_hw_ok(int idx_H) {
+  if (idx_H == 4) {
+    static std::atomic<int> s_dsa4_ok[64]{};
+    return m5_kernel_sm75_ok(m5_dsa_score_prefill_tc_kernel<4>, s_dsa4_ok);
+  }
+  if (idx_H == 8) {
+    static std::atomic<int> s_dsa8_ok[64]{};
+    return m5_kernel_sm75_ok(m5_dsa_score_prefill_tc_kernel<8>, s_dsa8_ok);
+  }
+  return false;
+}
+
 static bool m5_use_q8_imma() {
   static const bool enabled = []() {
     const char* env = std::getenv("VX_M5_Q8_IMMA");
@@ -8405,6 +8639,12 @@ void launch_m5_linear(CublasCtx* cb, uint32_t w_type, const void* W, const float
 #endif
   const bool det = exact_mode || det_mode;
   const int dev_cc = m5_device_cc();
+  // Hopper sm_90a prefill (R >= 128): route Q8_0 to FP16 dequant + cuBLAS Hopper WGMMA
+  // rather than Ampere 32x64 IMMA.
+  if (!det && dev_cc == 90 && R >= 128 && w_type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+      try_cublas_linear(cb, w_type, W, X, Y, R, M, K, ld_x, ld_y, add_to_y, s)) {
+    return;
+  }
   // Turing/Ampere+ native direct Q8_0 x INT8 Tensor Core GEMM (zero FP16 weight dequant, 2x peak TOPS, CUDA-Graph safe!).
   if (!det && dev_cc >= 75 && R >= 16 && w_type == static_cast<uint32_t>(GgmlType::Q8_0) && (K & 31) == 0 &&
       q8_x_scratch != nullptr && (reinterpret_cast<uintptr_t>(W) & 1u) == 0 && m5_use_q8_imma()) {
@@ -8492,6 +8732,13 @@ void launch_m5_linear_split2(CublasCtx* cb, uint32_t w_type, const void* W, cons
     return;
   }
 #endif
+  // Hopper sm_90a prefill (R >= 128): route dual Q8_0 linear to Hopper cuBLAS WGMMA.
+  if (!det && m5_device_cc() == 90 && R >= 128 && w_type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+    const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
+    if (split_m > 0) launch_m5_linear(cb, w_type, W, X, Y1, R, split_m, K, ld_x, ld_y1, false, exact_mode, det, q8_x_scratch, s);
+    if (m2 > 0) launch_m5_linear(cb, w_type, W2, X, Y2, R, m2, K, ld_x, ld_y2, false, exact_mode, det, q8_x_scratch, s);
+    return;
+  }
   if (!det && R >= 16) {
     const uint8_t* W2 = static_cast<const uint8_t*>(W) + static_cast<size_t>(split_m) * m5_row_bytes_for_type(w_type, K);
     if (w_type == static_cast<uint32_t>(GgmlType::Q8_0) && (K & 31) == 0 &&
@@ -8797,6 +9044,13 @@ void launch_m5_gdp_commit_replay(float* S_live_pool, const float* ver_replay_poo
       S_live_pool, ver_replay_pool, slot, ci, n_acc, max_chain_len, n_gdp_layers, H_l);
 }
 
+bool m5_gdp_wy_tc_supported() {
+  static std::atomic<int> s_prep_ok[64]{};
+  static std::atomic<int> s_sweep_ok[64]{};
+  return m5_kernel_sm75_ok(m5_gdp_wy_prep_kernel, s_prep_ok) &&
+         m5_kernel_sm75_ok(m5_gdp_wy_sweep_dvsplit_kernel, s_sweep_ok);
+}
+
 size_t m5_gdp_wy_workspace_floats(int T, int H_l) {
   const int n_chunks = (T + kWyM - 1) / kWyM;
   return static_cast<size_t>(std::max(1, n_chunks)) * static_cast<size_t>(std::max(1, H_l)) * kWyChunkFloats;
@@ -8837,29 +9091,72 @@ void launch_m5_kv_append(const float* k_in, const float* v_in, const float* k_id
       slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l, k_fmt, v_fmt, idx_is_f32);
 }
 
+// VX_M5_DSA_SPLIT=0 restores the single-block decode scan and the max_ctx-strided prefill scorer.
+static bool m5_dsa_split_enabled() {
+  static const bool on = []() {
+    const char* e = std::getenv("VX_M5_DSA_SPLIT");
+    return !(e && *e == '0' && e[1] == '\0');
+  }();
+  return on;
+}
+
+// VX_M5_DSA_SELECT_SPLIT=0 keeps the single-block decode selection; unset, empty or 1 spreads it over kSelSplits blocks.
+bool m5_dsa_select_split_enabled() {
+  static const bool on = []() {
+    const char* e = std::getenv("VX_M5_DSA_SELECT_SPLIT");
+    if (!e || !*e || std::strcmp(e, "1") == 0) return true;
+    if (std::strcmp(e, "0") != 0) fail("mistral5: VX_M5_DSA_SELECT_SPLIT='{}' (expected 0 or 1)", e);
+    return false;
+  }();
+  return on;
+}
+
+static bool m5_dsa_uses_tc_prefill(int R, int idx_H, int idx_D, bool idx_is_f32,
+                                   bool det_mode, bool single_slot_prefill, int max_kv_len) {
+  return !det_mode && single_slot_prefill && !idx_is_f32 && (idx_H == 4 || idx_H == 8) && idx_D == 128 &&
+         (R >= 16 || (R >= 2 && max_kv_len >= 4096)) && m5_dsa_tc_hw_ok(idx_H);
+}
+
+int m5_dsa_prefill_score_stride(int R, int max_ctx, int idx_H, int idx_D, bool idx_is_f32,
+                                bool det_mode, bool single_slot_prefill, int max_kv_len) {
+  if (max_kv_len <= 0 || max_kv_len > max_ctx || !m5_dsa_split_enabled() ||
+      !m5_dsa_uses_tc_prefill(R, idx_H, idx_D, idx_is_f32, det_mode, single_slot_prefill, max_kv_len)) {
+    return 0;
+  }
+  return static_cast<int>(std::min<int64_t>((static_cast<int64_t>(max_kv_len) + 63) & ~int64_t{63}, max_ctx));
+}
+
 void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_k_pool,
                         const int32_t* slot_ids, const int32_t* pos_ids,
                         int R, int max_ctx, int n_kv_layers, int kv_l,
                         int idx_H, int idx_D, int topk, bool idx_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
-                        bool det_mode, bool single_slot_prefill, int max_kv_len) {
+                        bool det_mode, bool single_slot_prefill, int max_kv_len, int score_stride,
+                        size_t scores_floats) {
   if (idx_H < 1 || idx_H > 8 || idx_D != 128) {
     fail("mistral5: unsupported DSA indexer shape idx_H={} idx_D={} (supported: idx_H in [1..8], idx_D == 128)",
          idx_H, idx_D);
   }
   if (R <= 0) return;
-  if (!det_mode && single_slot_prefill && !idx_is_f32 && (idx_H == 4 || idx_H == 8) && idx_D == 128 &&
-      (R >= 16 || (R >= 2 && max_kv_len >= 4096))) {
+  const bool tc_prefill =
+      m5_dsa_uses_tc_prefill(R, idx_H, idx_D, idx_is_f32, det_mode, single_slot_prefill, max_kv_len);
+  if (score_stride > 0 && (!tc_prefill || score_stride < max_kv_len)) {
+    fail("mistral5: DSA score_stride={} needs the TC prefill scorer and must cover max_kv_len={}", score_stride, max_kv_len);
+  }
+  if (tc_prefill) {
+    const int stride = (score_stride > 0) ? score_stride : max_ctx;
     const int q_blks = (R + 15) >> 4;
-    const int k_splits = (R < 16)
-                             ? std::clamp((max_kv_len + 1023) / 1024, 1, 16)
-                             : ((max_kv_len >= 12288) ? 4 : ((max_kv_len >= 4096) ? 2 : 1));
+    int k_splits = (R < 16)
+                       ? std::clamp((max_kv_len + 1023) / 1024, 1, 16)
+                       : ((max_kv_len >= 12288) ? 4 : ((max_kv_len >= 4096) ? 2 : 1));
+    // Scores are independent per (row, key), so more key splits only fill more SMs.
+    if (max_kv_len > 0 && m5_dsa_split_enabled()) k_splits = std::clamp(128 / q_blks, k_splits, 64);
     const dim3 sgrid(static_cast<unsigned>(q_blks), static_cast<unsigned>(k_splits));
     if (idx_H == 4) {
       constexpr size_t kSmem4 = (4 * 16 + 64) * 128 * sizeof(__half);  // 32 KB
       m5_dsa_score_prefill_tc_kernel<4><<<sgrid, 256, kSmem4, s>>>(
           q_idx, w_idx, static_cast<const __half*>(idx_k_pool), slot_ids, pos_ids,
-          R, max_ctx, n_kv_layers, kv_l, topk, k_splits, scores_scratch);
+          R, max_ctx, stride, n_kv_layers, kv_l, topk, k_splits, scores_scratch);
     } else {
       constexpr size_t kSmem8 = (8 * 16 + 64) * 128 * sizeof(__half);  // 48 KB -> 2 CTAs/SM on sm_86!
       (void)cudaFuncSetAttribute(m5_dsa_score_prefill_tc_kernel<8>,
@@ -8867,7 +9164,39 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
                                  static_cast<int>(kSmem8));
       m5_dsa_score_prefill_tc_kernel<8><<<sgrid, 256, kSmem8, s>>>(
           q_idx, w_idx, static_cast<const __half*>(idx_k_pool), slot_ids, pos_ids,
-          R, max_ctx, n_kv_layers, kv_l, topk, k_splits, scores_scratch);
+          R, max_ctx, stride, n_kv_layers, kv_l, topk, k_splits, scores_scratch);
+    }
+    m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, stride, topk, scores_scratch, idx_out);
+    return;
+  }
+  if (!det_mode && idx_H == 4 && m5_dsa_split_enabled()) {
+    // One block per row keeps a single SM busy; 64 position ranges per row spread the scan over the GPU.
+    constexpr int kSplits = 64;
+    const dim3 grid(static_cast<unsigned>(kSplits), static_cast<unsigned>(R));
+    m5_dsa_score_split_kernel<<<grid, 256, 0, s>>>(
+        q_idx, w_idx, idx_k_pool, slot_ids, pos_ids, R, max_ctx, n_kv_layers, kv_l, idx_H, idx_D, topk, kSplits,
+        idx_is_f32, scores_scratch);
+    // Decode only. The workspace is the part of the score buffer behind the R rows scored above.
+    constexpr int kSelMinLen = 16384;
+    const size_t ws_off = static_cast<size_t>(R) * static_cast<size_t>(max_ctx);
+    const size_t ws_n = static_cast<size_t>(R) * kSelRow;
+    if (!single_slot_prefill && max_ctx >= kSelMinLen && (max_kv_len == 0 || max_kv_len >= kSelMinLen) &&
+        ws_off + ws_n <= scores_floats && m5_dsa_select_split_enabled()) {
+      static const bool logged = []() {
+        std::fprintf(stderr, "mistral5: DSA select on 64 blocks\n");
+        return true;
+      }();
+      (void)logged;
+      const uint32_t* keys = reinterpret_cast<const uint32_t*>(scores_scratch);
+      uint32_t* ws = reinterpret_cast<uint32_t*>(scores_scratch) + ws_off;
+      const dim3 sel(static_cast<unsigned>(kSelSplits), static_cast<unsigned>(R));
+      VX_CK(cudaMemsetAsync(ws, 0, ws_n * sizeof(uint32_t), s));
+      m5_dsa_select_split_kernel<0><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      m5_dsa_select_split_kernel<1><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      m5_dsa_select_split_kernel<2><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      m5_dsa_select_split_kernel<3><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      m5_dsa_select_split_kernel<4><<<sel, 256, 0, s>>>(pos_ids, R, max_ctx, topk, keys, ws, idx_out);
+      return;
     }
     m5_dsa_radix_select_kernel<<<R, 256, 0, s>>>(pos_ids, R, max_ctx, topk, scores_scratch, idx_out);
     return;
@@ -9136,20 +9465,64 @@ void launch_m5_moe_q8_quant_act(const float* x, void* dst_q8, int n_rows_max, in
       x, n_rows_max, K, apply_relu2, clamp_c, d_counts, static_cast<M5Q8Act32*>(dst_q8));
 }
 
+// VX_M5_MOE_GRP=4 keeps the 4-cell routed-expert kernels everywhere.
+static bool m5_moe_grp16_enabled() {
+  static const bool on = []() {
+    const char* e = std::getenv("VX_M5_MOE_GRP");
+    return !(e && *e == '4' && e[1] == '\0');
+  }();
+  return on;
+}
+
+// VX_M5_MOE_TC=0 keeps the dp4a routed-expert kernels; unset, empty or 1 allows the tensor-core kernel.
+bool m5_moe_tc_enabled() {
+  static const bool on = []() {
+    const char* e = std::getenv("VX_M5_MOE_TC");
+    if (!e || !*e || std::strcmp(e, "1") == 0) return true;
+    if (std::strcmp(e, "0") != 0) fail("mistral5: VX_M5_MOE_TC='{}' (expected 0 or 1)", e);
+    return false;
+  }();
+  return on;
+}
+
+// Verify both the live device CC and the compiled binary/PTX of c7_moe_tc_kernel support sm_75+ INT8 MMA.
+template <bool IsDown>
+static bool m5_moe_tc_hw_ok() {
+  static std::atomic<int> s_tc_ok[64]{};
+  return m5_kernel_sm75_ok(c7_moe_tc_kernel<IsDown>, s_tc_ok);
+}
+
+// Layout limits of c7_moe_tc_kernel. Its grid is sized from n_cells_hint, which must be the exact cell count of the batch.
+template <bool IsDown, bool AtomicOut>
+static bool m5_moe_tc_ok(int ng_max, int K, int M, const int* d_counts, const int* exp_ff_opt, int h_stride,
+                         int n_cells_hint, bool ptrs_aligned4) {
+  return (!IsDown || AtomicOut) && ptrs_aligned4 && d_counts == nullptr && exp_ff_opt == nullptr &&
+         (h_stride == 0 || h_stride == (IsDown ? K : M)) && M % 64 == 0 && K % 128 == 0 &&
+         n_cells_hint >= 16 * ng_max && m5_moe_grp16_enabled() && m5_moe_tc_enabled() &&
+         m5_moe_tc_hw_ok<IsDown>();
+}
+
 template <bool IsDown, bool AtomicOut>
 static void dispatch_m5_std_moe(uint32_t w_type, int ng_max, int K, int M, bool exact_mode,
                                 const uint64_t* ptrs, const int* starts,
                                 const int* cell_row, const float* cell_w,
                                 const float* x_f32, const void* x_q8, float* out, cudaStream_t s,
                                 const int* d_counts,
-                                const int* exp_ff_opt = nullptr, int h_stride = 0) {
+                                const int* exp_ff_opt, int h_stride, int n_cells_hint, bool ptrs_aligned4) {
   if (ng_max <= 0 || K <= 0 || M <= 0) return;
   const dim3 grid(static_cast<unsigned>((M + 7) >> 3), static_cast<unsigned>(ng_max));
   const M5Q8Act32* q8p = static_cast<const M5Q8Act32*>(x_q8);
+  // At 16+ cells per expert on average, decode each weight block once per 16 cells instead of once per 4.
+  const bool grp16 = n_cells_hint >= 16 * ng_max && m5_moe_grp16_enabled();
   if (w_type == static_cast<uint32_t>(GgmlType::Q8_0)) {
     if (!exact_mode && q8p != nullptr) {
-      m5_std_moe_kernel<8, IsDown, AtomicOut, true><<<grid, 256, 0, s>>>(
-          ptrs, starts, cell_row, cell_w, x_f32, q8p, out, ng_max, K, M, d_counts, exp_ff_opt, h_stride);
+      if (grp16) {
+        m5_std_moe_kernel<8, IsDown, AtomicOut, true, 16><<<grid, 256, 0, s>>>(
+            ptrs, starts, cell_row, cell_w, x_f32, q8p, out, ng_max, K, M, d_counts, exp_ff_opt, h_stride);
+      } else {
+        m5_std_moe_kernel<8, IsDown, AtomicOut, true><<<grid, 256, 0, s>>>(
+            ptrs, starts, cell_row, cell_w, x_f32, q8p, out, ng_max, K, M, d_counts, exp_ff_opt, h_stride);
+      }
     } else {
       m5_std_moe_kernel<8, IsDown, AtomicOut, false><<<grid, 256, 0, s>>>(
           ptrs, starts, cell_row, cell_w, x_f32, nullptr, out, ng_max, K, M, d_counts, exp_ff_opt, h_stride);
@@ -9158,8 +9531,21 @@ static void dispatch_m5_std_moe(uint32_t w_type, int ng_max, int K, int M, bool 
   }
   if (w_type == static_cast<uint32_t>(GgmlType::MXFP4)) {
     if (!exact_mode && q8p != nullptr) {
-      m5_std_moe_kernel<39, IsDown, AtomicOut, true><<<grid, 256, 0, s>>>(
-          ptrs, starts, cell_row, cell_w, x_f32, q8p, out, ng_max, K, M, d_counts, exp_ff_opt, h_stride);
+      if (m5_moe_tc_ok<IsDown, AtomicOut>(ng_max, K, M, d_counts, exp_ff_opt, h_stride, n_cells_hint, ptrs_aligned4)) {
+        static const bool logged = []() {
+          std::fprintf(stderr, "mistral5: MoE %s on tensor cores\n", IsDown ? "down" : "up");
+          return true;
+        }();
+        (void)logged;
+        const dim3 tc_grid(static_cast<unsigned>(M / 64), static_cast<unsigned>(n_cells_hint / 32 + ng_max));
+        c7_moe_tc_kernel<IsDown><<<tc_grid, 128, 0, s>>>(ptrs, starts, cell_row, cell_w, q8p, out, ng_max, K, M);
+      } else if (grp16) {
+        m5_std_moe_kernel<39, IsDown, AtomicOut, true, 16><<<grid, 256, 0, s>>>(
+            ptrs, starts, cell_row, cell_w, x_f32, q8p, out, ng_max, K, M, d_counts, exp_ff_opt, h_stride);
+      } else {
+        m5_std_moe_kernel<39, IsDown, AtomicOut, true><<<grid, 256, 0, s>>>(
+            ptrs, starts, cell_row, cell_w, x_f32, q8p, out, ng_max, K, M, d_counts, exp_ff_opt, h_stride);
+      }
     } else {
       m5_std_moe_kernel<39, IsDown, AtomicOut, false><<<grid, 256, 0, s>>>(
           ptrs, starts, cell_row, cell_w, x_f32, nullptr, out, ng_max, K, M, d_counts, exp_ff_opt, h_stride);
@@ -9202,7 +9588,8 @@ void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_
                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
                           const float* x_f32, const void* x_q8, float* h_out, cudaStream_t s,
                           const int* d_counts,
-                          const int* exp_ff_opt, int h_stride, int R_hint, int n_cells_hint) {
+                          const int* exp_ff_opt, int h_stride, int R_hint, int n_cells_hint,
+                          bool ptrs_aligned4) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (vx::arch::blackwell::bw_m5_try_moe_up(w_type, ng_max, K, M, exact_mode,
                                             ptr_up, starts, cell_row, exp_ff_opt,
@@ -9210,12 +9597,12 @@ void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_
                                             s, d_counts, R_hint, n_cells_hint)) {
     return;
   }
-#else
-  (void)R_hint;
-  (void)n_cells_hint;
 #endif
+  // NOTE: Hopper E4M3 QGMMA MXFP4 Up/Down are dispatched directly in mistral5_engine.cu
+  // (gated by m5_moe_tc_enabled()) before Q8 activation quantization.
+  (void)R_hint;
   dispatch_m5_std_moe<false, false>(w_type, ng_max, K, M, exact_mode, ptr_up, starts, cell_row, nullptr,
-                                    x_f32, x_q8, h_out, s, d_counts, exp_ff_opt, h_stride);
+                                    x_f32, x_q8, h_out, s, d_counts, exp_ff_opt, h_stride, n_cells_hint, ptrs_aligned4);
 }
 
 void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exact_mode, bool atomic_out,
@@ -9223,7 +9610,8 @@ void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exac
                             const int* cell_row, const float* cell_w,
                             const float* h_f32, const void* h_q8, float* z_out, cudaStream_t s,
                             const int* d_counts,
-                            const int* exp_ff_opt, int h_stride, int R_hint, int n_cells_hint) {
+                            const int* exp_ff_opt, int h_stride, int R_hint, int n_cells_hint,
+                            bool ptrs_aligned4) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (vx::arch::blackwell::bw_m5_try_moe_down(w_type, ng_max, K, M, exact_mode, atomic_out,
                                               ptr_down, starts, cell_row, cell_w, exp_ff_opt,
@@ -9231,16 +9619,16 @@ void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exac
                                               s, d_counts, R_hint, n_cells_hint)) {
     return;
   }
-#else
-  (void)R_hint;
-  (void)n_cells_hint;
 #endif
+  // NOTE: Hopper fused-ReLU^2 MXFP4 Down is dispatched directly in mistral5_engine.cu before Q8 quant.
+  // Never bypass ReLU^2 here when h_q8 != nullptr (h_f32 is un-activated in that branch!).
+  (void)R_hint;
   if (atomic_out) {
     dispatch_m5_std_moe<true, true>(w_type, ng_max, K, M, exact_mode, ptr_down, starts, cell_row, cell_w,
-                                    h_f32, h_q8, z_out, s, d_counts, exp_ff_opt, h_stride);
+                                    h_f32, h_q8, z_out, s, d_counts, exp_ff_opt, h_stride, n_cells_hint, ptrs_aligned4);
   } else {
     dispatch_m5_std_moe<true, false>(w_type, ng_max, K, M, exact_mode, ptr_down, starts, cell_row, cell_w,
-                                     h_f32, h_q8, z_out, s, d_counts, exp_ff_opt, h_stride);
+                                     h_f32, h_q8, z_out, s, d_counts, exp_ff_opt, h_stride, n_cells_hint, ptrs_aligned4);
   }
 }
 
@@ -10337,6 +10725,117 @@ int run_synthetic_kcheck(int dev) {
     cudaFree(d_st); cudaFree(d_cr); cudaFree(d_ptr); cudaFree(d_xq);
   }
 
+  // 3c. 16-cell vs 4-cell grouped MXFP4 INT8 MoE kernels: every output bit must match. Group sizes 37 and 3 leave tails.
+  // The tc cases compare the tensor-core kernel with the 16-cell one. It adds in another order, so scales are 1 or 2 and
+  // every sum is an exact integer below 2^24.
+  if (!m5_moe_grp16_enabled()) {
+    std::printf("skip  mistral5-ampere MoE grp16 checks (VX_M5_MOE_GRP=4)\n");
+  } else {
+    constexpr int kNg = 2, kCells = 40;
+    const int32_t h_st[kNg + 1] = {0, 37, kCells};
+    std::vector<int32_t> h_cr(kCells);
+    std::vector<float> h_cw(kCells);
+    // A permutation: distinct input rows for Up, distinct output rows for the atomic Down (one add per element).
+    for (int i = 0; i < kCells; ++i) { h_cr[i] = (i * 7 + 3) % kCells; h_cw[i] = 0.5f + 0.01f * i; }
+    const struct { const char* name; int K, M; bool down, atomic, tc; } cases[5] = {
+        {"MoE grp16 up", 768, 4096, false, false, false},
+        {"MoE grp16 down", 4096, 768, true, false, false},
+        {"MoE grp16 down-atomic", 4096, 768, true, true, false},
+        {"MoE tc up", 768, 4096, false, false, true},
+        {"MoE tc down-atomic", 4096, 768, true, true, true}};
+    uint32_t rng = 0x6B1D4C2Fu;
+    for (const auto& c : cases) {
+      if (c.tc && !m5_moe_tc_enabled()) {
+        std::printf("skip  mistral5-ampere %s (VX_M5_MOE_TC=0)\n", c.name);
+        continue;
+      }
+      const int nb = c.K >> 5;
+      const size_t exp_bytes = static_cast<size_t>(c.M) * nb * 17;
+      const size_t n_out = static_cast<size_t>(kCells) * c.M;
+      std::vector<uint8_t> h_w(exp_bytes * kNg);
+      for (size_t b = 0; b < h_w.size() / 17; ++b) {
+        uint8_t* bp = h_w.data() + b * 17;
+        bp[0] = static_cast<uint8_t>(c.tc ? 128 + (b & 1) : 124 + (b & 5));
+        for (int j = 1; j < 17; ++j) {
+          rng = rng * 1664525u + 1013904223u;
+          bp[j] = static_cast<uint8_t>(rng >> 24);
+        }
+      }
+      std::vector<float> h_x(static_cast<size_t>(kCells) * c.K);
+      for (auto& v : h_x) v = lcg(rng);
+      uint8_t* d_w = nullptr;
+      float *d_x = nullptr, *d_cw = nullptr, *d_out = nullptr;
+      int32_t *d_st = nullptr, *d_cr = nullptr;
+      uint64_t* d_ptr = nullptr;
+      void* d_xq = nullptr;
+      VX_CK(cudaMalloc(&d_w, h_w.size()));
+      VX_CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+      VX_CK(cudaMalloc(&d_cw, kCells * sizeof(float)));
+      VX_CK(cudaMalloc(&d_out, n_out * sizeof(float)));
+      VX_CK(cudaMalloc(&d_st, sizeof(h_st)));
+      VX_CK(cudaMalloc(&d_cr, kCells * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&d_ptr, kNg * sizeof(uint64_t)));
+      VX_CK(cudaMalloc(&d_xq, static_cast<size_t>(kCells) * nb * sizeof(M5Q8Act32)));
+      const uint64_t w0 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(d_w));
+      const uint64_t h_ptr[kNg] = {w0, w0 + exp_bytes};
+      VX_CK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_cw, h_cw.data(), kCells * sizeof(float), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_st, h_st, sizeof(h_st), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_cr, h_cr.data(), kCells * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaMemcpyAsync(d_ptr, h_ptr, sizeof(h_ptr), cudaMemcpyHostToDevice, s));
+      std::vector<M5Q8Act32> h_xq(c.tc ? static_cast<size_t>(kCells) * nb : 0);
+      for (auto& a : h_xq) {
+        a.d = 1.0f;
+        for (auto& q : a.q) {
+          uint32_t v = 0;
+          for (int k = 0; k < 4; ++k) {
+            rng = rng * 1664525u + 1013904223u;
+            v = (v << 8) | static_cast<uint8_t>(static_cast<int>((rng >> 8) % 255) - 127);
+          }
+          q = static_cast<int32_t>(v);
+        }
+      }
+      if (c.tc) VX_CK(cudaMemcpyAsync(d_xq, h_xq.data(), h_xq.size() * sizeof(M5Q8Act32), cudaMemcpyHostToDevice, s));
+      else launch_m5_moe_q8_quant_act(d_x, d_xq, kCells, c.K, false, 0.0f, s);
+      const int stride = c.tc ? 4096 : 0;   // the engine passes the expert width here
+      auto run = [&](int n_cells_hint, bool aligned4) {
+        VX_CK(cudaMemsetAsync(d_out, 0, n_out * sizeof(float), s));
+        if (c.down) {
+          launch_m5_moe_std_down(static_cast<uint32_t>(GgmlType::MXFP4), kNg, c.K, c.M, false, c.atomic, d_ptr, d_st, d_cr,
+                                 d_cw, d_x, d_xq, d_out, s, nullptr, nullptr, stride, kCells, n_cells_hint, aligned4);
+        } else {
+          launch_m5_moe_std_up(static_cast<uint32_t>(GgmlType::MXFP4), kNg, c.K, c.M, false, d_ptr, d_st, d_cr,
+                               d_x, d_xq, d_out, s, nullptr, nullptr, stride, kCells, n_cells_hint, aligned4);
+        }
+        std::vector<float> o(n_out);
+        VX_CK(cudaMemcpyAsync(o.data(), d_out, n_out * sizeof(float), cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaStreamSynchronize(s));
+        return o;
+      };
+      const bool tc_hw = !c.tc || (c.down ? m5_moe_tc_hw_ok<true>() : m5_moe_tc_hw_ok<false>());
+      const std::vector<float> o4 = run(c.tc && tc_hw ? kCells : 0, false), o16 = run(kCells, c.tc);
+      // Without this, a tc case that fell back to the 16-cell kernel would compare it with itself and pass.
+      const bool picked = (c.down ? m5_moe_tc_ok<true, true>(kNg, c.K, c.M, nullptr, nullptr, stride, kCells, true)
+                                  : m5_moe_tc_ok<false, false>(kNg, c.K, c.M, nullptr, nullptr, stride, kCells, true));
+      const bool dispatch_ok = !c.tc || (tc_hw ? picked : !picked);
+      bool same = dispatch_ok && std::memcmp(o4.data(), o16.data(), n_out * sizeof(float)) == 0;
+      double ma = 0.0, e2 = 0.0, r2 = 0.0;
+      for (size_t i = 0; i < n_out; ++i) {
+        if (!std::isfinite(o4[i]) || !std::isfinite(o16[i])) same = false;
+        const double dd = static_cast<double>(o16[i]) - static_cast<double>(o4[i]);
+        ma = std::max(ma, std::fabs(dd));
+        e2 += dd * dd;
+        r2 += static_cast<double>(o4[i]) * static_cast<double>(o4[i]);
+      }
+      // r2 > 0 rejects a pair of all-zero outputs, which would match without testing anything.
+      const std::string lbl = (c.tc && !tc_hw) ? (std::string(c.name) + " (sm_<75 dp4a fallback)") : std::string(c.name);
+      check_report(lbl.c_str(), same && r2 > 0.0, ma, std::sqrt(e2 / std::max(r2, 1e-12)));
+      cudaFree(d_w); cudaFree(d_x); cudaFree(d_cw); cudaFree(d_out);
+      cudaFree(d_st); cudaFree(d_cr); cudaFree(d_ptr); cudaFree(d_xq);
+    }
+  }
+
   // 4. Deterministic DSA Top-K (kv_len=3000, topk=2048, idx_H=4, idx_D=128)
   {
     constexpr int kv_len = 3000;
@@ -10609,6 +11108,226 @@ int run_synthetic_kcheck(int dev) {
 
     cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_sc);
     cudaFree(d_sid); cudaFree(d_pid); cudaFree(d_out_tc); cudaFree(d_out_ref);
+  }
+
+  // 6b. Split decode DSA scorer vs the single-block kernel (det_mode): selected positions must match in order.
+  if (!m5_dsa_split_enabled()) {
+    std::printf("skip  mistral5-ampere DSA split / stride checks (VX_M5_DSA_SPLIT=0)\n");
+  } else {
+    constexpr int idx_H = 4, idx_D = 128, topk = 2048, kMaxLen = 131072;
+    uint32_t rng = 0x5D5A5B17u;
+    std::vector<float> h_q(idx_H * idx_D), h_w(idx_H), h_k(static_cast<size_t>(kMaxLen) * idx_D);
+    for (auto& v : h_q) v = lcg(rng);
+    for (auto& v : h_w) v = 0.5f + 0.4f * lcg(rng);
+    for (auto& v : h_k) v = lcg(rng);
+    // Every third key repeats an earlier one (ties at any rank); at n=2049 the cut also falls inside the zero-score ties.
+    for (int p = 3; p < kMaxLen; p += 3) {
+      std::copy_n(h_k.begin() + static_cast<ptrdiff_t>(p / 6) * idx_D, idx_D, h_k.begin() + static_cast<ptrdiff_t>(p) * idx_D);
+    }
+    std::vector<__half> h_k16(h_k.size());
+    for (size_t i = 0; i < h_k.size(); ++i) h_k16[i] = __float2half_rn(h_k[i]);
+
+    float *d_q = nullptr, *d_w = nullptr, *d_k32 = nullptr, *d_sc = nullptr;
+    __half* d_k16 = nullptr;
+    int32_t *d_sid = nullptr, *d_pid = nullptr, *d_new = nullptr, *d_ref = nullptr;
+    VX_CK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_k32, h_k.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_k16, h_k16.size() * sizeof(__half)));
+    VX_CK(cudaMalloc(&d_sc, static_cast<size_t>(kMaxLen) * sizeof(float)));
+    VX_CK(cudaMalloc(&d_sid, sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_pid, sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_new, topk * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_ref, topk * sizeof(int32_t)));
+    VX_CK(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_k32, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_k16, h_k16.data(), h_k16.size() * sizeof(__half), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemsetAsync(d_sid, 0, sizeof(int32_t), s));
+    for (int len : {2049, 4096, 33593, kMaxLen}) {
+      for (bool f32 : {false, true}) {
+        const int32_t pid = len - 1;
+        const void* d_k = f32 ? static_cast<const void*>(d_k32) : static_cast<const void*>(d_k16);
+        VX_CK(cudaMemcpyAsync(d_pid, &pid, sizeof(int32_t), cudaMemcpyHostToDevice, s));
+        // Different poison per output (and stale scores wiped) so a kernel that writes nothing cannot pass.
+        VX_CK(cudaMemsetAsync(d_new, 0xFF, topk * sizeof(int32_t), s));
+        VX_CK(cudaMemsetAsync(d_ref, 0xFE, topk * sizeof(int32_t), s));
+        VX_CK(cudaMemsetAsync(d_sc, 0, static_cast<size_t>(kMaxLen) * sizeof(float), s));
+        launch_m5_dsa_topk(d_q, d_w, d_k, d_sid, d_pid, 1, kMaxLen, 1, 0, idx_H, idx_D, topk, f32, d_sc, d_new, s,
+                           false, false, len);
+        VX_CK(cudaMemsetAsync(d_sc, 0, static_cast<size_t>(kMaxLen) * sizeof(float), s));
+        launch_m5_dsa_topk(d_q, d_w, d_k, d_sid, d_pid, 1, kMaxLen, 1, 0, idx_H, idx_D, topk, f32, d_sc, d_ref, s,
+                           true, false, len);
+        std::vector<int32_t> o_new(topk), o_ref(topk);
+        VX_CK(cudaMemcpyAsync(o_new.data(), d_new, topk * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaMemcpyAsync(o_ref.data(), d_ref, topk * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+        VX_CK(cudaStreamSynchronize(s));
+        int diff = 0;
+        for (int i = 0; i < topk; ++i) diff += (o_new[i] != o_ref[i]) ? 1 : 0;
+        const std::string lbl = "DSA split n=" + std::to_string(len) + (f32 ? " FP32" : " FP16");
+        check_report(lbl.c_str(), diff == 0, static_cast<double>(diff), 0.0);
+      }
+    }
+    cudaFree(d_q); cudaFree(d_w); cudaFree(d_k32); cudaFree(d_k16); cudaFree(d_sc);
+    cudaFree(d_sid); cudaFree(d_pid); cudaFree(d_new); cudaFree(d_ref);
+  }
+
+  // 6c. TC prefill scorer with the compact score stride vs the same kernel with the max_ctx stride.
+  if (m5_dsa_split_enabled()) {
+    constexpr int R_s = 48, max_ctx = 65536, kv_len = 4096, idx_H = 4, idx_D = 128, topk = 2048;
+    uint32_t rng = 0x57A1DE5u;
+    std::vector<float> h_q(R_s * idx_H * idx_D), h_w(R_s * idx_H);
+    std::vector<__half> h_k(static_cast<size_t>(kv_len) * idx_D);
+    for (auto& v : h_q) v = lcg(rng);
+    for (auto& v : h_w) v = 0.5f + 0.4f * lcg(rng);
+    for (auto& v : h_k) v = __float2half_rn(lcg(rng));
+    std::vector<int32_t> h_pid(R_s);
+    for (int r = 0; r < R_s; ++r) h_pid[static_cast<size_t>(r)] = kv_len - R_s + r;
+    const int stride = m5_dsa_prefill_score_stride(R_s, max_ctx, idx_H, idx_D, false, false, true, kv_len);
+
+    float *d_q = nullptr, *d_w = nullptr, *d_sc = nullptr;
+    __half* d_k = nullptr;
+    int32_t *d_sid = nullptr, *d_pid = nullptr, *d_new = nullptr, *d_ref = nullptr;
+    const size_t out_n = static_cast<size_t>(R_s) * topk;
+    const size_t sc_b = static_cast<size_t>(R_s) * max_ctx * sizeof(float);
+    VX_CK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_k, h_k.size() * sizeof(__half)));
+    VX_CK(cudaMalloc(&d_sc, sc_b));
+    VX_CK(cudaMalloc(&d_sid, R_s * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_pid, R_s * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_new, out_n * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_ref, out_n * sizeof(int32_t)));
+    VX_CK(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_k, h_k.data(), h_k.size() * sizeof(__half), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_pid, h_pid.data(), R_s * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemsetAsync(d_sid, 0, R_s * sizeof(int32_t), s));
+    VX_CK(cudaMemsetAsync(d_new, 0xFF, out_n * sizeof(int32_t), s));
+    VX_CK(cudaMemsetAsync(d_ref, 0xFE, out_n * sizeof(int32_t), s));
+    VX_CK(cudaMemsetAsync(d_sc, 0, sc_b, s));
+    launch_m5_dsa_topk(d_q, d_w, d_k, d_sid, d_pid, R_s, max_ctx, 1, 0, idx_H, idx_D, topk, false, d_sc, d_new, s,
+                       false, true, kv_len, stride);
+    VX_CK(cudaMemsetAsync(d_sc, 0, sc_b, s));
+    launch_m5_dsa_topk(d_q, d_w, d_k, d_sid, d_pid, R_s, max_ctx, 1, 0, idx_H, idx_D, topk, false, d_sc, d_ref, s,
+                       false, true, kv_len);
+    std::vector<int32_t> o_new(out_n), o_ref(out_n);
+    VX_CK(cudaMemcpyAsync(o_new.data(), d_new, out_n * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaMemcpyAsync(o_ref.data(), d_ref, out_n * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+    VX_CK(cudaStreamSynchronize(s));
+    int diff = 0;
+    for (size_t i = 0; i < out_n; ++i) diff += (o_new[i] != o_ref[i]) ? 1 : 0;
+    check_report("DSA stride 4096 vs max_ctx 65536 R=48", stride == kv_len && diff == 0, static_cast<double>(diff), 0.0);
+    cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_sc);
+    cudaFree(d_sid); cudaFree(d_pid); cudaFree(d_new); cudaFree(d_ref);
+  }
+
+  // 6d. Split decode DSA selection vs the single-block kernel (det_mode), with the production 1M row stride.
+  if (!m5_dsa_split_enabled() || !m5_dsa_select_split_enabled()) {
+    std::printf("skip  mistral5-ampere DSA select checks (split switched off)\n");
+  } else {
+    constexpr int idx_H = 4, idx_D = 128, topk = 2048, kBase = 131072, kCap = 1048576, kRows = 4;
+    constexpr size_t sc_n = static_cast<size_t>(kRows) * (static_cast<size_t>(kCap) + kSelRow);
+    constexpr size_t out_n = static_cast<size_t>(kRows) * topk;
+    uint32_t rng = 0x3C6EF372u;
+    std::vector<float> h_q(kRows * idx_H * idx_D), h_w(kRows * idx_H);
+    std::vector<__half> h_k(static_cast<size_t>(kBase) * idx_D);
+    for (auto& v : h_q) v = lcg(rng);
+    for (auto& v : h_w) v = 0.5f + 0.4f * lcg(rng);
+    for (auto& v : h_k) v = __float2half_rn(lcg(rng));
+    for (int p = 3; p < kBase; p += 3) {  // ties, as in 6b
+      std::copy_n(h_k.begin() + static_cast<ptrdiff_t>(p / 6) * idx_D, idx_D, h_k.begin() + static_cast<ptrdiff_t>(p) * idx_D);
+    }
+    float *d_q = nullptr, *d_w = nullptr, *d_sc = nullptr;
+    __half* d_k = nullptr;
+    int32_t *d_sid = nullptr, *d_pid = nullptr, *d_new = nullptr, *d_ref = nullptr;
+    VX_CK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    VX_CK(cudaMalloc(&d_k, static_cast<size_t>(kCap) * idx_D * sizeof(__half)));
+    VX_CK(cudaMalloc(&d_sc, sc_n * sizeof(float)));
+    VX_CK(cudaMalloc(&d_sid, kRows * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_pid, kRows * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_new, out_n * sizeof(int32_t)));
+    VX_CK(cudaMalloc(&d_ref, out_n * sizeof(int32_t)));
+    VX_CK(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    VX_CK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice, s));
+    for (size_t i = 0; i < kCap / kBase; ++i) {  // the 128K keys repeated 8 times fill the 1M pool
+      VX_CK(cudaMemcpyAsync(d_k + i * h_k.size(), h_k.data(), h_k.size() * sizeof(__half), cudaMemcpyHostToDevice, s));
+    }
+    VX_CK(cudaMemsetAsync(d_sid, 0, kRows * sizeof(int32_t), s));
+
+    auto set_lens = [&](const std::vector<int>& lens) {
+      std::vector<int32_t> pid;
+      for (int n : lens) pid.push_back(n - 1);
+      VX_CK(cudaMemcpyAsync(d_pid, pid.data(), pid.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s));
+      VX_CK(cudaStreamSynchronize(s));
+    };
+    auto launch = [&](int R, int32_t* out, bool det, bool prefill, int max_len, size_t floats) {
+      launch_m5_dsa_topk(d_q, d_w, d_k, d_sid, d_pid, R, kCap, 1, 0, idx_H, idx_D, topk, false, d_sc, out, s,
+                         det, prefill, max_len, 0, floats);
+    };
+    // Also checks which path ran: only the split selection writes behind the R score rows.
+    auto check = [&](const std::string& name, const std::vector<int>& lens, int max_len, bool prefill = false) {
+      const int R = static_cast<int>(lens.size());
+      set_lens(lens);
+      VX_CK(cudaMemsetAsync(d_new, 0xFF, out_n * sizeof(int32_t), s));
+      VX_CK(cudaMemsetAsync(d_ref, 0xFE, out_n * sizeof(int32_t), s));
+      VX_CK(cudaMemsetAsync(d_sc, 0, sc_n * sizeof(float), s));
+      launch(R, d_new, false, prefill, max_len, sc_n);
+      std::vector<uint32_t> ws(static_cast<size_t>(R) * kSelRow);
+      VX_CK(cudaMemcpyAsync(ws.data(), d_sc + static_cast<size_t>(R) * kCap, ws.size() * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaStreamSynchronize(s));
+      launch(R, d_ref, true, false, max_len, 0);
+      std::vector<int32_t> o_new(out_n), o_ref(out_n);
+      VX_CK(cudaMemcpyAsync(o_new.data(), d_new, out_n * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaMemcpyAsync(o_ref.data(), d_ref, out_n * sizeof(int32_t), cudaMemcpyDeviceToHost, s));
+      VX_CK(cudaStreamSynchronize(s));
+      int diff = 0;
+      for (size_t i = 0; i < static_cast<size_t>(R) * topk; ++i) {  // a row of at most topk positions stays untouched
+        diff += o_new[i] != (lens[i / topk] > topk ? o_ref[i] : -1);
+      }
+      const bool split_ran = std::any_of(ws.begin(), ws.end(), [](uint32_t v) { return v != 0u; });
+      check_report(name.c_str(), diff == 0 && split_ran != prefill, static_cast<double>(diff), 0.0);
+      return o_new;
+    };
+    const int lens[] = {16384, 33593, kBase, kCap};
+    for (int n : lens) check("DSA select n=" + std::to_string(n), {n}, n);
+    check("DSA select rows", {kBase - 3, kBase - 2, kBase - 1, kBase}, 0);  // max_kv_len 0 = CUDA graph path
+    check("DSA select short", {topk, kBase}, kBase);
+    check("DSA select prefill", {kBase}, kBase, true);
+
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    VX_CK(cudaEventCreate(&e0));
+    VX_CK(cudaEventCreate(&e1));
+    for (int n : lens) {
+      set_lens({n - 2, n - 1, n});
+      float med[2] = {};
+      for (int split = 0; split < 2; ++split) {
+        std::vector<float> ms;
+        for (int i = 0; i < 25; ++i) {
+          float t = 0.0f;
+          VX_CK(cudaEventRecord(e0, s));
+          launch(3, d_new, false, false, n, split ? sc_n : 0);
+          VX_CK(cudaEventRecord(e1, s));
+          VX_CK(cudaEventSynchronize(e1));
+          VX_CK(cudaEventElapsedTime(&t, e0, e1));
+          if (i >= 5) ms.push_back(t);
+        }
+        std::sort(ms.begin(), ms.end());
+        med[split] = 500.0f * (ms[9] + ms[10]);  // median of 20, ms -> us
+      }
+      std::printf("time  mistral5-ampere DSA select n=%d R=3 single=%.1f split=%.1f\n", n, med[0], med[1]);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+
+    VX_CK(cudaMemsetAsync(d_w, 0, h_w.size() * sizeof(float), s));  // every score 0: the first topk positions win
+    const std::vector<int32_t> tie = check("DSA select ties", {kBase}, kBase);
+    int off = 0;
+    for (int i = 0; i < topk; ++i) off += tie[static_cast<size_t>(i)] != i;
+    check_report("DSA select ties order", off == 0, static_cast<double>(off), 0.0);
+    cudaFree(d_q); cudaFree(d_w); cudaFree(d_k); cudaFree(d_sc);
+    cudaFree(d_sid); cudaFree(d_pid); cudaFree(d_new); cudaFree(d_ref);
   }
 
   // 7. Fused WideRes Write + [Dual]Read + RMSNorm (D=3072 Nano, D=5632 Flash, D=1024 generic)

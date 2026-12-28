@@ -3045,7 +3045,8 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
             if (sl > 0.0) c.link_gbs = sl;
           }
           const double est_hbm = plan::estimate_unprobed_hbm_gbs(
-              g.cc_major, g.cc_minor, c.vram, g.mem_clock_max_mhz, g.integrated);
+              g.cc_major, g.cc_minor, c.vram, g.mem_clock_max_mhz, g.integrated,
+              g.mem_bus_width_bits, g.mem_clock_khz);
           c.vram_bw_gbs = hbm_q > 0.0 ? hbm_q : est_hbm;
           const double bw_ratio = c.vram_bw_gbs / 825.0;
           const double clk_ratio = g.sm_clock_max_mhz > 0 ? (static_cast<double>(g.sm_clock_max_mhz) / 1530.0) : bw_ratio;

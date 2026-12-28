@@ -1,5 +1,5 @@
 #pragma once
-// Central registry of supported public VX_* environment variables for AmpereXceed.
+// Central registry of supported public VX_* environment variables for CUDAXceed.
 // Cross-checked against docs/CLI_AND_ENV.md by vx-plan-fixture and exposed via `vx env [--json]`.
 #include <array>
 #include <string_view>
@@ -31,6 +31,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_KV_RAM", "1", "memory", "Allow lossless active KvTier::Ram overflow when pinned --ctx exceeds VRAM budget (default 1; 0 disables)."},
     {"VX_KV_RAM_PAGES", "0", "memory", "Explicit pinned host RAM KV page count for active KvTier::Ram pool (0=auto when overflow enabled)."},
     {"VX_API_KEY", "", "serve", "Bearer/x-api-key authentication token for vx serve HTTP endpoints.", true},
+    {"VX_ALLOW_EMPTY_ANSWER", "0", "serve", "Allow an end token as the first generated token after prompts of 200,000 tokens or more (0 takes the best other token)."},
     {"VX_SWAP_DIR", "", "serve", "Root directory allowlist for POST /v1/models/swap paths (same as --swap-dir)."},
     {"VX_MMPROJ", "", "vision", "Path to standalone mmproj-*.gguf multimodal vision projector (auto-discovered beside model when unset)."},
     {"VX_VISION_MAX_PIXELS", "1003520", "vision", "Maximum smart-resized image pixel budget for Qwen4 vision encoding (up to 16777216)."},
@@ -162,6 +163,8 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_LL16_RSAG", "1", "parallel", "Fence-free 2-phase FP16 Reduce-Scatter + AllGather NVLink2 LL16 SS4 allreduce for R>=64 on 4-GPU TP+EP cliques (0 falls back to 3-peer LL16)."},
     {"VX_LL16_RSAG_CTAS", "128", "parallel", "Maximum CTA count for 2-phase RSAG NVLink2 LL16 allreduce at high row counts (R=64..512)."},
     {"VX_M5_CPU_MOE", "1", "mistral5", "Enable AVX2+FMA CPU MoE execution for VRAM-missed experts during Mistral 5 S3 offloading (0 disables)."},
+    {"VX_M5_CPU_T4", "1", "mistral5", "Whole-block AVX2 INT8 kernels for VTQ_T4 experts on the CPU, bit-identical to the generic ones (0 uses the generic kernels)."},
+    {"VX_M5_DENSE_SHARE", "", "mistral5", "Optional colon-separated per-rank integer weights in [1..16] (e.g. 2:1) skewing Mistral 5 GDP heads, dense FFN, and shared-expert FFN across TP ranks (empty=even split)."},
     {"VX_M5_DSA_SLICE", "512", "mistral5", "Rows per DSA score/select slice in Mistral 5 prefill, bounding the rows x max_context score table (0 scores the whole chunk at once)."},
     {"VX_M5_DSA_SPLIT", "1", "mistral5", "Spread Mistral 5 decode DSA scoring over many blocks per row at max_context > 8192 (0 restores the single-block scan)."},
     {"VX_M5_DYN_CACHE", "1", "mistral5", "Enable background async LFU/LRU dynamic VRAM hot-expert cache promotion in Mistral 5 S3 offload (0 disables; OFF in exact/reproducible)."},
@@ -169,6 +172,9 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_EP_AUX_EXPS", "auto", "mistral5", "Override total routed expert count placed across PCIe auxiliary co-processor(s) in Mistral 5 ep_aux mode (default 112 on 5x 4+1, 192 on 6x 4+2 for 512E; auto-rebalanced for tighter VRAM)."},
     {"VX_M5_FUSED_MTP", "1", "mistral5", "Enable 1-Graph GPU-fused Mistral 5 MTP draft chain + verify pass (0 disables; useful for bit-exact fused vs unfused verification)."},
     {"VX_M5_LL128", "1", "mistral5", "Enable 128-byte coalesced NVLink2 LL128_BF16 AllReduce on verified 4x NVLink Mistral 5 cliques in default mode (0 falls back to LL8_BF16)."},
+    {"VX_M5_MOE_GRP", "16", "mistral5", "Routed-expert cell group size for Mistral 5 INT8-activation Q8_0/MXFP4 MoE kernels (16=16-cell groups at >=16 cells/expert, 4=keep 4-cell groups everywhere)."},
+    {"VX_M5_MOE_TC", "1", "mistral5", "Enable INT8 Tensor Core MXFP4 routed-expert MoE kernels on sm_75+ GPUs when layout constraints hold (1=on, 0=keep dp4a kernels)."},
+    {"VX_M5_MTP_KV", "f16", "mistral5", "KV cache precision override for the single-layer Mistral 5 MTP MQA head (f16|i8; rejected when main KV is f32)."},
     {"VX_M5_PP_HYBRID", "0", "mistral5", "Opt-in legacy 1+(W-1) Pipeline-Parallel Hybrid mode on 1x PCIe + (W-1)x NVLink rigs (1 enables)."},
     {"VX_M5_PREFILL_CPU_PCT", "auto", "mistral5", "Percentage cap (0..100) of missed experts executed on CPU in parallel during Mistral 5 S3 prefill (auto scales by topology & CPU cores: 74% on 1x / 60% on 2x+ with 60 cores)."},
     {"VX_M5_PROFILE", "0", "mistral5", "Enable deferred per-step microsecond per-phase profiler for Mistral 5 decode and prefill (1 enables; disables trunk CUDA Graph and syncs streams once at step end, keeping sc_lookahead, ep_aux, and MTP graphs active)."},
@@ -179,7 +185,9 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_REMOTE_AUX_SPIN_MS", "25", "mistral5", "Busy-spin wait window in milliseconds on the Mistral 5 RemoteAux client I/O thread before sleeping on CV (0..500)."},
     {"VX_M5_REMOTE_AUX_TIMEOUT_MS", "60000", "mistral5", "Per-RPC socket timeout in milliseconds for Mistral 5 RemoteAux links (1..3600000; initial ASSIGN always allows >= 1800000 ms)."},
     {"VX_M5_SEG_GRAPHS", "1", "mistral5", "Enable per-layer segmented CUDA Graph capture for 2-server All-VRAM Mistral 5 decode and verify passes (R < 16; 0 disables)."},
+    {"VX_M5_SPLIT_USER_CHARS", "0", "mistral5", "Opt-in: size in bytes (> 44000) above which a single Mistral 5 user message is split once near its end, with its start repeated there (0 or <= 44000 disables; 800000 suits 500k-token prompts)."},
     {"VX_M5_THP", "0", "mistral5", "Opt-in Linux MADV_HUGEPAGE on Mistral 5 NUMA-interleaved host expert buffers (0 default avoids synchronous THP compaction stalls)."},
+    {"VX_M5_VISION_RESERVE_MB", "640", "mistral5", "VRAM headroom in MiB reserved on rank 0 for Mistral 5 vision scratch when --mmproj is passed ([0..65536], default 640)."},
     {"VX_M5_VTQ_CUBLAS_MIN_NC", "48", "mistral5", "Minimum active cells per expert to route ragged VTQ prefill through Volta Tensor Core cuBLAS GEMM instead of double-buffered HMMA (0 disables cuBLAS VTQ)."},
     {"VX_P15_L1X_Q8", "1", "volta", "Coalesced Q8_0 22-bit Volta Tensor Core decode GEMV for R in [min_r, 16] (default mode only)."},
     {"VX_P15_L1X_Q8_MIN_R", "9", "volta", "Minimum row count R for coalesced Q8_0 Volta Tensor Core decode GEMV."},
@@ -205,7 +213,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_VTQ_LL16_EAGER", "1", "parallel", "Eager peer-read NVLink2 LL16 SS4 allreduce on verified 4-GPU TP+EP cliques (0 falls back to baseline LL16)."},
     {"VX_VTQ_LOCAL_SPLIT", "3", "volta", "Intra-CTA 4-warp K-split Volta Tensor Core decode GEMV bitmask (1=Q8S, 2=Q8_0, 3=both, 0=off)."},
     {"VX_VTQ_PREP_ONCE", "1", "volta", "Single-pass float4 HiLo activation packing for Volta Q8_0/Q8S L1X decode GEMV (0 disables)."},
-    {"VX_FITQ_FUSED_GU_SWIGLU", "1", "ampere", "Small-M (M=1..16) fused FITQ-128 MoE Gate+Up+SwiGLU -> act128 epilogue with SM-scaled Split-K and down grid (0 keeps unfused gate/up + swiglu_entries; OFF in exact/reproducible/verify)."},
+    {"VX_FITQ_FUSED_GU_SWIGLU", "0", "ampere", "Opt-in small-M (M=1..16) fused FITQ-128 MoE Gate+Up+SwiGLU -> act128 epilogue with per-(ec, b128) global atomicAdd (0 default on cc<90 keeps lock-free fitq_hc3_gu_swiglu_ampere_kernel; 1 enables; OFF in exact/reproducible/verify)."},
     {"VX_M5_LL16_FUSED", "1", "mistral5", "Fused Mistral 5 BF16 LL16 AllReduce + residual/RMSNorm (wide attention residual, MoE routed norm, and MTP add2+RMSNorm) across NVLink/PCIe P2P topologies (0 keeps unfused LL8 + separate norm; OFF in exact/reproducible)."},
     {"VX_VISION_LAZY", "1", "vision", "Load embedded FITQ 1.0 vision encoder weights lazily on first image request (1=0 B RAM/VRAM on text-only serving; 0=eager)."},
     {"VX_VISION_QUANT", "int8", "vision", "Host linear weight storage precision for Mistral 5 / Pixtral Vision encoder (int8 default saves 52% RAM, q4 saves 72% RAM, fp16 exact)."},
@@ -218,6 +226,22 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_M5_PP_REMOTE_STAGES", "", "mistral5", "Explicit remote worker GPU stage grouping override for Mistral 5 2-node PP (e.g. '0,1|2'; empty=auto topology-adaptive grouping)."},
     {"VX_M5_PP_CUTS", "", "mistral5", "Explicit ascending layer cut boundaries for Mistral 5 multi-stage PP (e.g. '10,30,42'; empty=exact DP bottleneck-optimal cuts)."},
     {"VX_M5_PP_FP32", "0", "mistral5", "Force FP32 wire transport for Mistral 5 multi-stage PP inter-stage & RoCEv2 activation handoffs (0 uses overflow-guarded FP16 in default mode; always FP32 in exact/reproducible)."},
+    // Hopper sm_90a & Blackwell Wave 4 runtime policy controls (hopper_policy.h / bw_datacenter_policy.h):
+    {"VX_HOPPER_ENABLE", "auto", "hopper", "Master switch for Hopper sm_90a native architecture pack (auto=enabled on sm_90a, 0=force Ampere/portable fallback, 1=force on)."},
+    {"VX_HOPPER_PDL", "auto", "hopper", "Enable Hopper sm_90a Programmatic Dependent Launch (griddepcontrol) kernel overlap (auto|0|1)."},
+    {"VX_HOPPER_TMA", "auto", "hopper", "Enable Hopper sm_90a Tensor Memory Accelerator 2D bulk async transfers via dynamic driver entry point (auto|0|1)."},
+    {"VX_HOPPER_WGMMA", "auto", "hopper", "Enable Hopper sm_90a Warpgroup MMA (wgmma.mma_async FP8/INT8/FP16) kernels (auto|0|1)."},
+    {"VX_HOPPER_L2_PERSIST", "auto", "hopper", "Enable Hopper sm_90a 50 MiB L2 cache persistence planner (auto|0|1)."},
+    {"VX_HOPPER_L2_FRAC", "", "hopper", "Optional Hopper L2 persistence window fraction override in [0.0, 0.85] (unset/empty uses workload-adaptive auto policy)."},
+    {"VX_HOPPER_FA3_MLA", "auto", "hopper", "Policy & synthetic verification switch for Hopper sm_90a 228 KiB SMEM FlashAttention-3 / MLA WGMMA kernels (auto|0|1; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_HOPPER_MOE_GROUPED", "auto", "hopper", "Enable Hopper sm_90a grouped MoE WGMMA kernels (live Mistral 5 MXFP4 MoE dispatch plus synthetic FP8/W4A8 verification; auto|0|1)."},
+    {"VX_HOPPER_W4A8_FP8", "auto", "hopper", "Enable Hopper sm_90a native W4A8-FP8 (NVFP4/MXFP4 -> E4M3 WGMMA) prefill, HBM3 decode, and Mistral 5 MoE paths (auto|0|1)."},
+    {"VX_HOPPER_FP8_KV", "auto", "hopper", "Policy & synthetic verification switch for Hopper sm_90a native FP8 E4M3 KV cache FlashAttention-3 / MLA QGMMA path (auto|0|1; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_BW_TMA_REDUCE_ADD", "", "blackwell", "Enable hardware 1D TMA Reduce-Add Split-K epilogue (cp.reduce.async.bulk.add) on sm_90a/100a/103a/120a (unset/empty=auto, 0=off, 1=on; live FITQ 2.0/NVFP4/MoE dispatch with fail-closed deterministic fallback in exact/reproducible)."},
+    {"VX_BW_TCGEN05", "", "blackwell", "Policy & synthetic verification switch for Blackwell datacenter sm_100a/103a tcgen05/TMEM GEMM & attention kernels (unset/empty=auto, 0=off, 1=on; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_BW_PDL", "", "blackwell", "Policy & synthetic verification switch for Blackwell datacenter Programmatic Dependent Launch overlap (unset/empty=auto, 0=off, 1=on; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_BW_CLC", "", "blackwell", "Policy & synthetic verification switch for Blackwell Cluster Launch Control persistent tile scheduling on sm_103a (unset/empty=auto, 0=off, 1=on; kcheck/policy path, not wired to general serving dispatch)."},
+    {"VX_BW_ULTRA_K96", "", "blackwell", "Policy & synthetic verification switch for Blackwell Ultra sm_103a K=96 FP4 tcgen05 MMA path on CUDA 12.9+ / PTX ISA 8.8+ (unset/empty=auto, 0=off, 1=on; kcheck/policy path, not wired to general serving dispatch)."},
 });
 
 }  // namespace vx

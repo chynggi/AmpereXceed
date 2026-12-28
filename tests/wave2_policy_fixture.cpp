@@ -12,6 +12,7 @@
 
 #include "core/env_registry.h"
 #include "gpu/kv_page_pool.h"
+#include "kern/dense_register.h"
 #include "kern/skinny_moe_policy.h"
 #include "multi/dcp_policy.h"
 #include "multi/exec_topology.h"
@@ -397,6 +398,76 @@ void test_pillar5c_skinny_moe_policy_and_parity() {
     fmax_rec_err = std::max(fmax_rec_err, std::fabs(frot_rec[i] - expected_h[i]));
   }
   check(fmax_rec_err < 0.02f * max_h, "5C: fused SwiGLU -> FitqAct128 inverse reconstruction matches silu(g)*u");
+
+  // A3: Verify RTX 3090 (82 SMs) / RTX 3060 (28 SMs) FITQ down Y-grid is NEVER collapsed to sp.dn_gy=4 at rows >= 2!
+  {
+    const auto sp3090_r1 = plan_skinny_moe_fitq(82, 1, 8, 2048, 512, 1, true, true, true, false, false);
+    const auto sp3090_r4 = plan_skinny_moe_fitq(82, 4, 32, 2048, 512, 1, true, true, true, false, false);
+    const auto sp3090_r16 = plan_skinny_moe_fitq(82, 16, 128, 2048, 512, 1, true, true, true, false, false);
+    check(resolve_fitq_ampere_dn_gy_cap(82, 1, 1, sp3090_r1.dn_gy) == sp3090_r1.dn_gy,
+          "A3: R=1 single-GPU keeps skinny sp.dn_gy clamp");
+    check(resolve_fitq_ampere_dn_gy_cap(82, 2, 1, sp3090_r4.dn_gy) == 128,
+          "A3: RTX 3090 (82 SMs) rows=2 restores full gy_dn_cap=128 (no gy_dn=4 collapse)");
+    check(resolve_fitq_ampere_dn_gy_cap(82, 4, 1, sp3090_r4.dn_gy) == 128,
+          "A3: RTX 3090 (82 SMs) rows=4 restores full gy_dn_cap=128");
+    check(resolve_fitq_ampere_dn_gy_cap(82, 16, 1, sp3090_r16.dn_gy) == 128,
+          "A3: RTX 3090 (82 SMs) rows=16 restores full gy_dn_cap=128");
+    check(resolve_fitq_ampere_dn_gy_cap(28, 4, 1, sp3090_r4.dn_gy) == 64,
+          "A3: RTX 3060 (28 SMs) rows=4 restores full gy_dn_cap=64");
+    check(resolve_fitq_ampere_dn_gy_cap(82, 4, 2, sp3090_r4.dn_gy) == sp3090_r4.dn_gy,
+          "A3: multi-rank EP (ep_world>=2) keeps skinny sp.dn_gy clamp at rows<=16");
+    check(resolve_fitq_ampere_dn_gy_cap(82, 32, 2, sp3090_r4.dn_gy) == 128,
+          "A3: multi-rank EP restores full gy_dn_cap=128 at rows>16");
+
+    // A3: fitq_fused_gu_swiglu defaults OFF on cc < 90 (Volta/Turing/Ampere/Ada), opt-in via VX_FITQ_FUSED_GU_SWIGLU=1.
+    check(!resolve_fitq_fused_gu_swiglu_default(70), "A3: fused FITQ GU+SwiGLU defaults OFF on sm_70");
+    check(!resolve_fitq_fused_gu_swiglu_default(75), "A3: fused FITQ GU+SwiGLU defaults OFF on sm_75");
+    check(!resolve_fitq_fused_gu_swiglu_default(80), "A3: fused FITQ GU+SwiGLU defaults OFF on sm_80");
+    check(!resolve_fitq_fused_gu_swiglu_default(86), "A3: fused FITQ GU+SwiGLU defaults OFF on sm_86");
+    check(!resolve_fitq_fused_gu_swiglu_default(89), "A3: fused FITQ GU+SwiGLU defaults OFF on sm_89");
+    check(resolve_fitq_fused_gu_swiglu_default(90), "A3: fused FITQ GU+SwiGLU defaults ON on sm_90");
+    check(resolve_fitq_fused_gu_swiglu_default(120), "A3: fused FITQ GU+SwiGLU defaults ON on sm_120");
+    check(resolve_fitq_fused_gu_swiglu_default(86, "1"), "A3: VX_FITQ_FUSED_GU_SWIGLU=1 opts sm_86 in");
+    check(resolve_fitq_fused_gu_swiglu_default(86, nullptr, "1"), "A3: VX_FITQ_GU_QUANT=1 opts sm_86 in");
+    check(!resolve_fitq_fused_gu_swiglu_default(90, "0"), "A3: VX_FITQ_FUSED_GU_SWIGLU=0 forces OFF on sm_90");
+  }
+
+  // A4: Verify Ampere tc2_16816 carries Precision::Exact + kcheck_compat=false (min_cc=80) in Pass 1 on sm_86,
+  // stays invisible on sm_70, and stays excluded from Exact/Reproducible modes.
+  {
+    using namespace vx::kern;
+    Registry reg;
+    dense::register_dense_kernels_meta(reg);
+    dense::register_tc2_dispatch_meta(reg, nullptr, nullptr, /*tc2_16816_on=*/true);
+    CardKey sm86{};
+    sm86.cc_major = 8; sm86.cc_minor = 6; sm86.vram = 24ull << 30;
+    CardKey sm70{};
+    sm70.cc_major = 7; sm70.cc_minor = 0; sm70.vram = 16ull << 30;
+    Selection sel_def{};
+    sel_def.mode = Mode::Default;
+    Selection sel_exact{};
+    sel_exact.mode = Mode::Exact;
+    Selection sel_repro{};
+    sel_repro.mode = Mode::Reproducible;
+
+    bool found_sm86_pass1 = false;
+    bool found_sm70_16816 = false;
+    for (const Entry& e : reg.entries()) {
+      if (e.impl != dense::kTc2Impl || e.op != "gemv" || e.format != T_Q4_K || e.r_min != 3) continue;
+      if (e.card.matches(sm86) && e.allowed(sel_def, 4) && e.grade(4) == Precision::Exact && !e.kcheck_compat) {
+        found_sm86_pass1 = true;
+      }
+      if (e.card.matches(sm70)) found_sm70_16816 = true;
+      check(!e.allowed(sel_exact, 4) && !e.allowed(sel_repro, 4),
+            "A4: tc2_16816 remains excluded in Exact and Reproducible modes");
+    }
+    check(!found_sm70_16816, "A4: tc2_16816 Q4_K stays invisible on V100 sm_70");
+#if defined(CX_ARCH_PACK_AMPERE)
+    check(found_sm86_pass1, "A4: Ampere tc2_16816 has Precision::Exact + kcheck_compat=false in Default Pass 1 on sm_86");
+#else
+    check(!found_sm86_pass1, "A4: non-Ampere build keeps tc2_16816 kcheck_compat only");
+#endif
+  }
 }
 
 // =================================================================================================

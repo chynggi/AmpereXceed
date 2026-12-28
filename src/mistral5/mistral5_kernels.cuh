@@ -135,6 +135,7 @@ void launch_m5_gdp_commit_replay(float* S_live_pool, const float* ver_replay_poo
                                  int n_gdp_layers, int H_l, cudaStream_t s);
 
 // Native Ampere sm_80+ mma.m16n8k16.f32.f16 chunked parallel WY prefill for GDP (M=16, C=48, exact FP32 S).
+bool m5_gdp_wy_tc_supported();
 size_t m5_gdp_wy_workspace_floats(int T, int H_l);
 void launch_m5_gdp_prefill_wy(const float* qkv_conv, const float* z_in,
                               const float* a_in, const float* b_in,
@@ -157,7 +158,14 @@ void launch_m5_dsa_topk(const float* q_idx, const float* w_idx, const void* idx_
                         int R, int max_ctx, int n_kv_layers, int kv_l,
                         int idx_H, int idx_D, int topk, bool idx_is_f32,
                         float* scores_scratch, int32_t* idx_out, cudaStream_t s,
-                        bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0);
+                        bool det_mode = false, bool single_slot_prefill = false, int max_kv_len = 0,
+                        int score_stride = 0, size_t scores_floats = 0);  // 0: allocation unknown, single-block selection
+bool m5_dsa_select_split_enabled();  // VX_M5_DSA_SELECT_SPLIT, default on
+
+// Compact row stride (elements) of `scores_scratch` for this launch: max_kv_len rounded up to 64, or 0 when the launch
+// keeps the max_ctx stride (general kernel, graph path with max_kv_len == 0, or VX_M5_DSA_SPLIT=0).
+int m5_dsa_prefill_score_stride(int R, int max_ctx, int idx_H, int idx_D, bool idx_is_f32,
+                                bool det_mode, bool single_slot_prefill, int max_kv_len);
 
 void launch_m5_mqa_decode(const float* q_in, const void* kv_k_pool, const void* kv_v_pool,
                           const int32_t* slot_ids, const int32_t* pos_ids,
@@ -235,6 +243,8 @@ void launch_m5_moe_fitq_down(int ftype, int ng_max, int K, int M, bool exact_mod
                              const int* d_counts = nullptr, bool decode_fast = false);
 
 // Standard GGUF (Q8_0, BF16, F16, F32) grouped routed-expert kernels (no FWHT rotation).
+// ptrs_aligned4: the caller has checked that every expert address is 4-byte aligned, which the tensor-core kernel needs.
+bool m5_moe_tc_enabled();  // VX_M5_MOE_TC, default on
 void launch_m5_moe_q8_quant_act(const float* x, void* dst_q8, int n_rows_max, int K,
                                 bool apply_relu2, float clamp_c, cudaStream_t s,
                                 const int* d_counts = nullptr);
@@ -242,13 +252,15 @@ void launch_m5_moe_std_up(uint32_t w_type, int ng_max, int K, int M, bool exact_
                           const uint64_t* ptr_up, const int* starts, const int* cell_row,
                           const float* x_f32, const void* x_q8, float* h_out, cudaStream_t s,
                           const int* d_counts = nullptr,
-                          const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1, int n_cells_hint = 0);
+                          const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1, int n_cells_hint = 0,
+                          bool ptrs_aligned4 = false);
 void launch_m5_moe_std_down(uint32_t w_type, int ng_max, int K, int M, bool exact_mode, bool atomic_out,
                             const uint64_t* ptr_down, const int* starts,
                             const int* cell_row, const float* cell_w,
                             const float* h_f32, const void* h_q8, float* z_out, cudaStream_t s,
                             const int* d_counts = nullptr,
-                            const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1, int n_cells_hint = 0);
+                            const int* exp_ff_opt = nullptr, int h_stride = 0, int R_hint = 1, int n_cells_hint = 0,
+                            bool ptrs_aligned4 = false);
 
 void launch_m5_moe_reduce_cells(const float* cell_out, const int* cell_row, int n_cells,
                                 int R, int D_lat, float* z_out, cudaStream_t s,
