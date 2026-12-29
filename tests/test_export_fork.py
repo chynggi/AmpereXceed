@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-test for scripts/export_fork.py (verifies all 10 targets: 5 lean Dense + 5 MoE forks)."""
+"""Self-test for scripts/export_fork.py (verifies all 12 targets: 6 lean Dense + 6 MoE forks)."""
 import re
 import subprocess
 import sys
@@ -36,25 +36,26 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="cx_export_test_") as td:
         out_root = Path(td)
 
-        # 1. Export all 10 targets via --target all --dest-root
+        # 1. Export all 12 targets via --target all --dest-root
         subprocess.run(
             [sys.executable, str(exporter), "--target", "all", "--dest-root", str(out_root)],
             check=True,
         )
 
-        # Verify all 5 lean Dense targets
+        # Verify all 6 lean Dense targets
         dense_specs = [
             ("VoltaXceed-Dense", "VoltaXceedDense", "vxd", "VXD", "CX_ARCH_PACK_VOLTA=1"),
             ("TuringXceed-Dense", "TuringXceedDense", "txd", "TXD", "CX_ARCH_PACK_TURING=1"),
             ("AmpereXceed-Dense", "AmpereXceedDense", "axd", "AXD", "CX_ARCH_PACK_AMPERE=1"),
             ("AdaXceed-Dense", "AdaXceedDense", "adx", "ADX", "CX_ARCH_PACK_ADA=1"),
+            ("HopperXceed-Dense", "HopperXceedDense", "hxd", "HXD", "CX_ARCH_PACK_HOPPER=1"),
             ("BlackwellXceed-Dense", "BlackwellXceedDense", "bxd", "BXD", "CX_ARCH_PACK_BLACKWELL=1"),
         ]
         for repo_name, proj_name, bin_name, pfx, pack_def in dense_specs:
             dst = out_root / repo_name
             assert dst.is_dir(), f"Missing dense export dir: {dst}"
             cm_txt = (dst / "CMakeLists.txt").read_text(encoding="utf-8")
-            assert f"project({proj_name} VERSION 1.0.1" in cm_txt
+            assert f"project({proj_name} VERSION 1.1.0" in cm_txt
             assert f"add_executable({bin_name} " in cm_txt
             assert f"option({pfx}_CUDA " in cm_txt
             assert pack_def in cm_txt
@@ -107,18 +108,39 @@ def main() -> int:
         assert not (dst_adx / "tools" / "blackwell" / "convert_hf_mistral5_blackwell.py").exists()
         assert not (dst_adx / "tools" / "blackwell" / "convert_hf_qwen4exp_blackwell.py").exists()
 
+        dst_hxd = out_root / "HopperXceed-Dense"
+        assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_kernels.cu").is_file()
+        assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_wgmma.cuh").is_file()
+        assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_tma.cuh").is_file()
+        assert (dst_hxd / "src" / "arch" / "hopper" / "hopper_pdl.cuh").is_file()
+        assert (dst_hxd / "tests" / "hopper_policy_fixture.cpp").is_file()
+        assert 'set(HXD_CUDA_ARCH "90a-real")' in (dst_hxd / "CMakeLists.txt").read_text(encoding="utf-8")
+        assert "hxd" in (dst_hxd / "scripts" / "install.sh").read_text(encoding="utf-8")
+        assert '"hxd.exe"' in (dst_hxd / "scripts" / "install.ps1").read_text(encoding="utf-8")
+
         dst_bxd = out_root / "BlackwellXceed-Dense"
         ci_bxd = (dst_bxd / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        cm_bxd = (dst_bxd / "CMakeLists.txt").read_text(encoding="utf-8")
         assert "build-linux-arm64-sm121a" in ci_bxd
         assert "fitq_encoder vtq_encoder" in ci_bxd
         assert (dst_bxd / "tools" / "blackwell" / "convert_hf_dense_blackwell.py").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_datacenter_policy.h").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tma_reduce.cuh").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.cuh").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.h").is_file()
+        assert (dst_bxd / "src" / "arch" / "blackwell" / "bw_tcgen05_sm100.cu").is_file()
+        assert (dst_bxd / "tests" / "blackwell_wave4_policy_fixture.cpp").is_file()
+        assert "src/arch/blackwell/bw_tcgen05_sm100.cu" in cm_bxd
+        assert '100a-real' in cm_bxd and '103a-real' in cm_bxd
+        assert "blackwell-wave4-policy-fixture" in cm_bxd
 
-        # Verify all 5 MoE + Dense specialized targets
+        # Verify all 6 MoE + Dense specialized targets
         moe_specs = [
             ("VoltaXceed", "voltaxceed"),
             ("TuringXceed", "turingxceed"),
             ("AmpereXceed", "amperexceed"),
             ("AdaXceed", "adaxceed"),
+            ("HopperXceed", "hopperxceed"),
             ("BlackwellXceed", "blackwellxceed"),
         ]
         for brand_name, slug in moe_specs:
@@ -128,7 +150,7 @@ def main() -> int:
             assert (dst / "THIRD_PARTY_NOTICES.md").is_file()
             prof = (dst / "fork" / "profile.cmake").read_text(encoding="utf-8")
             assert f'CX_BRAND_NAME "{brand_name}"' in prof
-            assert 'CX_FORK_VERSION "1.0.1"' in prof
+            assert 'CX_FORK_VERSION "1.1.0"' in prof
             assert (dst / ".github" / "workflows" / "release.yml").is_file()
             ci_txt = (dst / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
             assert f"share/{slug}/" in ci_txt
@@ -141,7 +163,12 @@ def main() -> int:
             assert (dst / "assets" / "qwen4_popularity.txt").is_file()
 
         # Verify --sync-existing preserves all 4-language READMEs on both Dense and MoE repos
-        for slug, repo_name in (("turingxceed-dense", "TuringXceed-Dense"), ("turingxceed", "TuringXceed")):
+        for slug, repo_name in (
+            ("turingxceed-dense", "TuringXceed-Dense"),
+            ("turingxceed", "TuringXceed"),
+            ("hopperxceed-dense", "HopperXceed-Dense"),
+            ("hopperxceed", "HopperXceed"),
+        ):
             dst = out_root / repo_name
             sentinels = {}
             for md_name in ("README.md", "README.ko.md", "README.zh-CN.md", "README.ja.md"):
@@ -157,7 +184,7 @@ def main() -> int:
                     f"--sync-existing clobbered {repo_name}/{md_name}"
                 )
 
-    print("test_export_fork: ALL 10 TARGETS PASS")
+    print("test_export_fork: ALL 12 TARGETS PASS")
     return 0
 
 

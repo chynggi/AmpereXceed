@@ -25,6 +25,7 @@
 #include "kern/pf_idx.cuh"
 #include "kern/pf_ops.cuh"
 #include "offload/moe_stage.h"
+#include "plan/super_chunk_policy.h"
 #include "prefill/host_plan.h"
 #include "arch/arch_hooks.h"
 #if defined(CX_ARCH_PACK_BLACKWELL)
@@ -3106,8 +3107,10 @@ struct Prefiller::Impl {
         pf_tpep_ag_ffn(tpep_view, ag2_slot, ag2_seq, n_f, k_keep, mixed, chosen, wts, sg, eff_hilo(), cs);
         const bool sh_native = w_native_dense_ok(w.gate_sh) && w_native_dense_ok(w.up_sh);
         const bool sh_cublas = w_cublas_dense_ok(w.gate_sh) && w_cublas_dense_ok(w.up_sh);
+        const bool is_r128_gu = quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu);
+        const bool is_r128_dn = quant::fitq::is_fitq(static_cast<int>(w.t_down)) || ggml_is_vxq2(w.t_down) || ggml_is_atxq(w.t_down);
         const bool defer_sp_prep = !eff_hilo() && !pf_repro_or_exact() && (sh_native || sh_cublas) &&
-                                   quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down));
+                                   is_r128_gu && is_r128_dn;
         if (defer_sp_prep) {
           const size_t sh_w = std::max(static_cast<size_t>(w.gate_sh.nrows) * static_cast<size_t>(w.gate_sh.ncols),
                                        static_cast<size_t>(w.up_sh.nrows) * static_cast<size_t>(w.up_sh.ncols));
@@ -3121,8 +3124,10 @@ struct Prefiller::Impl {
                                    w_native_or_f32_ok(w.gate_sh) && w_native_or_f32_ok(w.up_sh);
         const bool ffn_in_cublas = w_cublas_or_f32_ok(w.router) && w_cublas_or_f32_ok(w.shg) &&
                                    w_cublas_or_f32_ok(w.gate_sh) && w_cublas_or_f32_ok(w.up_sh);
+        const bool is_r128_pair = (quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu)) &&
+                                  (quant::fitq::is_fitq(static_cast<int>(w.t_down)) || ggml_is_vxq2(w.t_down) || ggml_is_atxq(w.t_down));
         const bool defer_pa_prep = !eff_hilo() && !pf_repro_or_exact() && (ffn_in_native || ffn_in_cublas) &&
-                                   ((quant::fitq::is_fitq(static_cast<int>(w.t_gu)) && quant::fitq::is_fitq(static_cast<int>(w.t_down))) ||
+                                   (is_r128_pair ||
                                     (I.cfg.card.cc_major >= 12 &&
                                      quant::vtq::is_vtq(static_cast<int>(w.t_gu)) && quant::vtq::is_vtq(static_cast<int>(w.t_down))));
         if (defer_pa_prep) {
@@ -5566,6 +5571,35 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
             if (best_c >= cfg.chunk * 2) {
               cfg.chunk = best_c;
               cfg.sub = 512;
+            }
+          }
+        }
+        // SuperChunk-Auto: roofline-guided MoE prefill chunk scaling within verified workspace headroom.
+        // Amortizes weight reloads across ceil(M_ridge * E / K_top) tokens while strictly preserving ws_fn <= reserve_budget_b.
+        if (e.D.n_expert > 1 && e.D.n_used > 0) {
+          const char* sc_env = std::getenv("VX_SUPER_CHUNK_AUTO");
+          if (!(sc_env && sc_env[0] == '0')) {
+            int sm_cnt = 0;
+            (void)cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, e.cfg.device);
+            vx::plan::SuperChunkPlanInput sc_in{};
+            sc_in.cc_major = e.cfg.card.cc_major;
+            sc_in.cc_minor = e.cfg.card.cc_minor;
+            sc_in.sm_count = sm_cnt;
+            sc_in.vram_total_bytes = e.cfg.card.vram;
+            sc_in.hbm_gbs = e.cfg.card.hbm_gbs;
+            sc_in.weight_bpw = 4.5;
+            sc_in.n_experts = e.D.n_expert;
+            sc_in.top_k = e.D.n_used;
+            sc_in.min_chunk = std::min(1024, max_c);
+            sc_in.max_chunk = max_c;
+            sc_in.align = std::max(256, std::min(512, cfg.sub));
+            const int target_c = vx::plan::plan_moe_super_chunk(sc_in).chunk;
+            if (target_c > cfg.chunk) {
+              const int step = std::max(256, std::min(512, cfg.sub));
+              for (int try_c = ((cfg.chunk + step - 1) / step) * step; try_c <= target_c && try_c <= max_c; try_c += step) {
+                if (try_c > cfg.chunk && ws_fn(try_c, cfg.sub) <= reserve_budget_b) cfg.chunk = try_c;
+                else if (try_c > cfg.chunk) break;
+              }
             }
           }
         }

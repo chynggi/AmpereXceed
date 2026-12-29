@@ -30,6 +30,7 @@
 #include "core/error.h"
 #include "kern/fitq_kernels.cuh"
 #include "kern/vtq_kernels.cuh"
+#include "kern/xq_moe_common.cuh"
 #include "kern/gemv.cuh"
 
 namespace vx::kern::dense {
@@ -1506,6 +1507,7 @@ bool compiled_ampere_q8_r1_sm80();
 // true when (format, K) has a v2 kernel
 inline bool gemv2_supported(int type, int ncols) {
   if (ncols <= 0) return false;
+  if (xq_k::is_xq_blk128(type)) return ncols % 128 == 0;
   switch (type) {
     case T_F16: case T_BF16: case T_F32: return ncols % 8 == 0;
     case T_Q8_0: return ncols % 32 == 0 && (ncols / 32 * 34) % 4 == 0;  // rows start 4-aligned (the wide loads)

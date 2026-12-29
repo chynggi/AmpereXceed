@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include "quant/fitq.h"
@@ -155,6 +156,26 @@ inline SkinnyMoeFitqPlan plan_skinny_moe_fitq(int sm_count,
                                       fitq_gu_ok, fitq_dn_ok, default_or_lossless,
                                       strict_det, env_fused_on);
   return SkinnyMoeFitqPlan{vp.use_fused_gu_swiglu, vp.gu_sk, vp.dn_gy};
+}
+
+// Resolve Y-grid cap for Ampere FITQ down projection (A3):
+// Restrict skinny sp.dn_gy clamp strictly to single-row decode (rows <= 1) or multi-rank EP (ep_world >= 2, rows <= 16);
+// restore full (sms > 48 ? 128 : 64) Y-grid for single-GPU rows >= 2 (fixes RTX 3090 gy_dn=4 grid collapse).
+inline int resolve_fitq_ampere_dn_gy_cap(int sms, int rows, int ep_world, int sp_dn_gy) noexcept {
+  const bool use_skinny_clamp = (rows <= 1) || (ep_world >= 2 && rows <= 16);
+  if (use_skinny_clamp) return std::max(1, sp_dn_gy);
+  return (sms > 48) ? 128 : 64;
+}
+
+// Resolve whether FITQ small-M fused Gate+Up+SwiGLU+quant kernel (with per-(ec, b128) global atomicAdd)
+// is enabled (A3): defaults OFF on cc < 90 (Volta/Turing/Ampere/Ada) to keep the lock-free
+// fitq_hc3_gu_swiglu_ampere_kernel; opt-in via VX_FITQ_FUSED_GU_SWIGLU=1 (or VX_FITQ_GU_QUANT=1).
+inline bool resolve_fitq_fused_gu_swiglu_default(int cc,
+                                                 const char* env_fused = nullptr,
+                                                 const char* env_gu_quant = nullptr) noexcept {
+  if (env_fused && *env_fused) return std::atoi(env_fused) != 0;
+  if (env_gu_quant && *env_gu_quant) return std::atoi(env_gu_quant) != 0;
+  return cc >= 90;
 }
 
 // Host-side mirror of FitqAct128 (144 bytes == 4 * sizeof(block_q8_1)) for CPU reference parity testing.

@@ -236,7 +236,8 @@ Notice startup_notice(const NoticeInput& ni) {
     for (const auto& g : ni.probe->gpus) {
       if (!g.error.empty()) continue;
       est_hbm = std::max(est_hbm, plan::estimate_unprobed_hbm_gbs(
-                                      g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated));
+                                      g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated,
+                                      g.mem_bus_width_bits, g.mem_clock_khz));
     }
     if (est_hbm > 0.0) eff_plan_in.bw_hbm = est_hbm;
   }

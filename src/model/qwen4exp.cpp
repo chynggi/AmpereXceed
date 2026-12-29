@@ -2,12 +2,17 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
+#include <fstream>
 #include <limits>
 #include <regex>
 #include <set>
 
+#include <nlohmann/json.hpp>
+
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "fitq/fitq2_file.h"
 
 namespace vx::model {
 namespace {
@@ -95,6 +100,224 @@ std::string dense_group(const std::string& role, int layer) {
   return "other";
 }
 
+ModelBinding bind_qwen4exp_fitq2(const gguf::ModelFiles& mf) {
+  const auto* f2 = mf.fitq2();
+  if (!f2) fail("bind_qwen4exp_fitq2: model is not FITQ 2.0");
+  ModelBinding mb;
+  HParams& hp = mb.hp;
+  hp.arch = "qwen4exp";
+  hp.arch_kind = ArchKind::Qwen4Exp;
+
+  nlohmann::json root = nlohmann::json::object();
+  const std::filesystem::path cfg_path = f2->folder() / "config.json";
+  {
+    std::ifstream cf(cfg_path, std::ios::binary);
+    if (!cf) fail("qwen4exp fitq2: missing required config.json in '{}'", f2->folder().string());
+    try {
+      root = nlohmann::json::parse(cf);
+    } catch (const std::exception& e) {
+      fail("qwen4exp fitq2: failed to parse config.json: {}", e.what());
+    }
+  }
+  const nlohmann::json& tc = (root.contains("text_config") && root["text_config"].is_object())
+                                 ? root["text_config"]
+                                 : root;
+  auto jint = [&](const char* k, int dflt) -> int {
+    if (tc.contains(k) && tc[k].is_number_integer()) return tc[k].get<int>();
+    if (root.contains(k) && root[k].is_number_integer()) return root[k].get<int>();
+    return dflt;
+  };
+  auto jdbl = [&](const char* k, double dflt) -> double {
+    if (tc.contains(k) && tc[k].is_number()) return tc[k].get<double>();
+    if (root.contains(k) && root[k].is_number()) return root[k].get<double>();
+    return dflt;
+  };
+
+  hp.n_layer = jint("num_hidden_layers", 40);
+  hp.n_layer_nextn = jint("mtp_num_hidden_layers", 0);
+  hp.n_layer_all = hp.n_layer + hp.n_layer_nextn;
+  hp.n_moe_layer = hp.n_layer;
+  hp.n_dense_ffn_layer = 0;
+  hp.n_mixer_only_layer = 0;
+  hp.n_embd = jint("hidden_size", 2560);
+  hp.n_vocab = jint("vocab_size", 248320);
+  hp.ctx_train = jint("max_position_embeddings", 262144);
+  hp.n_head = jint("num_attention_heads", 24);
+  hp.n_head_kv = jint("num_key_value_heads", 2);
+  hp.key_length = jint("head_dim", 256);
+  hp.value_length = hp.key_length;
+  hp.n_expert = jint("num_experts", 256);
+  hp.n_expert_used = jint("num_experts_per_tok", 8);
+  hp.expert_ff = jint("moe_intermediate_size", 512);
+  hp.shared_ff = jint("shared_expert_intermediate_size", hp.expert_ff);
+  hp.ssm_conv_kernel = jint("linear_conv_kernel_dim", 4);
+  hp.ssm_state = jint("linear_key_head_dim", 128);
+  hp.ssm_group = jint("linear_num_key_heads", 16);
+  hp.ssm_dt_rank = jint("linear_num_value_heads", 48);
+  const int v_hd = jint("linear_value_head_dim", 128);
+  hp.ssm_inner = hp.ssm_dt_rank * v_hd;
+  hp.full_attention_interval = jint("full_attention_interval", 4);
+  hp.hc_count = jint("hc_count", 4);
+  hp.hc_low_rank = jint("hc_low_rank", jint("hyper_connection_low_rank", 128));
+  hp.indexer_heads = jint("index_n_heads", jint("indexer_n_heads", 4));
+  hp.indexer_key_length = jint("index_head_dim", jint("indexer_head_dim", 128));
+  hp.indexer_top_k = jint("index_topk", jint("token_budget", 2048));
+  hp.rms_eps = jdbl("rms_norm_eps", 1e-6);
+  hp.rope_base = jdbl("rope_theta", 1e7);
+  if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
+    const auto& rp = tc["rope_parameters"];
+    if (rp.contains("rope_theta") && rp["rope_theta"].is_number()) hp.rope_base = rp["rope_theta"].get<double>();
+    if (rp.contains("mrope_section") && rp["mrope_section"].is_array() && rp["mrope_section"].size() >= 3) {
+      hp.mrope_section = {rp["mrope_section"][0].get<int>(), rp["mrope_section"][1].get<int>(),
+                          rp["mrope_section"][2].get<int>()};
+    }
+  }
+  if (tc.contains("ple_layer_ids") && tc["ple_layer_ids"].is_array()) {
+    for (const auto& el : tc["ple_layer_ids"]) {
+      if (el.is_number_integer()) {
+        const int lid = el.get<int>() - 1;  // HF ple_layer_ids are 1-based -> 0-based
+        if (lid >= 0 && lid < hp.n_layer) hp.ple_layers.push_back(lid);
+      }
+    }
+  }
+  hp.ple_ngram = jint("ngram_size", hp.ple_layers.empty() ? 0 : 3);
+  hp.ple_heads_per_ngram = jint("heads_per_ngram", hp.ple_layers.empty() ? 0 : 8);
+  hp.ple_dim = jint("ple_dim", jint("ngram_embedding_dim", hp.ple_layers.empty() ? 0 : 160));
+  if (tc.contains("eos_token_id")) {
+    if (tc["eos_token_id"].is_number_integer()) hp.ple_eos_token_id = tc["eos_token_id"].get<int64_t>();
+    else if (tc["eos_token_id"].is_array() && !tc["eos_token_id"].empty() && tc["eos_token_id"][0].is_number_integer())
+      hp.ple_eos_token_id = tc["eos_token_id"][0].get<int64_t>();
+  }
+
+  // Layer kinds from layer_types or tensor inspection.
+  mb.kinds.assign(static_cast<size_t>(hp.n_layer), LayerKind::GDN);
+  mb.ffn_kinds.assign(static_cast<size_t>(hp.n_layer), FfnKind::MoE);
+  hp.compress_ratios.assign(static_cast<size_t>(hp.n_layer), 0);
+  const int default_cr = jint("indexer_compress_ratio", 4);
+  if (tc.contains("layer_types") && tc["layer_types"].is_array() &&
+      static_cast<int>(tc["layer_types"].size()) >= hp.n_layer) {
+    for (int l = 0; l < hp.n_layer; ++l) {
+      const std::string lt = tc["layer_types"][static_cast<size_t>(l)].get<std::string>();
+      const bool is_qsa = (lt == "indexed_attention" || lt == "full_attention" ||
+                           lt == "qwen_sparse_attention" || lt == "deepseek_sparse_attention");
+      mb.kinds[static_cast<size_t>(l)] = is_qsa ? LayerKind::QSA : LayerKind::GDN;
+      hp.compress_ratios[static_cast<size_t>(l)] = is_qsa ? default_cr : 0;
+    }
+  } else {
+    for (int l = 0; l < hp.n_layer; ++l) {
+      const bool is_qsa = (hp.full_attention_interval > 0) && (((l + 1) % hp.full_attention_interval) == 0);
+      mb.kinds[static_cast<size_t>(l)] = is_qsa ? LayerKind::QSA : LayerKind::GDN;
+      hp.compress_ratios[static_cast<size_t>(l)] = is_qsa ? default_cr : 0;
+    }
+  }
+
+  // Infer hc_low_rank / ple_dim from actual FITQ 2.0 tensors if present.
+  for (const auto& rec : f2->records()) {
+    if (rec.name.find("attn_hyper_connection.input_mix_weight_down") != std::string::npos && rec.shape.size() >= 2) {
+      hp.hc_low_rank = static_cast<int>(rec.shape[0]);
+    }
+    if (rec.name.find("ple.ple_embedding.ngram_embedding.shard_0") != std::string::npos && rec.shape.size() >= 2) {
+      hp.ple_dim = static_cast<int>(rec.shape[1]);
+    }
+    if (rec.name.find("self_attn.q_proj") != std::string::npos && rec.layer >= 0 && rec.layer < hp.n_layer) {
+      mb.kinds[static_cast<size_t>(rec.layer)] = LayerKind::QSA;
+      if (hp.compress_ratios[static_cast<size_t>(rec.layer)] == 0) {
+        hp.compress_ratios[static_cast<size_t>(rec.layer)] = default_cr;
+      }
+    }
+  }
+
+  ByteSummary& b = mb.bytes;
+  b.routed_expert_per_layer.assign(static_cast<size_t>(hp.n_layer), 0);
+
+  static const std::regex re_layer(R"((?:model\.language_model\.)?layers\.(\d+)\.(.+))");
+  for (const auto* ti : mf.tensors()) {
+    const auto* rec = f2->find(ti->name);
+    if (!rec) continue;
+    BoundTensor bt;
+    bt.info = ti;
+    bt.layer = rec->layer;
+    const std::string& nm = rec->name;
+    std::smatch m;
+    if (rec->kind == fitq2::StorageKind::Signs) {
+      bt.role = nm;
+      bt.category = Category::Dense;
+    } else if (nm.rfind("mtp.", 0) == 0 || nm.rfind("language_model.mtp.", 0) == 0) {
+      mb.has_mtp = true;
+      mb.has_embedded_mtp = true;
+      bt.role = nm;
+      bt.category = Category::Mtp;
+    } else if (nm.rfind("model.visual.", 0) == 0 || nm.rfind("vision_tower.", 0) == 0) {
+      bt.role = nm;
+      bt.category = Category::Ignored;
+    } else if (nm.find(".ple_embedding.ngram_embedding.shard_") != std::string::npos) {
+      bt.role = "per_layer_token_embd";
+      bt.category = Category::PleTable;
+    } else if (nm == "model.language_model.embed_tokens.weight" || nm == "embed_tokens.weight") {
+      bt.role = "token_embd";
+      bt.category = Category::TokenEmbd;
+    } else if (std::regex_match(nm, m, re_layer)) {
+      bt.layer = std::stoi(m[1].str());
+      const std::string sub = m[2].str();
+      bt.role = sub;
+      if (sub.rfind("mlp.experts.", 0) == 0) {
+        bt.category = Category::RoutedExpert;
+      } else {
+        bt.category = Category::Dense;
+      }
+    } else {
+      bt.role = nm;
+      bt.category = Category::Dense;
+    }
+
+    const uint64_t n = ti->nbytes;
+    b.total += n;
+    switch (bt.category) {
+      case Category::RoutedExpert: {
+        b.routed_expert += n;
+        if (bt.layer >= 0 && bt.layer < hp.n_layer) b.routed_expert_per_layer[static_cast<size_t>(bt.layer)] += n;
+        std::string rtag = "other";
+        if (nm.find(".gate_up") != std::string::npos) rtag = "gate_up";
+        else if (nm.find(".gate_proj") != std::string::npos) rtag = "gate";
+        else if (nm.find(".up_proj") != std::string::npos) rtag = "up";
+        else if (nm.find(".down") != std::string::npos) rtag = "down";
+        std::string tname = (rec->kind == fitq2::StorageKind::Packed)
+                                ? std::string(fitq2::fitq2_code_name(rec->code))
+                                : std::string(fitq2::storage_kind_name(rec->kind));
+        b.routed_by_role_type[rtag][tname] += n;
+        break;
+      }
+      case Category::PleTable: b.ple_table += n; break;
+      case Category::TokenEmbd: b.token_embd += n; break;
+      case Category::Mtp: b.mtp += n; break;
+      case Category::Ignored: break;
+      default: {
+        b.dense += n;
+        std::string grp = "other";
+        if (nm == "lm_head.weight" || nm.find("hyper_connection_mixer") != std::string::npos) grp = "output";
+        else if (nm.find("shared_expert") != std::string::npos) grp = "shared_expert";
+        else if (nm.find("mlp.gate.") != std::string::npos) grp = "router";
+        else if (nm.find("hyper_connection") != std::string::npos) grp = "hc";
+        else if (nm.find("indexer") != std::string::npos) grp = "indexer";
+        else if (nm.find("ple.") != std::string::npos) grp = "ple_proj";
+        else if (nm.find("linear_attn") != std::string::npos) grp = "gdn";
+        else if (nm.find("self_attn") != std::string::npos) grp = "attention";
+        b.dense_by_group[grp] += n;
+        break;
+      }
+    }
+    mb.tensors.push_back(std::move(bt));
+  }
+
+  if (hp.n_expert > 0 && hp.n_layer > 0) {
+    b.expert_bytes_avg = static_cast<double>(b.routed_expert) / (static_cast<double>(hp.n_expert) * hp.n_layer);
+    const auto [mn, mx] = std::minmax_element(b.routed_expert_per_layer.begin(), b.routed_expert_per_layer.end());
+    b.expert_bytes_min = *mn / static_cast<uint64_t>(hp.n_expert);
+    b.expert_bytes_max = *mx / static_cast<uint64_t>(hp.n_expert);
+  }
+  return mb;
+}
+
 }  // namespace
 
 const char* layer_kind_name(LayerKind k) { return k == LayerKind::GDN ? "GDN" : "QSA"; }
@@ -138,6 +361,7 @@ const char* category_name(Category c) {
 }
 
 ModelBinding bind_qwen4exp(const gguf::ModelFiles& mf) {
+  if (mf.is_fitq2()) return bind_qwen4exp_fitq2(mf);
   ModelBinding mb;
   HParams& hp = mb.hp;
   const auto* arch = mf.kv("general.architecture");

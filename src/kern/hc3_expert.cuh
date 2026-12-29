@@ -7,10 +7,12 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "core/ggml_types.h"
 #include "exec/window.h"
 #include "kern/dense_expert.cuh"
 #include "kern/expert_lane_layout.h"
 #include "kern/ops.cuh"
+#include "quant/fitq.h"
 
 namespace vx::kern::hc3 {
 
@@ -70,6 +72,11 @@ bool q8_on();
 bool iq4_q4k_on(int rows = 2);
 bool nvfp4_on(int rows = 2);
 bool serves(int gu_type, const Dims& d, int cells, int layer = -1);
+inline bool needs_r128_act(int type) {
+  return type >= 0 && (vx::quant::fitq::is_fitq(type) ||
+                       ggml_is_vxq2(static_cast<uint32_t>(type)) ||
+                       ggml_is_atxq(static_cast<uint32_t>(type)));
+}
 int fused_rp_gum(int gu_type, int down_type, const Dims& d, int cells, int layer, bool all_vram);
 bool can_inline_shg(const uint8_t* shg_w, int shg_type, int H);
 

@@ -36,7 +36,7 @@ void expect(bool cond, const char* msg) {
 void test_execution_tiers() {
   using vx::arch::ExecutionTier;
   using vx::arch::ModelFamily;
-  const int ccs[] = {70, 75, 80, 86, 89, 100, 120, 121};
+  const int ccs[] = {70, 75, 80, 86, 89, 90, 100, 120, 121};
   for (int cc : ccs) {
     const auto st = vx::arch::query_model_support(ModelFamily::HyV4Flash, cc / 10, cc % 10);
     expect(st.tier != ExecutionTier::Unsupported, "HyV4Flash must be supported on sm_70..sm_121");
@@ -45,6 +45,7 @@ void test_execution_tiers() {
         (cc == 70 && vx::arch::is_pack_compiled("volta")) ||
         ((cc == 80 || cc == 86) && vx::arch::is_pack_compiled("ampere")) ||
         (cc == 89 && vx::arch::is_pack_compiled("ada")) ||
+        (cc == 90 && vx::arch::is_pack_compiled("hopper")) ||
         ((cc == 100 || cc == 120 || cc == 121) && vx::arch::is_pack_compiled("blackwell"));
     if (expect_native) {
       expect(st.tier == ExecutionTier::NativeSpecialized,

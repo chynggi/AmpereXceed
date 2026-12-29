@@ -5,6 +5,7 @@
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "kern/dense_expert.cuh"
+#include "kern/dense_gemv.cuh"
 
 namespace vx::gpu {
 void s1_gemv_init_device_tables() { copy_deq_device_tables_tu(); }
@@ -37,6 +38,9 @@ void gemv_t(int lpr, const GemvArgs& a, int blocks, cudaStream_t s) {
 }  // namespace
 
 bool gemv_supported(int type) {
+  if (type >= 0 && (vx::ggml_is_vxq2(static_cast<uint32_t>(type)) || vx::ggml_is_atxq(static_cast<uint32_t>(type)))) {
+    return true;
+  }
   switch (type) {
 #define X(T) case T:
     VX_FORMATS(X)
@@ -50,6 +54,28 @@ bool gemv_supported(int type) {
 void launch_gemv(int type, const GemvArgs& a, cudaStream_t s) {
   if (a.total_rows <= 0 || a.ncols <= 0 || !a.seg[0].w)
     fail("gemv: empty matrix ({} rows x {} cols)", a.total_rows, a.ncols);
+  if (type >= 0 && (vx::ggml_is_vxq2(static_cast<uint32_t>(type)) || vx::ggml_is_atxq(static_cast<uint32_t>(type)))) {
+    if ((a.ncols % 128) != 0)
+      fail("gemv: XQ format {} requires ncols % 128 == 0 (got {})", ggml_type_name(static_cast<uint32_t>(type)), a.ncols);
+    if (a.rows <= 8) {
+      dense::launch_gemv2(type, a, a.rows, s);
+      VX_CK(cudaGetLastError());
+      return;
+    }
+    for (int r0 = 0; r0 < a.rows; r0 += 8) {
+      const int chunk = (a.rows - r0 < 8) ? (a.rows - r0) : 8;
+      GemvArgs sub = a;
+      sub.hdr = nullptr;
+      sub.rows = chunk;
+      sub.x = a.x + static_cast<int64_t>(r0) * a.ldx;
+      for (int si = 0; si < a.nseg; ++si) {
+        sub.seg[si].y = a.seg[si].y + static_cast<int64_t>(r0) * a.seg[si].ldy;
+      }
+      dense::launch_gemv2(type, sub, chunk, s);
+    }
+    VX_CK(cudaGetLastError());
+    return;
+  }
   const int lpr = gemv_lpr(a.ncols);
   const int rows_per_block = 4 * (32 / lpr);
   const int blocks = (a.total_rows + rows_per_block - 1) / rows_per_block;
@@ -74,6 +100,11 @@ void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64
                            const vx::kern::lane::CanonBuf* canon) {
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type))
     return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon);
+  if (type >= 0 && (vx::ggml_is_vxq2(static_cast<uint32_t>(type)) || vx::ggml_is_atxq(static_cast<uint32_t>(type)))) {
+    dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon);
+    VX_CK(cudaGetLastError());
+    return;
+  }
   if (vx::kern::lane::is_lane(type)) {
     cell_ptr = vx::kern::lane::canon_cells(type, cell_ptr, cells, slab, s, canon);
     type = vx::kern::lane::base(type);
@@ -96,6 +127,11 @@ void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64
 
 void launch_expert_down(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab,
                         int64_t down_row, const float* h, const Dims& d, float* out, int cells, cudaStream_t s) {
+  if (type >= 0 && (vx::ggml_is_vxq2(static_cast<uint32_t>(type)) || vx::ggml_is_atxq(static_cast<uint32_t>(type)))) {
+    dense::launch_expert_down2(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s);
+    VX_CK(cudaGetLastError());
+    return;
+  }
   if (d.ff / 32 % 4) {
     launch_expert_down_rt(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s);
     VX_CK(cudaGetLastError());

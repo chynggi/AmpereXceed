@@ -1,6 +1,6 @@
 # Third-party notices
 
-AmpereXceed is MIT-licensed (see `LICENSE`). It includes or adapts the following third-party material.
+CUDAXceed is MIT-licensed (see `LICENSE`). It includes or adapts the following third-party material.
 
 ## ggml & llama.cpp
 
@@ -71,6 +71,12 @@ Each adapted piece is marked at its definition with its Strata source file and f
 - **Pinned Memory & Tokenizer** (`commit 8183c6b6`):
   - `src/tier/pinned.cpp`: `should_use_madv_hugepage` adapted from `src/core/pinned.cu`.
   - `src/serve/tokenizer.h` & `src/serve/tokenizer.cpp`: BPE merge order, byte-level mapping, and special-token matching adapted from `tools/strata_tokenizer.py`.
+- **Batched DMA, Exchange Pointer Rotation & Disjoint Peer Cache** (https://github.com/Niko1221/Strata, MIT License):
+  - `src/offload/memcpy_batch.h` & `src/offload/moe_stage_host.cuh` / `src/offload/moe_stage_numa.cuh`: CUDA 13.0+ `cudaMemcpyBatchAsync` + `PreferOverlapWithCompute` batched H2D/D2H pattern (`BATCHED_DMA.md`).
+  - `src/offload/exchange_rotation.h` & `src/tier/expert_tier.{h,cpp}`: O(1) pinned-staging-buffer <-> RAM-slot pointer rotation eliminating host `memcpy` on exclusive writeback (`EXCHANGE_ROTATION.md`).
+  - `src/offload/disjoint_peer_cache.h` & `src/offload/moe_stage_window.cuh`: Multi-GPU peer VRAM residency deduplication before background promotion (`DISJOINT_EXPERT_CACHE.md`).
+- **Hopper Programmatic Dependent Launch Pattern** (`src/arch/hopper/hopper_pdl.cuh`):
+  - Clean-room `griddepcontrol` / `cudaLaunchAttributeProgrammaticStreamSerialization` / `CX_PDL_RESTRICT` pattern inspired by Strata's MIT `pdl.hpp` design (no verbatim source copied).
 
 They are used under the MIT License:
 
@@ -187,15 +193,52 @@ SOFTWARE.
 Deployment safety and serving admission ideas are adapted from BASALT under the MIT License:
 
 - **Upstream**: https://github.com/jesdga95/basalt (commit `588a4776ed4816aad7f825b754065e045c033b0f`).
-- **Files**: `src/serve/sched.cpp`, `src/serve/openai.cpp`, `src/serve/cli.cpp`, `src/spec/sampler.cpp`.
-- **Adapted Controls**:
+- **Files**: `src/serve/sched.cpp`, `src/serve/openai.cpp`, `src/serve/cli.cpp`, `src/spec/sampler.cpp`, `src/offload/memcpy_batch.h`, `cmake/check_kernel_stack.cmake`, `src/spec/head_proxy.cuh`, `src/offload/cpu_lane.h`, `src/arch/hopper/hopper_tma.cuh`.
+- **Adapted Controls & Patterns**:
   - Queue & memory guards: `--max-queue`, `--queue-timeout-s`, `--ram-guard-gb`.
   - Decoding & grammar guards: `--max-think-tokens` / `reasoning_budget_tokens`, `--repeat-stop`, and optional `VX_STRICT_GRAMMAR_MASK=0` fallback.
+  - Batched DMA wrapper & Windows registered-host device-alias resolution (`memcpy_batch.hpp` pattern in `src/offload/memcpy_batch.h`).
+  - Build-time `cuobjdump -res-usage` kernel stack-frame ratchet gate (`check_kernel_stack.cmake` pattern in `cmake/check_kernel_stack.cmake`).
+  - 2-bit unshrunk draft LM-head proxy screening with exact FP16 top-K rescore (`head_proxy.cuh` pattern in `src/spec/head_proxy.cuh`).
+  - Multi-CCD L3-group expert slice interleaving (`ef33fb9`/`7e561fd` pattern in `src/offload/cpu_lane.h` & `src/offload/cpu_lane.cpp`).
+  - Dynamic CUDA driver entry-point lookup (`cudaGetDriverEntryPointByVersion`) pattern in `src/arch/hopper/hopper_tma.cuh` (clean-room zero-`libcuda.so` TMA tensor map encoding).
 
 ```text
 MIT License
 
 Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Amperite
+
+Zero-calibration router-bias / router-norm VRAM expert seeding ideas (clean-room C++20 implementation; no verbatim code copied) are inspired by Amperite under the MIT License:
+
+- **Upstream**: https://github.com/Artiik373/amperite (commit `270830d`, MIT License).
+- **Files**: `src/offload/router_seed.h`, `src/offload/moe_stage_host.cuh`, `src/offload/engine_track.cuh`, `src/gemma4/gemma4_engine.cu`.
+- **Pattern**: Seeding initial VRAM expert residency from router bias or router weight row L2 norms when no calibration popularity file exists.
+
+```text
+MIT License
+
+Copyright (c) 2026 Artiik373 and the Amperite contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -328,8 +371,11 @@ from version 2.0.0 onward.
 - **TurboQuant 1-bit QJL KV Residual Correction** (`src/kern/kv_q4.cuh`):
   - Clean-room CUDA implementation of 1-bit Quantized Johnson-Lindenstrauss (QJL) KV residual correction.
   - Reference: Amir Zandieh et al., *"TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate"*, ICLR 2026.
-- **Hy4.1-flash & TuringQ (TQ4) Clean-Room Engines** (`src/hy4/*`, `src/model/hy4.cpp`, `src/arch/turing/*`, `tools/turing/verify_turingq_imma4.py`):
+- **Hy4.1-flash, TuringQ (TQ4) & Hopper (`sm_90a`) Clean-Room Engines** (`src/hy4/*`, `src/model/hy4.cpp`, `src/arch/turing/*`, `src/arch/hopper/*`, `tools/turing/verify_turingq_imma4.py`):
   - Clean-room C++20/CUDA/Python implementations authored for CUDAXceed under the MIT License (zero third-party copyleft or restricted-license source code).
+- **FITQ 2.0 Format & Codec Specification** (`src/fitq/fitq2_codec.h`, `src/fitq/fitq2_file.h`, `src/fitq/fitq2_file.cpp`, `tests/fitq2_conformance_fixture.cpp`):
+  - Clean-room C++20 implementation conforming to the FITQ 2.0 specification (`FORMAT.md`, 15-code `fq0p5`..`fq6` trellis ladder, Block-128 dynamic `A8`, and Container v2 sharded safetensors format) by Morrowmake.
+  - Upstream: https://github.com/Morrowmake/fitq (Copyright 2026 Morrowmake; code and reference decoder under the Apache License, Version 2.0; format specification under CC BY 4.0).
 
 ### Apache License, Version 2.0
 

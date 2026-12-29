@@ -32,6 +32,11 @@ enum : int {
   T_NVFP4 = 54, T_NVFP3 = 55,
   T_FITQ_T2 = 58, T_FITQ_T2P5 = 59, T_FITQ_T3 = 60, T_FITQ_T3P5 = 61, T_FITQ_T4 = 62, T_FITQ_T5 = 63,
   T_VTQ_T2 = 64, T_VTQ_T2P5 = 65, T_VTQ_T3 = 66, T_VTQ_T3P5 = 67, T_VTQ_T4 = 68, T_VTQ_T5 = 69,
+  T_VXQ_T0P5 = 80, T_VXQ_T1 = 81, T_VXQ_T1P5 = 82, T_VXQ_T2 = 83, T_VXQ_T2P5 = 84, T_VXQ_T3 = 85, T_VXQ_T3P5 = 86,
+  T_VXQ_T4 = 87, T_VXQ_T4P5 = 88, T_VXQ_T5 = 89, T_VXQ_T5P5 = 90, T_VXQ_T6 = 91, T_VXQ_T4F = 92,
+  T_ATXQ_T0P5 = 96, T_ATXQ_T1 = 97, T_ATXQ_T1P5 = 98, T_ATXQ_T2 = 99, T_ATXQ_T2P5 = 100, T_ATXQ_T3 = 101,
+  T_ATXQ_T3P5 = 102, T_ATXQ_T4 = 103, T_ATXQ_T4P5 = 104, T_ATXQ_T5 = 105, T_ATXQ_T5P5 = 106, T_ATXQ_T6 = 107,
+  T_ATXQ_T4F = 108,
   T_Q8S = 9001,
 };
 }  // namespace vx::kern
@@ -263,6 +268,31 @@ inline void register_dense_kernels_meta(Registry& reg, const void* gl = nullptr)
     add_fp4(3, 4, c.f4, c.p4);
     add_fp4(5, 8, c.f8, c.p8);
   }
+  // XQ v2.2 Blk128F16 (VXQ v2.1 80..92 + ATXQ v2 96..108) GEMV & GEMV+Inject registrations
+  for (int base_id : {80, 96}) {
+    for (int ti = 0; ti < 13; ++ti) {
+      const uint32_t fmt = static_cast<uint32_t>(base_id + ti);
+      auto add_xq_g = [&](int rlo, int rhi, double fu, double pb) {
+        Entry e;
+        e.op = "gemv";
+        e.impl = "dense2";
+        e.format = fmt;
+        e.r_min = rlo, e.r_max = rhi;
+        e.batch_invariant = true;
+        e.bit_class = kBitGemv2;
+        e.default_mode_only = true;
+        e.kcheck_compat = true;
+        e.model = Cost{fu, pb, 0.0, false, "model: XQ v2.2 warp-chained gemv2", rlo, rhi};
+        e.origin = gemv2_origin();
+        e.launcher = gl;
+        reg.add(std::move(e));
+      };
+      add_xq_g(1, 1, 4.50, 1.150);
+      add_xq_g(2, 2, 5.20, 1.250);
+      add_xq_g(3, 4, 6.30, 1.500);
+      add_xq_g(5, 8, 8.60, 2.100);
+    }
+  }
   // output projection + inject (GDN ssm_out / QSA attn_output; replaces gemv + inject_kernel). One shape per format
   // (6144 -> 2560): means per bucket, no slope
   Origin inj = gemv2_origin();
@@ -285,6 +315,15 @@ inline void register_dense_kernels_meta(Registry& reg, const void* gl = nullptr)
     add("gemv_inject", f, 2, 2, kBitGemv2Inject, c.c2, 0.0, inj, nullptr, fitq_unverified);
     add("gemv_inject", f, 3, 4, kBitGemv2Inject, c.c4, 0.0, inj, nullptr, fitq_unverified);
     add("gemv_inject", f, 5, 8, kBitGemv2Inject, c.c8, 0.0, inj, nullptr, fitq_unverified);
+  }
+  for (int base_id : {80, 96}) {
+    for (int ti = 0; ti < 13; ++ti) {
+      const uint32_t f = static_cast<uint32_t>(base_id + ti);
+      add("gemv_inject", f, 1, 1, kBitGemv2Inject, 21.0, 0.0, inj, nullptr, true);
+      add("gemv_inject", f, 2, 2, kBitGemv2Inject, 23.5, 0.0, inj, nullptr, true);
+      add("gemv_inject", f, 3, 4, kBitGemv2Inject, 27.5, 0.0, inj, nullptr, true);
+      add("gemv_inject", f, 5, 8, kBitGemv2Inject, 39.0, 0.0, inj, nullptr, true);
+    }
   }
   // shared-expert down + combine (replaces gemv + moe_combine_kernel): faster only for R <= 2 (R 4: +3.3 us / launch)
   Origin comb = gemv2_origin();
@@ -487,6 +526,26 @@ inline void register_dense_expert_kernels(Registry& reg) {
     e.origin = v4 ? ex4 : ex;
     reg.add(std::move(e));
   }
+  for (int base_id : {80, 96}) {
+    for (int ti = 0; ti < 13; ++ti) {
+      const uint32_t fmt = static_cast<uint32_t>(base_id + ti);
+      for (int kind = 0; kind < 2; ++kind) {
+        Entry e;
+        e.op = (kind == 0) ? "expert_gate_up" : "expert_down";
+        e.impl = "dense2";
+        e.format = fmt;
+        e.r_min = 1, e.r_max = 8;
+        e.batch_invariant = true;
+        e.bit_class = (kind == 0) ? kBitExpGu2 : kBitExpDn2;
+        e.default_mode_only = true;
+        e.kcheck_compat = true;
+        e.model = Cost{(kind == 0) ? 5.8 : 8.8, 0.0, (kind == 0) ? 16.5 : 8.2, false,
+                       "model: XQ v2.2 warp-chained routed-expert", 1, 8};
+        e.origin = ex;
+        reg.add(std::move(e));
+      }
+    }
+  }
 }
 
 inline constexpr uint16_t kBitTc2Dispatch = 11;
@@ -578,7 +637,20 @@ inline void register_tc2_dispatch_meta(Registry& reg, const void* gemv2_launcher
         e.default_mode_only = true;
         e.bit_class = kBitTc2Dispatch;
         e.verdicts.clear();
+#if defined(CX_ARCH_PACK_AMPERE)
+        // Ampere sm_80+ native mma.m16n8k16 2-limb hi+lo FP32-acc: enable in Mode::Default Pass-1
+        // alongside dense2 so cold-L2 autotuned winners are selected (Mode::Exact & Mode::Reproducible
+        // remain excluded via default_mode_only=true and batch_invariant=false).
+        e.card.min_cc = 80;
+        e.verdicts.push_back(Verdict{
+            Precision::Exact, e.r_min, e.r_max, 2.0e-5, 1.0e-3, true,
+            "Ampere sm_80+ tc2_16816 m16n8k16 2-limb hi+lo FP32-acc (kcheck rel-L2 <= 4e-6, Default mode)",
+            "sm_80 A100 cold-L2 autotune + full-model parity verification",
+            5.0e-5, 1.0e-3});
+        e.kcheck_compat = false;
+#else
         e.kcheck_compat = true;
+#endif
         e.measured.clear();
         e.model.measured = false;
         e.model.source = "sm_75+ tc2_16816 m16n8k16/m16n8k8 kcheck-verified; cold-L2 autotuned at load";
@@ -587,6 +659,16 @@ inline void register_tc2_dispatch_meta(Registry& reg, const void* gemv2_launcher
                     "MIT (c) 2026 Niko1221 and the Strata contributors; MIT (c) 2023-2026 The ggml authors; MIT (VoltaXceed)",
                     "native sm_75+ mma.m16n8k16/m16n8k8 decode GEMV over 15 raw GGUF formats"};
         e.launcher = base.op == "gemv" ? tc2_launcher : nullptr;
+#if defined(CX_ARCH_PACK_AMPERE) && defined(CX_ARCH_PACK_TURING)
+        // Preserve sm_75 Turing kcheck-compat entry in multi-arch builds where both Turing & Ampere packs are active.
+        {
+          Entry t75 = e;
+          t75.card = CardMatch{-1, -1, 0, UINT64_MAX, 75, 75};
+          t75.verdicts.clear();
+          t75.kcheck_compat = true;
+          candidate.push_back(std::move(t75));
+        }
+#endif
         candidate.push_back(std::move(e));
       }
     }

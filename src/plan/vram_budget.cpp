@@ -12,6 +12,7 @@
 
 #include "core/ggml_types.h"
 #include "fitq/fitq_file.h"
+#include "fitq/fitq2_file.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
@@ -468,10 +469,11 @@ bool resolve_mistral5_mtp_active(const gguf::ModelFiles& mf,
     cand = mf.shards().front().path.parent_path() / platform::utf8_path(mb.hp.mtp_file);
     return probe_mtp_gguf(cand);
   }
-  if (mf.is_fitq() && mf.fitq()) {
+  if ((mf.is_fitq() && mf.fitq()) || (mf.is_fitq2() && mf.fitq2())) {
+    const std::filesystem::path folder = mf.is_fitq2() ? mf.fitq2()->folder() : mf.fitq()->folder();
     std::vector<std::filesystem::path> cands;
     std::error_code ec;
-    for (const auto& ent : std::filesystem::directory_iterator(mf.fitq()->folder(), ec)) {
+    for (const auto& ent : std::filesystem::directory_iterator(folder, ec)) {
       if (ec) break;
       if (!ent.is_regular_file(ec) || ec) continue;
       const auto p = ent.path();

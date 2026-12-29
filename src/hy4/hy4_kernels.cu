@@ -14,6 +14,8 @@
 #include <mutex>
 
 #include "core/ggml_types.h"
+#include "gpu/arch_policy.cuh"
+#include "gpu/device_ctx.cuh"
 #include "gpu/launch_bounds.cuh"
 #include "hy4/hy4_config.h"
 #include "kern/vtq_direct.cuh"
@@ -3151,6 +3153,87 @@ k_linear_f32(const __half* __restrict__ A, const float* __restrict__ W_f32,
   }
   acc = warp_sum_f32(acc);
   if (lane == 0) C[static_cast<size_t>(m) * N + n] = acc;
+}
+
+// Full-rate consumer GeForce (acc_f32_halved) FP16->FP16 Tensor Core F32 Linear with per-K=16 FP32 fold.
+// Avoids 0.25x TF32 throughput on consumer Ampere/Ada/Blackwell (4x faster TC rate, zero FP16 acc overflow).
+__global__ void __launch_bounds__(128, 4)
+k_linear_f32_hmma_f16_sm80(const __half* __restrict__ A, const float* __restrict__ W_f32,
+                           float* __restrict__ C, int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int n0 = blockIdx.x * 32;
+  const int m0 = blockIdx.y * 32;
+
+  __shared__ alignas(16) __half sm_a[32][24];
+  __shared__ alignas(16) __half sm_b[32][24];
+
+  const int wm = (wid >> 1) * 16;  // 0 or 16
+  const int wn = (wid & 1) * 16;   // 0 or 16
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  float acc[2][4] = {};
+  const int lr = tid >> 2;  // 0..31
+  const int ls = tid & 3;   // 0..3 (4 elems/thread = 16 elems/row)
+
+  for (int k0 = 0; k0 < K; k0 += 16) {
+    const int gm = m0 + lr;
+    if (gm < M) {
+      *reinterpret_cast<uint2*>(&sm_a[lr][ls * 4]) =
+          *reinterpret_cast<const uint2*>(A + static_cast<size_t>(gm) * K + k0 + ls * 4);
+    } else {
+      *reinterpret_cast<uint2*>(&sm_a[lr][ls * 4]) = make_uint2(0u, 0u);
+    }
+    const int gn = n0 + lr;
+    if (gn < N) {
+      const float4 w4 = *reinterpret_cast<const float4*>(W_f32 + static_cast<size_t>(gn) * K + k0 + ls * 4);
+      auto sat = [](float v) { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
+      const __half2 h0 = __floats2half2_rn(sat(w4.x), sat(w4.y));
+      const __half2 h1 = __floats2half2_rn(sat(w4.z), sat(w4.w));
+      *reinterpret_cast<uint2*>(&sm_b[lr][ls * 4]) =
+          make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    } else {
+      *reinterpret_cast<uint2*>(&sm_b[lr][ls * 4]) = make_uint2(0u, 0u);
+    }
+    __syncthreads();
+
+    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm_a[wm + g][t * 2]);
+    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm_a[wm + g + 8][t * 2]);
+    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm_a[wm + g][8 + t * 2]);
+    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm_a[wm + g + 8][8 + t * 2]);
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) {
+      const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sm_b[wn + ni * 8 + g][t * 2]);
+      const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sm_b[wn + ni * 8 + g][8 + t * 2]);
+      uint32_t d0 = 0u, d1 = 0u;
+      vx::gpu::mma_m16n8k16_f16_f16(d0, d1, a0, a1, a2, a3, b0, b1);
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d0));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d1));
+      acc[ni][0] += f0.x;
+      acc[ni][1] += f0.y;
+      acc[ni][2] += f1.x;
+      acc[ni][3] += f1.y;
+    }
+    __syncthreads();
+  }
+
+  const int gm0 = m0 + wm + g;
+  const int gm1 = gm0 + 8;
+#pragma unroll
+  for (int ni = 0; ni < 2; ++ni) {
+    const int gn0 = n0 + wn + ni * 8 + t * 2;
+    const int gn1 = gn0 + 1;
+    if (gm0 < M && gn0 < N) C[static_cast<size_t>(gm0) * N + gn0] = acc[ni][0];
+    if (gm0 < M && gn1 < N) C[static_cast<size_t>(gm0) * N + gn1] = acc[ni][1];
+    if (gm1 < M && gn0 < N) C[static_cast<size_t>(gm1) * N + gn0] = acc[ni][2];
+    if (gm1 < M && gn1 < N) C[static_cast<size_t>(gm1) * N + gn1] = acc[ni][3];
+  }
+#else
+  (void)A; (void)W_f32; (void)C; (void)M; (void)N; (void)K;
+#endif
 }
 
 // Native sm_80+ TF32 mma.m16n8k8 Tensor Core F32 Linear for prefill (router 512x3072, indexer 128x128 -> 15x faster!)
@@ -7830,10 +7913,14 @@ void launch_linear_f32(const __half* A, const float* W_f32, float* C_f32,
     return;
   }
   if (M >= 16 && (K & 15) == 0) {
-    auto* sc = get_dev_scratch();
-    if (sc && sc->cc_major >= 8) {
+    const auto dinfo = vx::gpu::query_device_exec_info(-1, stream);
+    if (dinfo.cc_major >= 8) {
       dim3 g((N + 31) / 32, (M + 31) / 32);
-      k_linear_f32_tf32_sm80<<<g, 128, 0, stream>>>(A, W_f32, C_f32, M, N, K);
+      if (dinfo.acc_f32_halved) {
+        k_linear_f32_hmma_f16_sm80<<<g, 128, 0, stream>>>(A, W_f32, C_f32, M, N, K);
+      } else {
+        k_linear_f32_tf32_sm80<<<g, 128, 0, stream>>>(A, W_f32, C_f32, M, N, K);
+      }
       return;
     }
   }

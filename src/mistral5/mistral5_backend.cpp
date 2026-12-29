@@ -736,11 +736,15 @@ class Mistral5GpuBackend final : public serve::Backend {
     // Native Mistral 5 / NemoChonk Pixtral Vision Encoder (embedded FITQ 1.0 or standalone mmproj GGUF).
     // Embedded FITQ vision uses on-demand lazy Int8Row loading by default (0 B RAM/VRAM on text-only serving,
     // 1.56 GiB Int8Row or 0.92 GiB Q4_0 when an image arrives, 0 B persistent VRAM via 1-layer CUDA streaming).
-    const std::string explicit_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
+    const bool is_auto_mm = flag_on(o, "mmproj-auto");
+    const std::string explicit_mm = (!is_auto_mm && has_opt(o, "mmproj")) ? get_opt(o, "mmproj") : std::string{};
+    const std::string auto_mm = (is_auto_mm && has_opt(o, "mmproj")) ? get_opt(o, "mmproj") : std::string{};
     bool from_auto_discovered_mmproj = false;
     try {
       const auto env_mm = platform::env_utf8("VX_MMPROJ");
-      const bool explicit_mm_req = !explicit_mm.empty() || (env_mm && !env_mm->empty());
+      const bool explicit_mm_req =
+          (!explicit_mm.empty() && !vision::is_vision_disabled(false, explicit_mm)) ||
+          (explicit_mm.empty() && env_mm && !env_mm->empty() && !vision::is_vision_disabled(false, *env_mm));
       const bool mm_disabled = vision::is_vision_disabled(flag_on(o, "no-vision"), explicit_mm);
       const bool strict_lossless = (cfg_.exact_mode || mode_label == "exact" || mode_label == "lossless");
       if (!mm_disabled) {
@@ -775,13 +779,33 @@ class Mistral5GpuBackend final : public serve::Backend {
                 ? platform::path_to_utf8(mf.fitq()->path())
                 : (mf.shards().empty() ? std::string{} : platform::path_to_utf8(mf.shards().front().path));
         const bool no_ext_mm = flag_on(o, "no-external-mmproj") && !explicit_mm_req;
-        const std::string mm_path =
-            no_ext_mm ? std::string{} : vision::discover_mmproj_path(model_p, explicit_mm, ei.n_embd, false);
+        std::string mm_path;
+        if (!no_ext_mm) {
+          if (explicit_mm_req) {
+            mm_path = vision::discover_mmproj_path(model_p, explicit_mm, ei.n_embd, false);
+          } else if (!auto_mm.empty()) {
+            mm_path = auto_mm;
+            from_auto_discovered_mmproj = true;
+          } else {
+            mm_path = vision::discover_mmproj_path(model_p, "", ei.n_embd, false);
+            from_auto_discovered_mmproj = !mm_path.empty();
+          }
+        }
         if (!mm_path.empty()) {
-          from_auto_discovered_mmproj = !explicit_mm_req;
-          (void)vision::validate_mmproj_compatibility(mm_path, vision::VisionArch::Mistral5, ei.n_embd);
-          vision_enc_ = vision::VisionEncoder::load_file(mm_path, ei.n_embd, vq);
-        } else if (vision::has_vision_tensors(mf)) {
+          try {
+            (void)vision::validate_mmproj_compatibility(mm_path, vision::VisionArch::Mistral5, ei.n_embd);
+            vision_enc_ = vision::VisionEncoder::load_file(mm_path, ei.n_embd, vq);
+          } catch (const std::exception& e) {
+            if (!from_auto_discovered_mmproj ||
+                vision::is_mmproj_compat_fatal(vision::VisionArch::Mistral5, explicit_mm,
+                                               has_opt(o, "vision-quant"), has_opt(o, "vision-max-tokens"))) {
+              throw;
+            }
+            notes += std::format("mistral5: vision encoder auto-discovery skipped ({})\n", e.what());
+            vision_enc_.reset();
+          }
+        }
+        if (!vision_enc_ && vision::has_vision_tensors(mf)) {
           if (lazy_vis && mf.is_fitq()) {
             vision_enc_ = vision::VisionEncoder::load_lazy(mf, model_p, ei.n_embd, vq);
           } else {
@@ -2375,6 +2399,7 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
   bool has_up_exps = false;
   bool has_dn_exps = false;
   bool all_routed_vtq = true;
+  bool has_ragged_exp_ff = false;
   if (!mf.is_fitq()) {
     for (const auto* t : mf.tensors()) {
       if (!t) continue;
@@ -2385,11 +2410,60 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
       } else if (nm.find("ffn_down_exps") != std::string_view::npos) {
         has_dn_exps = true;
         if (!quant::vtq::is_vtq(static_cast<int>(t->type))) all_routed_vtq = false;
+      } else if (nm.find("ffn_exp_ff") != std::string_view::npos) {
+        has_ragged_exp_ff = true;
       }
     }
   }
   const bool has_vtq_routed_experts = !mf.is_fitq() && has_up_exps && has_dn_exps && all_routed_vtq;
+  int primary_cc_major = 0;
+  if (has_vtq_routed_experts) {
+    Opt norm = opt;
+    plan::normalize_cli_gpu_selection_opts(norm);
+    const std::vector<int> devs = parse_device_list(norm, /*probe_devices=*/true);
+    if (!devs.empty()) {
+      probe::Result pr;
+      probe::Options po;
+      po.measure_memory = false;
+      po.measure_links = false;
+      probe::probe_gpus(pr, po);
+      for (const auto& g : pr.gpus) {
+        if (g.index == devs[0] && g.error.empty()) {
+          primary_cc_major = g.cc_major;
+          break;
+        }
+      }
+    }
+  }
+  return m5_select_vtq_mod_engine(has_vtq_routed_experts, vision::has_vision_tensors(mf),
+                                  has_ragged_exp_ff, primary_cc_major, opt);
+}
 
+}  // namespace
+
+bool m5_has_active_external_mmproj(const std::map<std::string, std::string>& o, bool* is_explicit_out) {
+  if (is_explicit_out) *is_explicit_out = false;
+  if (flag_on(o, "no-vision")) return false;
+  const bool is_auto = flag_on(o, "mmproj-auto");
+  const std::string opt_mm = has_opt(o, "mmproj") ? get_opt(o, "mmproj") : std::string{};
+  if (!opt_mm.empty() && !is_auto) {
+    if (vision::is_vision_disabled(false, opt_mm)) return false;
+    if (is_explicit_out) *is_explicit_out = true;
+    return true;
+  }
+  if (const auto env_mm = platform::env_utf8("VX_MMPROJ"); env_mm && !env_mm->empty()) {
+    if (vision::is_vision_disabled(false, *env_mm)) return false;
+    if (is_explicit_out) *is_explicit_out = true;
+    return true;
+  }
+  if (!opt_mm.empty() && is_auto && !flag_on(o, "no-external-mmproj")) {
+    return !vision::is_vision_disabled(false, opt_mm);
+  }
+  return false;
+}
+
+bool m5_select_vtq_mod_engine(bool has_vtq_routed_experts, bool has_embedded_vision, bool has_ragged_exp_ff,
+                              int primary_cc_major, const std::map<std::string, std::string>& opt) {
   const bool want_lora = has_opt(opt, "lora");
   const bool want_remote_aux =
       has_opt(opt, "remote-aux") || (std::getenv("VX_M5_REMOTE_AUX") && *std::getenv("VX_M5_REMOTE_AUX"));
@@ -2410,6 +2484,9 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
       (std::getenv("VX_DFLASH2_MODEL") && *std::getenv("VX_DFLASH2_MODEL")) ||
       (std::getenv("VX_DFLASH2_TAP_DIR") && *std::getenv("VX_DFLASH2_TAP_DIR"));
 
+  bool explicit_mm = false;
+  const bool want_ext_mm = m5_has_active_external_mmproj(opt, &explicit_mm);
+
   if ((want_lora || want_remote_aux || want_pp) && !has_vtq_routed_experts) {
     fail("mistral5: {} requires a VTQ-quantized Mistral 5 GGUF (routed ffn_up_exps/ffn_down_exps in VTQ format); "
          "non-VTQ/FITQ models are not supported by vtq_mod",
@@ -2425,6 +2502,11 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
              "(routed ffn_up_exps/ffn_down_exps in VTQ format)",
              env);
       }
+      if (explicit_mm) {
+        fail("mistral5: external --mmproj / VX_MMPROJ is not supported with VX_M5_ENGINE='{}' "
+             "(vtq_mod has no vision encoder; use primary mistral5 engine or disable --mmproj)",
+             env);
+      }
       return true;
     }
     if (low == "ampere" || low == "fitq" || low == "primary" || low == "blackwell" || low == "ada") return false;
@@ -2434,32 +2516,32 @@ bool should_use_vtq_mod_engine(const gguf::ModelFiles& mf, const Opt& opt) {
   if (!has_vtq_routed_experts) return false;
 
   // 40GbE RemoteAux, Hybrid TP x PP, LoRA adapters, and DFlash2/DMTP Mistral 5 features live in vtq_mod.
-  if (want_lora || want_remote_aux || want_pp || want_dflash2) return true;
-
-  // Normalize GPU selection aliases (--device / --gpus / --devices / --tensor-split) before probing.
-  Opt norm = opt;
-  plan::normalize_cli_gpu_selection_opts(norm);
-  const std::vector<int> devs = parse_device_list(norm, /*probe_devices=*/true);
-  if (!devs.empty()) {
-    probe::Result pr;
-    probe::Options po;
-    po.measure_memory = false;
-    po.measure_links = false;
-    probe::probe_gpus(pr, po);
-    for (const auto& g : pr.gpus) {
-      if (g.index == devs[0] && g.error.empty()) {
-        // Route all non-Blackwell (Volta sm_70 / Turing sm_75 / Ampere sm_80/86 / Ada sm_89, cc_major < 12) VTQ GGUFs
-        // (without Pixtral vision) to vtq_mod, which natively supports ragged & uniform VTQ 1.0 + sm_70/75/80+ MMA kernels.
-        // Keep Blackwell sm_12x VTQ models on primary vx::mistral5 so bw_mistral5_sm120 executes.
-        if (g.cc_major < 12 && !vision::has_vision_tensors(mf)) return true;
-        break;
-      }
+  if (want_lora || want_remote_aux || want_pp || want_dflash2) {
+    if (explicit_mm) {
+      fail("mistral5: external --mmproj / VX_MMPROJ is not supported with vtq_mod features "
+           "(--lora, --remote-aux, --pp-peer / PP mode, or DFlash2)");
     }
+    return true;
+  }
+
+  if (primary_cc_major > 0 && primary_cc_major < 12) {
+    if (want_ext_mm) {
+      if (has_ragged_exp_ff) {
+        if (explicit_mm) {
+          fail("mistral5: external --mmproj / VX_MMPROJ is not supported with ragged-FFN VTQ models on sm_<120 "
+               "(vtq_mod has no vision encoder and primary engine requires uniform expert FFN for VTQ)");
+        }
+        return true;
+      }
+      return false;
+    }
+    // Route all non-Blackwell (Volta sm_70 / Turing sm_75 / Ampere sm_80/86 / Ada sm_89, cc_major < 12) VTQ GGUFs
+    // (without Pixtral vision) to vtq_mod, which natively supports ragged & uniform VTQ 1.0 + sm_70/75/80+ MMA kernels.
+    // Keep Blackwell sm_12x VTQ models on primary vx::mistral5 so bw_mistral5_sm120 executes.
+    if (!has_embedded_vision) return true;
   }
   return false;
 }
-
-}  // namespace
 
 Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o,
                                      int default_slots, int default_ctx, int default_draft_depth,
@@ -2501,6 +2583,16 @@ Mistral5Config parse_mistral5_config(const std::map<std::string, std::string>& o
       fail("mistral5: --vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
     }
     c.vram_margin_explicit = true;
+  }
+  // The vision encoder allocates its scratch per image on the first device, after experts have filled the VRAM budget.
+  if (m5_has_active_external_mmproj(norm)) {
+    c.vision_reserve_mb = 640;
+    if (const auto e = platform::env_utf8("VX_M5_VISION_RESERVE_MB"); e && !e->empty()) {
+      c.vision_reserve_mb = cli::parse_strict_int(*e, "VX_M5_VISION_RESERVE_MB");
+      if (c.vision_reserve_mb < 0 || c.vision_reserve_mb > 65536) {
+        fail("mistral5: VX_M5_VISION_RESERVE_MB={}: expected in [0, 65536]", c.vision_reserve_mb);
+      }
+    }
   }
   if (has_opt(norm, "load-threads")) {
     c.load_threads = cli::parse_strict_int(get_opt(norm, "load-threads"), "--load-threads");

@@ -26,6 +26,7 @@
 #include <cstdlib>
 
 #include "gpu/arch_policy.cuh"
+#include "gpu/device_ctx.cuh"
 #include "kern/pf_gemm.cuh"
 
 namespace vx::gpu {
@@ -82,6 +83,27 @@ __device__ __forceinline__ void pf_turing_store_one(
     const long long f = __float2ll_rn(t * 68719476736.f);
     atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
   }
+}
+
+__device__ __forceinline__ void pf_bytes_h2_2m14(uint32_t w, uint32_t m_scaled, uint32_t& c0, uint32_t& c1) {
+  c0 = pf_hsub(__byte_perm(w, 0x2Cu, 0x4140u), m_scaled);
+  c1 = pf_hsub(__byte_perm(w, 0x2Cu, 0x4342u), m_scaled);
+}
+
+__device__ __forceinline__ uint32_t pf_turing_hmul2(uint32_t a, uint32_t b) {
+  const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&a),
+                            *reinterpret_cast<const __half2*>(&b));
+  return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+__device__ __forceinline__ void pf_turing_h2_unpack(
+    uint32_t h0, uint32_t h1, float& f0, float& f1, float& f2, float& f3) {
+  const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+  const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+  f0 = lo.x;
+  f1 = lo.y;
+  f2 = hi.x;
+  f3 = hi.y;
 }
 
 // =================================================================================================
@@ -328,7 +350,7 @@ __device__ __forceinline__ void pf_fitq_stage16_async(
   }
 }
 
-template <int FTYPE, bool HILO, int NB>
+template <int FTYPE, bool HILO, int NB, bool FAST_F16_ACC = false>
 __device__ __forceinline__ void pf_fitq_compute_blk_mma(
     const PfGemmArgs& a, int b, int B128, int wr0, int ntok, int t_base,
     const uint32_t* sw_cur, const uint8_t* odd_cur,
@@ -337,8 +359,10 @@ __device__ __forceinline__ void pf_fitq_compute_blk_mma(
     const int (&s_x)[64], float (&acc)[NB][2][4]) {
   using Tr = quant::fitq::Traits<FTYPE>;
   constexpr int W_STRIDE = pf_fitq_wstride<FTYPE>();
+  constexpr bool kUseFastF16 = FAST_F16_ACC && !HILO;
   constexpr uint32_t kBiasH2 =
       (static_cast<uint32_t>(Tr::kBiasHalfBits) << 16) | static_cast<uint32_t>(Tr::kBiasHalfBits);
+  constexpr uint32_t kBiasH2Scaled = kBiasH2 - 0x38003800u;  // 0x64xx -> 0x2Cxx: exact 2^-14 prescale
 
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int g_id = lane >> 2;
@@ -354,12 +378,20 @@ __device__ __forceinline__ void pf_fitq_compute_blk_mma(
   sm_s_w[lane] = rv ? (pf_fitq_smem_d(w_dec, 0, odd_dec) * 16.0f) : 0.0f;
 
   float sub[NB][2][4];
+  uint32_t hsub[NB][2][2];
 #pragma unroll
   for (int nb = 0; nb < NB; ++nb)
 #pragma unroll
-    for (int p = 0; p < 2; ++p)
+    for (int p = 0; p < 2; ++p) {
+      if constexpr (kUseFastF16) {
+        hsub[nb][p][0] = 0u;
+        hsub[nb][p][1] = 0u;
+      } else {
 #pragma unroll
-      for (int i = 0; i < 4; ++i) sub[nb][p][i] = 0.0f;
+        for (int i = 0; i < 4; ++i) sub[nb][p][i] = 0.0f;
+      }
+    }
+  if constexpr (!kUseFastF16) { (void)hsub; }
 
   const uint32_t* const xh_base = reinterpret_cast<const uint32_t*>(a.xh);
   const uint32_t* const xl_base = HILO ? reinterpret_cast<const uint32_t*>(a.xl) : nullptr;
@@ -369,10 +401,17 @@ __device__ __forceinline__ void pf_fitq_compute_blk_mma(
     uint32_t q[4];
     pf_fitq_decode_4steps_smem<FTYPE>(w_dec, 0, odd_dec, st4, q);
     uint32_t c0, c1, c2, c3, c4, c5, c6, c7;
-    pf_bytes_h2(q[0], kBiasH2, c0, c1);
-    pf_bytes_h2(q[1], kBiasH2, c2, c3);
-    pf_bytes_h2(q[2], kBiasH2, c4, c5);
-    pf_bytes_h2(q[3], kBiasH2, c6, c7);
+    if constexpr (kUseFastF16) {
+      pf_bytes_h2_2m14(q[0], kBiasH2Scaled, c0, c1);
+      pf_bytes_h2_2m14(q[1], kBiasH2Scaled, c2, c3);
+      pf_bytes_h2_2m14(q[2], kBiasH2Scaled, c4, c5);
+      pf_bytes_h2_2m14(q[3], kBiasH2Scaled, c6, c7);
+    } else {
+      pf_bytes_h2(q[0], kBiasH2, c0, c1);
+      pf_bytes_h2(q[1], kBiasH2, c2, c3);
+      pf_bytes_h2(q[2], kBiasH2, c4, c5);
+      pf_bytes_h2(q[3], kBiasH2, c6, c7);
+    }
     reinterpret_cast<uint4*>(sm_a_lo_w)[lane] = make_uint4(c0, c1, c2, c3);
     reinterpret_cast<uint4*>(sm_a_hi_w)[lane] = make_uint4(c4, c5, c6, c7);
     __syncwarp();
@@ -392,20 +431,41 @@ __device__ __forceinline__ void pf_fitq_compute_blk_mma(
       const int64_t off = 4 * pf_x4(xr_col[nb], a.K) + xoff;
       const uint32_t bh0 = __ldg(xh_base + off);
       const uint32_t bh1 = __ldg(xh_base + off + 32);
-      vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0][0], sub[nb][0][1], sub[nb][0][2], sub[nb][0][3],
-                                    a0_0, a1_0, a2_0, a3_0, bh0, bh1);
-      vx::gpu::mma_m16n8k16_f32_f16(sub[nb][1][0], sub[nb][1][1], sub[nb][1][2], sub[nb][1][3],
-                                    a0_1, a1_1, a2_1, a3_1, bh0, bh1);
-      if constexpr (HILO) {
-        const uint32_t bl0 = __ldg(xl_base + off);
-        const uint32_t bl1 = __ldg(xl_base + off + 32);
+      if constexpr (kUseFastF16) {
+        vx::gpu::mma_m16n8k16_f16_f16(hsub[nb][0][0], hsub[nb][0][1],
+                                      a0_0, a1_0, a2_0, a3_0, bh0, bh1);
+        vx::gpu::mma_m16n8k16_f16_f16(hsub[nb][1][0], hsub[nb][1][1],
+                                      a0_1, a1_1, a2_1, a3_1, bh0, bh1);
+      } else {
         vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0][0], sub[nb][0][1], sub[nb][0][2], sub[nb][0][3],
-                                      a0_0, a1_0, a2_0, a3_0, bl0, bl1);
+                                      a0_0, a1_0, a2_0, a3_0, bh0, bh1);
         vx::gpu::mma_m16n8k16_f32_f16(sub[nb][1][0], sub[nb][1][1], sub[nb][1][2], sub[nb][1][3],
-                                      a0_1, a1_1, a2_1, a3_1, bl0, bl1);
+                                      a0_1, a1_1, a2_1, a3_1, bh0, bh1);
+        if constexpr (HILO) {
+          const uint32_t bl0 = __ldg(xl_base + off);
+          const uint32_t bl1 = __ldg(xl_base + off + 32);
+          vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0][0], sub[nb][0][1], sub[nb][0][2], sub[nb][0][3],
+                                        a0_0, a1_0, a2_0, a3_0, bl0, bl1);
+          vx::gpu::mma_m16n8k16_f32_f16(sub[nb][1][0], sub[nb][1][1], sub[nb][1][2], sub[nb][1][3],
+                                        a0_1, a1_1, a2_1, a3_1, bl0, bl1);
+        }
       }
     }
     __syncwarp();
+  }
+
+  if constexpr (kUseFastF16) {
+#pragma unroll
+    for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        pf_turing_h2_unpack(hsub[nb][p][0], hsub[nb][p][1],
+                            sub[nb][p][0], sub[nb][p][1], sub[nb][p][2], sub[nb][p][3]);
+        sub[nb][p][0] *= 16384.0f;
+        sub[nb][p][1] *= 16384.0f;
+        sub[nb][p][2] *= 16384.0f;
+        sub[nb][p][3] *= 16384.0f;
+      }
   }
 
   const float sc0_lo = sm_s_w[g_id];
@@ -442,7 +502,7 @@ __device__ __forceinline__ void pf_fitq_compute_blk_mma(
   }
 }
 
-template <int FTYPE, bool HILO, int NB>
+template <int FTYPE, bool HILO, int NB, bool FAST_F16_ACC = false>
 __device__ __forceinline__ void pf_fitq_turing_run_sk2(
     const PfGemmArgs& a, const uint8_t* wbase, uint32_t* pf_wsm,
     uint8_t (&sm_odd)[2][2][32], uint32_t* sm_a_lo_w, uint32_t* sm_a_hi_w, float* sm_s_w,
@@ -483,7 +543,7 @@ __device__ __forceinline__ void pf_fitq_turing_run_sk2(
     vx::gpu::cp_async_commit();
     vx::gpu::cp_async_wait<0>();
     __syncwarp();
-    pf_fitq_compute_blk_mma<FTYPE, HILO, NB>(
+    pf_fitq_compute_blk_mma<FTYPE, HILO, NB, FAST_F16_ACC>(
         a, b, B128, wr0, ntok, 0, sw_cur, sm_odd[rg][subw], sm_a_lo_w, sm_a_hi_w, sm_s_w, xr_col, s_x, acc);
     __syncwarp();
   }
@@ -523,7 +583,7 @@ __device__ __forceinline__ void pf_fitq_turing_run_sk2(
   }
 }
 
-template <int FTYPE, bool HILO, int NB>
+template <int FTYPE, bool HILO, int NB, bool FAST_F16_ACC = false>
 __device__ __forceinline__ void pf_fitq_turing_run_shared(
     const PfGemmArgs& a, const uint8_t* wbase, uint32_t* pf_wsm,
     uint8_t (&sm_odd)[2][2][32], uint32_t* sm_a_lo_w, uint32_t* sm_a_hi_w, float* sm_s_w,
@@ -571,7 +631,7 @@ __device__ __forceinline__ void pf_fitq_turing_run_shared(
     vx::gpu::cp_async_wait<0>();
     asm volatile("bar.sync %0, 64;" :: "r"(bar_id) : "memory");
 
-    pf_fitq_compute_blk_mma<FTYPE, HILO, NB>(
+    pf_fitq_compute_blk_mma<FTYPE, HILO, NB, FAST_F16_ACC>(
         a, b, B128, wr0, ntok, t_base, sw_cur, sm_odd[rg][0], sm_a_lo_w, sm_a_hi_w, sm_s_w, xr_col, s_x, acc);
     asm volatile("bar.sync %0, 64;" :: "r"(bar_id) : "memory");
   }
@@ -592,7 +652,7 @@ __device__ __forceinline__ void pf_fitq_turing_run_shared(
   }
 }
 
-template <int FTYPE, bool HILO>
+template <int FTYPE, bool HILO, bool FAST_F16_ACC = false>
 __global__ void __launch_bounds__(kPfThreads, 3)
 pf_gemm_fitq_turing_t64_kernel(const PfGemmArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
@@ -659,13 +719,13 @@ pf_gemm_fitq_turing_t64_kernel(const PfGemmArgs a) {
   // is bitwise identical across all ntok in [1, 64] (avoids sk2 vs shared 1-ULP split-K divergence).
   if constexpr (!HILO) {
     if (n_nb <= 2)
-      pf_fitq_turing_run_sk2<FTYPE, HILO, 2>(a, wbase, pf_wsm, sm_odd, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+      pf_fitq_turing_run_sk2<FTYPE, HILO, 2, FAST_F16_ACC>(a, wbase, pf_wsm, sm_odd, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
     else if (n_nb <= 4)
-      pf_fitq_turing_run_sk2<FTYPE, HILO, 4>(a, wbase, pf_wsm, sm_odd, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+      pf_fitq_turing_run_sk2<FTYPE, HILO, 4, FAST_F16_ACC>(a, wbase, pf_wsm, sm_odd, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
     else
-      pf_fitq_turing_run_shared<FTYPE, HILO, 4>(a, wbase, pf_wsm, sm_odd, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+      pf_fitq_turing_run_shared<FTYPE, HILO, 4, FAST_F16_ACC>(a, wbase, pf_wsm, sm_odd, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
   } else {
-    pf_fitq_turing_run_shared<FTYPE, HILO, 4>(a, wbase, pf_wsm, sm_odd, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+    pf_fitq_turing_run_shared<FTYPE, HILO, 4, false>(a, wbase, pf_wsm, sm_odd, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
   }
 #else
   (void)a;
@@ -698,7 +758,7 @@ __device__ __forceinline__ void pf_ggml_stage_rows_async(
   }
 }
 
-template <int T, bool HILO, int NB>
+template <int T, bool HILO, int NB, bool FAST_F16_ACC = false>
 __device__ __forceinline__ void pf_ggml_compute_chunk_mma(
     const PfGemmArgs& a, int ch, int gn, int wr0, const uint8_t* wrow0,
     const uint32_t* sw_cur, const PfTab& tb,
@@ -710,6 +770,8 @@ __device__ __forceinline__ void pf_ggml_compute_chunk_mma(
   constexpr bool S16 = PfFmt<T>::split16;
   constexpr bool MIN = PfFmt<T>::has_min;
   constexpr bool MIN16 = PfFmt<T>::has_min16;
+  constexpr bool kUseFastF16 = FAST_F16_ACC && !HILO && (T != T_F16) && (T != T_BF16);
+  constexpr uint32_t kScale2m12H2 = 0x0C000C00u;  // fp16(2^-12): max 32*128*2^-12*32768 = 32768 < 65504, 0.5*2^-12 = 2^-13 normal
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int g_id = lane >> 2;
   const int t4 = lane & 3;
@@ -741,19 +803,29 @@ __device__ __forceinline__ void pf_ggml_compute_chunk_mma(
     if constexpr (S16) {
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
-        sm_s_w[lane] = (hh == 0) ? s0 : s1;
+        sm_s_w[lane] = ((hh == 0) ? s0 : s1) * (kUseFastF16 ? 4096.0f : 1.0f);
         reinterpret_cast<uint4*>(sm_a_lo_w)[lane] = make_uint4(c[8 * hh + 0], c[8 * hh + 1], c[8 * hh + 2], c[8 * hh + 3]);
         reinterpret_cast<uint4*>(sm_a_hi_w)[lane] = make_uint4(c[8 * hh + 4], c[8 * hh + 5], c[8 * hh + 6], c[8 * hh + 7]);
         __syncwarp();
 
-        const uint32_t a0_0 = sm_a_lo_w[lane];
-        const uint32_t a1_0 = sm_a_lo_w[32 + lane];
-        const uint32_t a2_0 = sm_a_hi_w[lane];
-        const uint32_t a3_0 = sm_a_hi_w[32 + lane];
-        const uint32_t a0_1 = sm_a_lo_w[64 + lane];
-        const uint32_t a1_1 = sm_a_lo_w[96 + lane];
-        const uint32_t a2_1 = sm_a_hi_w[64 + lane];
-        const uint32_t a3_1 = sm_a_hi_w[96 + lane];
+        uint32_t a0_0 = sm_a_lo_w[lane];
+        uint32_t a1_0 = sm_a_lo_w[32 + lane];
+        uint32_t a2_0 = sm_a_hi_w[lane];
+        uint32_t a3_0 = sm_a_hi_w[32 + lane];
+        uint32_t a0_1 = sm_a_lo_w[64 + lane];
+        uint32_t a1_1 = sm_a_lo_w[96 + lane];
+        uint32_t a2_1 = sm_a_hi_w[64 + lane];
+        uint32_t a3_1 = sm_a_hi_w[96 + lane];
+        if constexpr (kUseFastF16) {
+          a0_0 = pf_turing_hmul2(a0_0, kScale2m12H2);
+          a1_0 = pf_turing_hmul2(a1_0, kScale2m12H2);
+          a2_0 = pf_turing_hmul2(a2_0, kScale2m12H2);
+          a3_0 = pf_turing_hmul2(a3_0, kScale2m12H2);
+          a0_1 = pf_turing_hmul2(a0_1, kScale2m12H2);
+          a1_1 = pf_turing_hmul2(a1_1, kScale2m12H2);
+          a2_1 = pf_turing_hmul2(a2_1, kScale2m12H2);
+          a3_1 = pf_turing_hmul2(a3_1, kScale2m12H2);
+        }
         const float sc0_lo = sm_s_w[g_id];
         const float sc0_hi = sm_s_w[g_id + 8];
         const float sc1_lo = sm_s_w[16 + g_id];
@@ -761,7 +833,7 @@ __device__ __forceinline__ void pf_ggml_compute_chunk_mma(
         float m0_lo = 0.0f, m0_hi = 0.0f, m1_lo = 0.0f, m1_hi = 0.0f;
         if constexpr (MIN16) {
           __syncwarp();
-          sm_s_w[lane] = (hh == 0) ? mm : mm1;
+          sm_s_w[lane] = ((hh == 0) ? mm : mm1) * (kUseFastF16 ? 256.0f : 1.0f);
           __syncwarp();
           m0_lo = sm_s_w[g_id];
           m0_hi = sm_s_w[g_id + 8];
@@ -776,14 +848,22 @@ __device__ __forceinline__ void pf_ggml_compute_chunk_mma(
           float sub1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
           const uint32_t bh0 = __ldg(xh_col[nb] + xoff);
           const uint32_t bh1 = __ldg(xh_col[nb] + xoff + 32);
-          vx::gpu::mma_m16n8k16_f32_f16(sub0[0], sub0[1], sub0[2], sub0[3], a0_0, a1_0, a2_0, a3_0, bh0, bh1);
-          vx::gpu::mma_m16n8k16_f32_f16(sub1[0], sub1[1], sub1[2], sub1[3], a0_1, a1_1, a2_1, a3_1, bh0, bh1);
           uint32_t bl0 = 0u, bl1 = 0u;
-          if constexpr (HILO) {
-            bl0 = __ldg(xl_col[nb] + xoff);
-            bl1 = __ldg(xl_col[nb] + xoff + 32);
-            vx::gpu::mma_m16n8k16_f32_f16(sub0[0], sub0[1], sub0[2], sub0[3], a0_0, a1_0, a2_0, a3_0, bl0, bl1);
-            vx::gpu::mma_m16n8k16_f32_f16(sub1[0], sub1[1], sub1[2], sub1[3], a0_1, a1_1, a2_1, a3_1, bl0, bl1);
+          if constexpr (kUseFastF16) {
+            uint32_t h0_0 = 0u, h0_1 = 0u, h1_0 = 0u, h1_1 = 0u;
+            vx::gpu::mma_m16n8k16_f16_f16(h0_0, h0_1, a0_0, a1_0, a2_0, a3_0, bh0, bh1);
+            vx::gpu::mma_m16n8k16_f16_f16(h1_0, h1_1, a0_1, a1_1, a2_1, a3_1, bh0, bh1);
+            pf_turing_h2_unpack(h0_0, h0_1, sub0[0], sub0[1], sub0[2], sub0[3]);
+            pf_turing_h2_unpack(h1_0, h1_1, sub1[0], sub1[1], sub1[2], sub1[3]);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(sub0[0], sub0[1], sub0[2], sub0[3], a0_0, a1_0, a2_0, a3_0, bh0, bh1);
+            vx::gpu::mma_m16n8k16_f32_f16(sub1[0], sub1[1], sub1[2], sub1[3], a0_1, a1_1, a2_1, a3_1, bh0, bh1);
+            if constexpr (HILO) {
+              bl0 = __ldg(xl_col[nb] + xoff);
+              bl1 = __ldg(xl_col[nb] + xoff + 32);
+              vx::gpu::mma_m16n8k16_f32_f16(sub0[0], sub0[1], sub0[2], sub0[3], a0_0, a1_0, a2_0, a3_0, bl0, bl1);
+              vx::gpu::mma_m16n8k16_f32_f16(sub1[0], sub1[1], sub1[2], sub1[3], a0_1, a1_1, a2_1, a3_1, bl0, bl1);
+            }
           }
           acc[nb][0][0] = fmaf(sc0_lo, sub0[0], acc[nb][0][0]);
           acc[nb][0][1] = fmaf(sc0_lo, sub0[1], acc[nb][0][1]);
@@ -794,11 +874,18 @@ __device__ __forceinline__ void pf_ggml_compute_chunk_mma(
           acc[nb][1][2] = fmaf(sc1_hi, sub1[2], acc[nb][1][2]);
           acc[nb][1][3] = fmaf(sc1_hi, sub1[3], acc[nb][1][3]);
           if constexpr (MIN16) {
-            constexpr uint32_t kOnesH2 = 0x3c003c00u;
             float ms[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            vx::gpu::mma_m16n8k16_f32_f16(ms[0], ms[1], ms[2], ms[3], kOnesH2, kOnesH2, kOnesH2, kOnesH2, bh0, bh1);
-            if constexpr (HILO) {
-              vx::gpu::mma_m16n8k16_f32_f16(ms[0], ms[1], ms[2], ms[3], kOnesH2, kOnesH2, kOnesH2, kOnesH2, bl0, bl1);
+            if constexpr (kUseFastF16) {
+              constexpr uint32_t kOnesScaledH2 = 0x1C001C00u;  // fp16(2^-8): 16*2^-8*32768 = 2048 < 65504
+              uint32_t mh0 = 0u, mh1 = 0u;
+              vx::gpu::mma_m16n8k16_f16_f16(mh0, mh1, kOnesScaledH2, kOnesScaledH2, kOnesScaledH2, kOnesScaledH2, bh0, bh1);
+              pf_turing_h2_unpack(mh0, mh1, ms[0], ms[1], ms[2], ms[3]);
+            } else {
+              constexpr uint32_t kOnesH2 = 0x3c003c00u;
+              vx::gpu::mma_m16n8k16_f32_f16(ms[0], ms[1], ms[2], ms[3], kOnesH2, kOnesH2, kOnesH2, kOnesH2, bh0, bh1);
+              if constexpr (HILO) {
+                vx::gpu::mma_m16n8k16_f32_f16(ms[0], ms[1], ms[2], ms[3], kOnesH2, kOnesH2, kOnesH2, kOnesH2, bl0, bl1);
+              }
             }
             acc[nb][0][0] = fmaf(-m0_lo, ms[0], acc[nb][0][0]);
             acc[nb][0][1] = fmaf(-m0_lo, ms[1], acc[nb][0][1]);
@@ -813,14 +900,22 @@ __device__ __forceinline__ void pf_ggml_compute_chunk_mma(
         __syncwarp();
       }
     } else {
-      sm_s_w[lane] = s0;
+      sm_s_w[lane] = s0 * (kUseFastF16 ? 4096.0f : 1.0f);
       float sub[NB][2][4];
+      uint32_t hsub[NB][2][2];
 #pragma unroll
       for (int nb = 0; nb < NB; ++nb)
 #pragma unroll
-        for (int p = 0; p < 2; ++p)
+        for (int p = 0; p < 2; ++p) {
+          if constexpr (kUseFastF16) {
+            hsub[nb][p][0] = 0u;
+            hsub[nb][p][1] = 0u;
+          } else {
 #pragma unroll
-          for (int i = 0; i < 4; ++i) sub[nb][p][i] = 0.0f;
+            for (int i = 0; i < 4; ++i) sub[nb][p][i] = 0.0f;
+          }
+        }
+      if constexpr (!kUseFastF16) { (void)hsub; }
 
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
@@ -828,34 +923,60 @@ __device__ __forceinline__ void pf_ggml_compute_chunk_mma(
         reinterpret_cast<uint4*>(sm_a_hi_w)[lane] = make_uint4(c[8 * hh + 4], c[8 * hh + 5], c[8 * hh + 6], c[8 * hh + 7]);
         __syncwarp();
 
-        const uint32_t a0_0 = sm_a_lo_w[lane];
-        const uint32_t a1_0 = sm_a_lo_w[32 + lane];
-        const uint32_t a2_0 = sm_a_hi_w[lane];
-        const uint32_t a3_0 = sm_a_hi_w[32 + lane];
-        const uint32_t a0_1 = sm_a_lo_w[64 + lane];
-        const uint32_t a1_1 = sm_a_lo_w[96 + lane];
-        const uint32_t a2_1 = sm_a_hi_w[64 + lane];
-        const uint32_t a3_1 = sm_a_hi_w[96 + lane];
+        uint32_t a0_0 = sm_a_lo_w[lane];
+        uint32_t a1_0 = sm_a_lo_w[32 + lane];
+        uint32_t a2_0 = sm_a_hi_w[lane];
+        uint32_t a3_0 = sm_a_hi_w[32 + lane];
+        uint32_t a0_1 = sm_a_lo_w[64 + lane];
+        uint32_t a1_1 = sm_a_lo_w[96 + lane];
+        uint32_t a2_1 = sm_a_hi_w[64 + lane];
+        uint32_t a3_1 = sm_a_hi_w[96 + lane];
+        if constexpr (kUseFastF16) {
+          a0_0 = pf_turing_hmul2(a0_0, kScale2m12H2);
+          a1_0 = pf_turing_hmul2(a1_0, kScale2m12H2);
+          a2_0 = pf_turing_hmul2(a2_0, kScale2m12H2);
+          a3_0 = pf_turing_hmul2(a3_0, kScale2m12H2);
+          a0_1 = pf_turing_hmul2(a0_1, kScale2m12H2);
+          a1_1 = pf_turing_hmul2(a1_1, kScale2m12H2);
+          a2_1 = pf_turing_hmul2(a2_1, kScale2m12H2);
+          a3_1 = pf_turing_hmul2(a3_1, kScale2m12H2);
+        }
 
         const int64_t xoff = static_cast<int64_t>(128) * g + static_cast<int64_t>(64) * hh;
 #pragma unroll
         for (int nb = 0; nb < NB; ++nb) {
           const uint32_t bh0 = __ldg(xh_col[nb] + xoff);
           const uint32_t bh1 = __ldg(xh_col[nb] + xoff + 32);
-          vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0][0], sub[nb][0][1], sub[nb][0][2], sub[nb][0][3],
-                                        a0_0, a1_0, a2_0, a3_0, bh0, bh1);
-          vx::gpu::mma_m16n8k16_f32_f16(sub[nb][1][0], sub[nb][1][1], sub[nb][1][2], sub[nb][1][3],
-                                        a0_1, a1_1, a2_1, a3_1, bh0, bh1);
-          if constexpr (HILO) {
-            const uint32_t bl0 = __ldg(xl_col[nb] + xoff);
-            const uint32_t bl1 = __ldg(xl_col[nb] + xoff + 32);
+          if constexpr (kUseFastF16) {
+            vx::gpu::mma_m16n8k16_f16_f16(hsub[nb][0][0], hsub[nb][0][1],
+                                          a0_0, a1_0, a2_0, a3_0, bh0, bh1);
+            vx::gpu::mma_m16n8k16_f16_f16(hsub[nb][1][0], hsub[nb][1][1],
+                                          a0_1, a1_1, a2_1, a3_1, bh0, bh1);
+          } else {
             vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0][0], sub[nb][0][1], sub[nb][0][2], sub[nb][0][3],
-                                          a0_0, a1_0, a2_0, a3_0, bl0, bl1);
+                                          a0_0, a1_0, a2_0, a3_0, bh0, bh1);
             vx::gpu::mma_m16n8k16_f32_f16(sub[nb][1][0], sub[nb][1][1], sub[nb][1][2], sub[nb][1][3],
-                                          a0_1, a1_1, a2_1, a3_1, bl0, bl1);
+                                          a0_1, a1_1, a2_1, a3_1, bh0, bh1);
+            if constexpr (HILO) {
+              const uint32_t bl0 = __ldg(xl_col[nb] + xoff);
+              const uint32_t bl1 = __ldg(xl_col[nb] + xoff + 32);
+              vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0][0], sub[nb][0][1], sub[nb][0][2], sub[nb][0][3],
+                                            a0_0, a1_0, a2_0, a3_0, bl0, bl1);
+              vx::gpu::mma_m16n8k16_f32_f16(sub[nb][1][0], sub[nb][1][1], sub[nb][1][2], sub[nb][1][3],
+                                            a0_1, a1_1, a2_1, a3_1, bl0, bl1);
+            }
           }
         }
         __syncwarp();
+      }
+      if constexpr (kUseFastF16) {
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb)
+#pragma unroll
+          for (int p = 0; p < 2; ++p) {
+            pf_turing_h2_unpack(hsub[nb][p][0], hsub[nb][p][1],
+                                sub[nb][p][0], sub[nb][p][1], sub[nb][p][2], sub[nb][p][3]);
+          }
       }
       const float sc0_lo = sm_s_w[g_id];
       const float sc0_hi = sm_s_w[g_id + 8];
@@ -904,7 +1025,7 @@ __device__ __forceinline__ void pf_ggml_compute_chunk_mma(
   }
 }
 
-template <int T, bool HILO, int NB>
+template <int T, bool HILO, int NB, bool FAST_F16_ACC = false>
 __device__ __forceinline__ void pf_ggml_turing_run_sk2(
     const PfGemmArgs& a, const uint8_t* wbase, uint32_t* pf_wsm, const PfTab& tb,
     uint32_t* sm_a_lo_w, uint32_t* sm_a_hi_w, float* sm_s_w,
@@ -947,7 +1068,7 @@ __device__ __forceinline__ void pf_ggml_turing_run_sk2(
     vx::gpu::cp_async_commit();
     vx::gpu::cp_async_wait<0>();
     __syncwarp();
-    pf_ggml_compute_chunk_mma<T, HILO, NB>(
+    pf_ggml_compute_chunk_mma<T, HILO, NB, FAST_F16_ACC>(
         a, ch, gn, wr0, wrow0, sw_cur, tb, sm_a_lo_w, sm_a_hi_w, sm_s_w, xh_col, xl_col, 0, ntok, s_x, acc);
     __syncwarp();
   }
@@ -987,7 +1108,7 @@ __device__ __forceinline__ void pf_ggml_turing_run_sk2(
   }
 }
 
-template <int T, bool HILO, int NB>
+template <int T, bool HILO, int NB, bool FAST_F16_ACC = false>
 __device__ __forceinline__ void pf_ggml_turing_run_shared(
     const PfGemmArgs& a, const uint8_t* wbase, uint32_t* pf_wsm, const PfTab& tb,
     uint32_t* sm_a_lo_w, uint32_t* sm_a_hi_w, float* sm_s_w,
@@ -1035,7 +1156,7 @@ __device__ __forceinline__ void pf_ggml_turing_run_shared(
     vx::gpu::cp_async_wait<0>();
     __syncthreads();
 
-    pf_ggml_compute_chunk_mma<T, HILO, NB>(
+    pf_ggml_compute_chunk_mma<T, HILO, NB, FAST_F16_ACC>(
         a, ch, gn, wr0, wrow0, sw_cur, tb, sm_a_lo_w, sm_a_hi_w, sm_s_w, xh_col, xl_col, t_base, ntok, s_x, acc);
     __syncthreads();
   }
@@ -1056,7 +1177,7 @@ __device__ __forceinline__ void pf_ggml_turing_run_shared(
   }
 }
 
-template <int T, bool HILO>
+template <int T, bool HILO, bool FAST_F16_ACC = false>
 __global__ void __launch_bounds__(kPfThreads, (HILO || T == T_Q2_K || T == T_Q3_K || T == T_Q4_K || T == T_Q5_K) ? 2 : 3)
 pf_gemm_ggml_turing_t64_kernel(const PfGemmArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
@@ -1156,19 +1277,19 @@ pf_gemm_ggml_turing_t64_kernel(const PfGemmArgs a) {
   // is bitwise identical across all ntok in [1, 64] (avoids sk2 vs shared 1-ULP split-K divergence).
   if constexpr (!HILO) {
     if (n_nb == 1)
-      pf_ggml_turing_run_sk2<T, HILO, 1>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+      pf_ggml_turing_run_sk2<T, HILO, 1, FAST_F16_ACC>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
     else if (n_nb == 2)
-      pf_ggml_turing_run_sk2<T, HILO, 2>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+      pf_ggml_turing_run_sk2<T, HILO, 2, FAST_F16_ACC>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
     else if (n_nb == 3)
-      pf_ggml_turing_run_sk2<T, HILO, 3>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+      pf_ggml_turing_run_sk2<T, HILO, 3, FAST_F16_ACC>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
     else if (n_nb == 4)
-      pf_ggml_turing_run_sk2<T, HILO, 4>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+      pf_ggml_turing_run_sk2<T, HILO, 4, FAST_F16_ACC>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
     else if (n_nb <= 6)
-      pf_ggml_turing_run_shared<T, HILO, 3>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+      pf_ggml_turing_run_shared<T, HILO, 3, FAST_F16_ACC>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
     else
-      pf_ggml_turing_run_shared<T, HILO, 4>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+      pf_ggml_turing_run_shared<T, HILO, 4, FAST_F16_ACC>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
   } else {
-    pf_ggml_turing_run_shared<T, HILO, 4>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+    pf_ggml_turing_run_shared<T, HILO, 4, false>(a, wbase, pf_wsm, tb, sm_a_lo[warp], sm_a_hi[warp], sm_s[warp], rg, subw, wr0, ntok, s_x, s_o, s_w, s_s);
   }
 #else
   (void)a;
@@ -1225,14 +1346,24 @@ struct VtqTuringShA8 {
   float d[8];         //    32 B: pre-multiplied d_row * 16.0f
 };
 
-template <int VTYPE, bool IS_QP>
+__device__ __forceinline__ void pf_vtq_bytes4_to_h2x2_2m14(uint32_t m4, uint32_t& h01, uint32_t& h23) {
+  constexpr uint32_t kExp2C00 = 0x2C2C2C2Cu;
+  constexpr uint32_t kBias2C80 = 0x2C802C80u;  // 2^-4 + 128*2^-14 -> (m - 128) * 2^-14 (exact 2^-13 of 0x6000)
+  const uint32_t r01 = __byte_perm(m4, kExp2C00, 0x5150u);
+  const uint32_t r23 = __byte_perm(m4, kExp2C00, 0x5352u);
+  const __half2 bias = *reinterpret_cast<const __half2*>(&kBias2C80);
+  *reinterpret_cast<__half2*>(&h01) = __hsub2(*reinterpret_cast<const __half2*>(&r01), bias);
+  *reinterpret_cast<__half2*>(&h23) = __hsub2(*reinterpret_cast<const __half2*>(&r23), bias);
+}
+
+template <int VTYPE, bool IS_QP, bool FAST_F16_ACC = false>
 __device__ __forceinline__ void pf_vtq_turing_decode_to_smem(
     const PfGemmArgs& a, const uint8_t* wbase, int r0_tile, int b, int B128,
     int lane, int q, int j, const quant::vtq::VtqSmemLut<VTYPE>& sm_lut, VtqTuringShA8& out) {
   float d_row_j;
   uint32_t mw[8];
   pf_vtq_turing_load_decode<VTYPE, IS_QP, true>(a, wbase, r0_tile, b, B128, lane, q, j, sm_lut, d_row_j, mw);
-  if (q == 0) out.d[j] = d_row_j * 16.0f;
+  if (q == 0) out.d[j] = d_row_j * (FAST_F16_ACC ? (16.0f * 8192.0f) : 16.0f);
   // VTQ 2x64 layout: mw[0..3] = half-0 [16*q .. 16*q+15] (half2 cols 8*q..8*q+7),
   //                  mw[4..7] = half-1 [64+16*q .. 64+16*q+15] (half2 cols 32+8*q..32+8*q+7).
   const int col_lo = q * 8;
@@ -1240,7 +1371,8 @@ __device__ __forceinline__ void pf_vtq_turing_decode_to_smem(
 #pragma unroll
   for (int w = 0; w < 4; ++w) {
     uint32_t h01, h23;
-    quant::vtq::bytes4_to_half2x2_0x6000(mw[w], h01, h23);
+    if constexpr (FAST_F16_ACC) pf_vtq_bytes4_to_h2x2_2m14(mw[w], h01, h23);
+    else                        quant::vtq::bytes4_to_half2x2_0x6000(mw[w], h01, h23);
     const int c0 = col_lo + w * 2;
     out.h[j][c0 ^ j] = h01;
     out.h[j][(c0 + 1) ^ j] = h23;
@@ -1248,19 +1380,21 @@ __device__ __forceinline__ void pf_vtq_turing_decode_to_smem(
 #pragma unroll
   for (int w = 0; w < 4; ++w) {
     uint32_t h01, h23;
-    quant::vtq::bytes4_to_half2x2_0x6000(mw[4 + w], h01, h23);
+    if constexpr (FAST_F16_ACC) pf_vtq_bytes4_to_h2x2_2m14(mw[4 + w], h01, h23);
+    else                        quant::vtq::bytes4_to_half2x2_0x6000(mw[4 + w], h01, h23);
     const int c0 = col_hi + w * 2;
     out.h[j][c0 ^ j] = h01;
     out.h[j][(c0 + 1) ^ j] = h23;
   }
 }
 
-template <int VTYPE, bool HILO, int NB, bool IS_QP>
+template <int VTYPE, bool HILO, int NB, bool IS_QP, bool FAST_F16_ACC = false>
 __device__ __forceinline__ void pf_vtq_turing_4way_body(
     const PfGemmArgs& a, const uint8_t* wbase,
     VtqTuringShA8 (&sm_a)[4], const quant::vtq::VtqSmemLut<VTYPE>& sm_lut,
     int subw, int wr0, int ntok,
     const int (&s_x)[64], const int (&s_o)[64], const float (&s_w)[64], const float (&s_s)[64]) {
+  constexpr bool kUseFastF16 = FAST_F16_ACC && !HILO;
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int q = (lane >> 2) & 3;
   const int j = (lane & 3) + 4 * (lane >> 4);
@@ -1293,7 +1427,7 @@ __device__ __forceinline__ void pf_vtq_turing_4way_body(
 #pragma unroll 1
   for (int b = 0; b < B128; ++b) {
     if (my_r0 < a.M) {
-      pf_vtq_turing_decode_to_smem<VTYPE, IS_QP>(a, wbase, my_r0, b, B128, lane, q, j, sm_lut, sm_a[subw]);
+      pf_vtq_turing_decode_to_smem<VTYPE, IS_QP, kUseFastF16>(a, wbase, my_r0, b, B128, lane, q, j, sm_lut, sm_a[subw]);
     }
     __syncthreads();
 
@@ -1305,10 +1439,16 @@ __device__ __forceinline__ void pf_vtq_turing_4way_body(
         const VtqTuringShA8& wa1 = sm_a[m16 * 2 + 1];
         const bool has_hi = (wr0 + m16 * 16 + 8 < a.M);
         float sub[NB][4];
+        uint32_t hsub[NB][2];
 #pragma unroll
         for (int nb = 0; nb < NB; ++nb) {
-          sub[nb][0] = 0.0f; sub[nb][1] = 0.0f; sub[nb][2] = 0.0f; sub[nb][3] = 0.0f;
+          if constexpr (kUseFastF16) {
+            hsub[nb][0] = 0u; hsub[nb][1] = 0u;
+          } else {
+            sub[nb][0] = 0.0f; sub[nb][1] = 0.0f; sub[nb][2] = 0.0f; sub[nb][3] = 0.0f;
+          }
         }
+        if constexpr (!kUseFastF16) { (void)hsub; }
 #pragma unroll
         for (int st4 = 0; st4 < 8; ++st4) {
           const int c0 = st4 * 8 + t4;
@@ -1323,12 +1463,22 @@ __device__ __forceinline__ void pf_vtq_turing_4way_body(
             const int64_t off = 4 * pf_x4(xr_col[nb], a.K) + xoff;
             const uint32_t bh0 = __ldg(xh_base + off);
             const uint32_t bh1 = __ldg(xh_base + off + 32);
-            vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0], sub[nb][1], sub[nb][2], sub[nb][3], a0, a1, a2, a3, bh0, bh1);
-            if constexpr (HILO) {
-              const uint32_t bl0 = __ldg(xl_base + off);
-              const uint32_t bl1 = __ldg(xl_base + off + 32);
-              vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0], sub[nb][1], sub[nb][2], sub[nb][3], a0, a1, a2, a3, bl0, bl1);
+            if constexpr (kUseFastF16) {
+              vx::gpu::mma_m16n8k16_f16_f16(hsub[nb][0], hsub[nb][1], a0, a1, a2, a3, bh0, bh1);
+            } else {
+              vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0], sub[nb][1], sub[nb][2], sub[nb][3], a0, a1, a2, a3, bh0, bh1);
+              if constexpr (HILO) {
+                const uint32_t bl0 = __ldg(xl_base + off);
+                const uint32_t bl1 = __ldg(xl_base + off + 32);
+                vx::gpu::mma_m16n8k16_f32_f16(sub[nb][0], sub[nb][1], sub[nb][2], sub[nb][3], a0, a1, a2, a3, bl0, bl1);
+              }
             }
+          }
+        }
+        if constexpr (kUseFastF16) {
+#pragma unroll
+          for (int nb = 0; nb < NB; ++nb) {
+            pf_turing_h2_unpack(hsub[nb][0], hsub[nb][1], sub[nb][0], sub[nb][1], sub[nb][2], sub[nb][3]);
           }
         }
         const float sc_lo = wa0.d[g_id];
@@ -1363,9 +1513,10 @@ __device__ __forceinline__ void pf_vtq_turing_4way_body(
   }
 }
 
-template <int VTYPE, bool HILO, bool IS_QP>
+template <int VTYPE, bool HILO, bool IS_QP, bool FAST_F16_ACC = false>
 __global__ void __launch_bounds__(256, 2)
 pf_gemm_vtq_turing_t64_kernel(const PfGemmArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tile_idx = static_cast<int>(blockIdx.y);
   const bool tiled = (a.tiles != nullptr);
   if (tiled && tile_idx >= a.n_tiles[0]) return;
@@ -1417,11 +1568,14 @@ pf_gemm_vtq_turing_t64_kernel(const PfGemmArgs a) {
   quant::vtq::init_vtq_smem_lut<VTYPE>(sm_lut, tid, 256);
   __syncthreads();
   const int wr0 = static_cast<int>(blockIdx.x) * 64 + rg * 32;
-  if (ntok <= 32) pf_vtq_turing_4way_body<VTYPE, HILO, 1, IS_QP>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
-  else            pf_vtq_turing_4way_body<VTYPE, HILO, 2, IS_QP>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  if (ntok <= 32) pf_vtq_turing_4way_body<VTYPE, HILO, 1, IS_QP, FAST_F16_ACC>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+  else            pf_vtq_turing_4way_body<VTYPE, HILO, 2, IS_QP, FAST_F16_ACC>(a, wbase, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_w, s_s);
+#else
+  (void)a;
+#endif
 }
 
-template <int VTYPE, int NB, bool IS_QP>
+template <int VTYPE, int NB, bool IS_QP, bool FAST_F16_ACC = false>
 __device__ __forceinline__ void pf_vtq_turing_gu_silu_body(
     const PfGemmArgs& a, const uint8_t* wbase_my,
     VtqTuringShA8 (&sm_a)[4], const quant::vtq::VtqSmemLut<VTYPE>& sm_lut,
@@ -1459,17 +1613,24 @@ __device__ __forceinline__ void pf_vtq_turing_gu_silu_body(
 #pragma unroll 1
   for (int b = 0; b < B128; ++b) {
     if (my_r0 < a.M) {
-      pf_vtq_turing_decode_to_smem<VTYPE, IS_QP>(a, wbase_my, my_r0, b, B128, lane, q, j, sm_lut, sm_a[subw]);
+      pf_vtq_turing_decode_to_smem<VTYPE, IS_QP, FAST_F16_ACC>(a, wbase_my, my_r0, b, B128, lane, q, j, sm_lut, sm_a[subw]);
     }
     __syncthreads();
 
     if (active_t && wr0 < a.M) {
       float sub_g[NB][4], sub_u[NB][4];
+      uint32_t hsub_g[NB][2], hsub_u[NB][2];
 #pragma unroll
       for (int nb = 0; nb < NB; ++nb) {
-        sub_g[nb][0] = 0.0f; sub_g[nb][1] = 0.0f; sub_g[nb][2] = 0.0f; sub_g[nb][3] = 0.0f;
-        sub_u[nb][0] = 0.0f; sub_u[nb][1] = 0.0f; sub_u[nb][2] = 0.0f; sub_u[nb][3] = 0.0f;
+        if constexpr (FAST_F16_ACC) {
+          hsub_g[nb][0] = 0u; hsub_g[nb][1] = 0u;
+          hsub_u[nb][0] = 0u; hsub_u[nb][1] = 0u;
+        } else {
+          sub_g[nb][0] = 0.0f; sub_g[nb][1] = 0.0f; sub_g[nb][2] = 0.0f; sub_g[nb][3] = 0.0f;
+          sub_u[nb][0] = 0.0f; sub_u[nb][1] = 0.0f; sub_u[nb][2] = 0.0f; sub_u[nb][3] = 0.0f;
+        }
       }
+      if constexpr (!FAST_F16_ACC) { (void)hsub_g; (void)hsub_u; }
 #pragma unroll
       for (int st4 = 0; st4 < 8; ++st4) {
         const int c0 = st4 * 8 + t4;
@@ -1490,8 +1651,20 @@ __device__ __forceinline__ void pf_vtq_turing_gu_silu_body(
           const int64_t off = 4 * pf_x4(xr_col[nb], a.K) + xoff;
           const uint32_t bh0 = __ldg(xh_base + off);
           const uint32_t bh1 = __ldg(xh_base + off + 32);
-          vx::gpu::mma_m16n8k16_f32_f16(sub_g[nb][0], sub_g[nb][1], sub_g[nb][2], sub_g[nb][3], ga0, ga1, ga2, ga3, bh0, bh1);
-          vx::gpu::mma_m16n8k16_f32_f16(sub_u[nb][0], sub_u[nb][1], sub_u[nb][2], sub_u[nb][3], ua0, ua1, ua2, ua3, bh0, bh1);
+          if constexpr (FAST_F16_ACC) {
+            vx::gpu::mma_m16n8k16_f16_f16(hsub_g[nb][0], hsub_g[nb][1], ga0, ga1, ga2, ga3, bh0, bh1);
+            vx::gpu::mma_m16n8k16_f16_f16(hsub_u[nb][0], hsub_u[nb][1], ua0, ua1, ua2, ua3, bh0, bh1);
+          } else {
+            vx::gpu::mma_m16n8k16_f32_f16(sub_g[nb][0], sub_g[nb][1], sub_g[nb][2], sub_g[nb][3], ga0, ga1, ga2, ga3, bh0, bh1);
+            vx::gpu::mma_m16n8k16_f32_f16(sub_u[nb][0], sub_u[nb][1], sub_u[nb][2], sub_u[nb][3], ua0, ua1, ua2, ua3, bh0, bh1);
+          }
+        }
+      }
+      if constexpr (FAST_F16_ACC) {
+#pragma unroll
+        for (int nb = 0; nb < NB; ++nb) {
+          pf_turing_h2_unpack(hsub_g[nb][0], hsub_g[nb][1], sub_g[nb][0], sub_g[nb][1], sub_g[nb][2], sub_g[nb][3]);
+          pf_turing_h2_unpack(hsub_u[nb][0], hsub_u[nb][1], sub_u[nb][0], sub_u[nb][1], sub_u[nb][2], sub_u[nb][3]);
         }
       }
       const float sg_lo = sm_a[0].d[g_id], sg_hi = has_hi ? sm_a[2].d[g_id] : 0.0f;
@@ -1532,9 +1705,10 @@ __device__ __forceinline__ void pf_vtq_turing_gu_silu_body(
   }
 }
 
-template <int VTYPE, bool IS_QP>
+template <int VTYPE, bool IS_QP, bool FAST_F16_ACC = false>
 __global__ void __launch_bounds__(256, 2)
 pf_gemm_vtq_turing_gu_silu_kernel(const PfGemmArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tile_idx = static_cast<int>(blockIdx.y);
   if (tile_idx >= a.n_tiles[0]) return;
   __shared__ VtqTuringShA8 sm_a[2][4];
@@ -1567,8 +1741,11 @@ pf_gemm_vtq_turing_gu_silu_kernel(const PfGemmArgs a) {
   }
   __syncthreads();
   const int wr0 = static_cast<int>(blockIdx.x) * 32 + rg * 16;
-  if (ntok <= 32) pf_vtq_turing_gu_silu_body<VTYPE, 1, IS_QP>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
-  else            pf_vtq_turing_gu_silu_body<VTYPE, 2, IS_QP>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
+  if (ntok <= 32) pf_vtq_turing_gu_silu_body<VTYPE, 1, IS_QP, FAST_F16_ACC>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
+  else            pf_vtq_turing_gu_silu_body<VTYPE, 2, IS_QP, FAST_F16_ACC>(a, wbase_my, sm_a[rg], sm_lut, subw, wr0, ntok, s_x, s_o, s_s);
+#else
+  (void)a;
+#endif
 }
 
 }  // namespace turing_pf_detail
@@ -1587,24 +1764,37 @@ inline bool try_launch_pf_ggml(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t
         turing_pf_detail::compiled_turing_pf_sm75()) {
       int dev = 0;
       if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+      constexpr bool kAllowFastF16 = !HILO && (T != T_F16) && (T != T_BF16);
+      const bool fast_f16 = kAllowFastF16 && vx::gpu::query_device_exec_info(dev, s).acc_f32_halved;
       static std::atomic<bool> s_carved[64]{};
       if (!s_carved[dev].exchange(true, std::memory_order_relaxed)) {
         (void)cudaFuncSetAttribute(
-            reinterpret_cast<const void*>(turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, HILO>),
+            reinterpret_cast<const void*>(turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, HILO, false>),
             cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        if constexpr (kAllowFastF16) {
+          (void)cudaFuncSetAttribute(
+              reinterpret_cast<const void*>(turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, HILO, true>),
+              cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        }
         (void)cudaGetLastError();
       }
+      auto launch_gg = [&](dim3 g64) {
+        const size_t smem = turing_pf_detail::pf_ggml_turing_dyn_smem<T>();
+        if constexpr (kAllowFastF16) {
+          if (fast_f16) {
+            turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, HILO, true><<<g64, kPfThreads, smem, s>>>(a);
+            return;
+          }
+        }
+        turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, HILO, false><<<g64, kPfThreads, smem, s>>>(a);
+      };
       if (a.tiles && a.n_tiles &&
           (vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles) || vx::gpu::pf_tpep_is_bucketed_ntiles(a.n_tiles))) {
-        const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
-        turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, HILO>
-            <<<g64, kPfThreads, turing_pf_detail::pf_ggml_turing_dyn_smem<T>(), s>>>(a);
+        launch_gg(dim3(static_cast<unsigned>((a.M + 63) / 64), grid.y));
         return true;
       }
       if (!a.tiles && a.w && a.n_tok > 0 && a.M >= 64) {
-        const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), static_cast<unsigned>((a.n_tok + 63) / 64));
-        turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, HILO>
-            <<<g64, kPfThreads, turing_pf_detail::pf_ggml_turing_dyn_smem<T>(), s>>>(a);
+        launch_gg(dim3(static_cast<unsigned>((a.M + 63) / 64), static_cast<unsigned>((a.n_tok + 63) / 64)));
         return true;
       }
     }
@@ -1632,23 +1822,35 @@ inline bool try_launch_pf_fitq(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t
       turing_pf_detail::compiled_turing_pf_sm75()) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    const bool fast_f16 = !HILO && vx::gpu::query_device_exec_info(dev, s).acc_f32_halved;
     static std::atomic<bool> s_carved[64]{};
     if (!s_carved[dev].exchange(true, std::memory_order_relaxed)) {
       (void)cudaFuncSetAttribute(
-          reinterpret_cast<const void*>(turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<FTYPE, HILO>),
+          reinterpret_cast<const void*>(turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<FTYPE, HILO, false>),
           cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+      if constexpr (!HILO) {
+        (void)cudaFuncSetAttribute(
+            reinterpret_cast<const void*>(turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<FTYPE, HILO, true>),
+            cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+      }
       (void)cudaGetLastError();
     }
+    auto launch_fq = [&](dim3 g64) {
+      const size_t smem = turing_pf_detail::pf_fitq_turing_dyn_smem<FTYPE>();
+      if constexpr (!HILO) {
+        if (fast_f16) {
+          turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<FTYPE, HILO, true><<<g64, kPfThreads, smem, s>>>(a);
+          return;
+        }
+      }
+      turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<FTYPE, HILO, false><<<g64, kPfThreads, smem, s>>>(a);
+    };
     if (a.tiles && a.n_tiles && vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles)) {
-      const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
-      turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<FTYPE, HILO>
-          <<<g64, kPfThreads, turing_pf_detail::pf_fitq_turing_dyn_smem<FTYPE>(), s>>>(a);
+      launch_fq(dim3(static_cast<unsigned>((a.M + 63) / 64), grid.y));
       return true;
     }
     if (!a.tiles && a.w && a.n_tok > 0 && a.M >= 64) {
-      const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), static_cast<unsigned>((a.n_tok + 63) / 64));
-      turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<FTYPE, HILO>
-          <<<g64, kPfThreads, turing_pf_detail::pf_fitq_turing_dyn_smem<FTYPE>(), s>>>(a);
+      launch_fq(dim3(static_cast<unsigned>((a.M + 63) / 64), static_cast<unsigned>((a.n_tok + 63) / 64)));
       return true;
     }
   }
@@ -1662,16 +1864,26 @@ inline bool try_launch_pf_vtq(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t 
       a.fitq_prerot != 0 && (!is_qp || (a.M % 8) == 0) &&
       (a.row_bytes & 1) == 0 && (a.w_off & 1) == 0 &&
       turing_pf_detail::compiled_turing_pf_sm75()) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    const bool fast_f16 = !HILO && vx::gpu::query_device_exec_info(dev, s).acc_f32_halved;
+    auto launch_vq = [&](dim3 g64) {
+      if constexpr (!HILO) {
+        if (fast_f16) {
+          if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<VTYPE, HILO, true, true><<<g64, 256, 0, s>>>(a);
+          else       turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<VTYPE, HILO, false, true><<<g64, 256, 0, s>>>(a);
+          return;
+        }
+      }
+      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<VTYPE, HILO, true, false><<<g64, 256, 0, s>>>(a);
+      else       turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<VTYPE, HILO, false, false><<<g64, 256, 0, s>>>(a);
+    };
     if (a.tiles && a.n_tiles && vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles)) {
-      const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
-      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<VTYPE, HILO, true><<<g64, 256, 0, s>>>(a);
-      else       turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<VTYPE, HILO, false><<<g64, 256, 0, s>>>(a);
+      launch_vq(dim3(static_cast<unsigned>((a.M + 63) / 64), grid.y));
       return true;
     }
     if (!a.tiles && a.w && a.n_tok > 0 && a.M >= 64) {
-      const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), static_cast<unsigned>((a.n_tok + 63) / 64));
-      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<VTYPE, HILO, true><<<g64, 256, 0, s>>>(a);
-      else       turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<VTYPE, HILO, false><<<g64, 256, 0, s>>>(a);
+      launch_vq(dim3(static_cast<unsigned>((a.M + 63) / 64), static_cast<unsigned>((a.n_tok + 63) / 64)));
       return true;
     }
   }
@@ -1688,12 +1900,20 @@ inline bool try_launch_pf_vtq_gu_silu(const vx::kern::PfGemmArgs& a, int64_t sla
       a.mode == vx::kern::PF_OUT_STORE && a.epi == vx::kern::EPI_NONE && hbuf != nullptr &&
       vx::gpu::pf_tpep_is_t64_ntiles(a.n_tiles) &&
       turing_pf_detail::compiled_turing_pf_sm75()) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    const bool fast_f16 = vx::gpu::query_device_exec_info(dev, s).acc_f32_halved;
     vx::kern::PfGemmArgs af = a;
     af.w_off = slab_gu;
     af.y = hbuf;
     const dim3 g32(static_cast<unsigned>((a.M + 31) / 32), grid.y);
-    if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_gu_silu_kernel<VTYPE, true><<<g32, 256, 0, s>>>(af);
-    else       turing_pf_detail::pf_gemm_vtq_turing_gu_silu_kernel<VTYPE, false><<<g32, 256, 0, s>>>(af);
+    if (fast_f16) {
+      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_gu_silu_kernel<VTYPE, true, true><<<g32, 256, 0, s>>>(af);
+      else       turing_pf_detail::pf_gemm_vtq_turing_gu_silu_kernel<VTYPE, false, true><<<g32, 256, 0, s>>>(af);
+    } else {
+      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_gu_silu_kernel<VTYPE, true, false><<<g32, 256, 0, s>>>(af);
+      else       turing_pf_detail::pf_gemm_vtq_turing_gu_silu_kernel<VTYPE, false, false><<<g32, 256, 0, s>>>(af);
+    }
     return true;
   }
   return false;
@@ -1707,6 +1927,9 @@ inline bool try_launch_pf_kcheck_t64(uint32_t type, vx::kern::PfGemmArgs a, dim3
   }
   const dim3 g64(static_cast<unsigned>((a.M + 63) / 64), grid.y);
   const bool hilo = (a.hilo != 0) && (a.xl != nullptr);
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+  const bool fast_f16 = !hilo && vx::gpu::query_device_exec_info(dev, s).acc_f32_halved;
   if (quant::vtq::is_vtq(static_cast<int>(type))) {
     const bool is_qp = (a.fitq_sp != 0);
     if (a.fitq_prerot == 0 || (is_qp && (a.M % 8) != 0)) return false;
@@ -1714,11 +1937,14 @@ inline bool try_launch_pf_kcheck_t64(uint32_t type, vx::kern::PfGemmArgs a, dim3
 #define XPK_VQ(V)                                                                                                     \
   case V:                                                                                                             \
     if (hilo) {                                                                                                       \
-      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, true, true><<<g64, 256, 0, s>>>(a);               \
-      else       turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, true, false><<<g64, 256, 0, s>>>(a);              \
+      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, true, true, false><<<g64, 256, 0, s>>>(a);        \
+      else       turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, true, false, false><<<g64, 256, 0, s>>>(a);       \
+    } else if (fast_f16) {                                                                                            \
+      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, false, true, true><<<g64, 256, 0, s>>>(a);        \
+      else       turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, false, false, true><<<g64, 256, 0, s>>>(a);       \
     } else {                                                                                                          \
-      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, false, true><<<g64, 256, 0, s>>>(a);              \
-      else       turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, false, false><<<g64, 256, 0, s>>>(a);             \
+      if (is_qp) turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, false, true, false><<<g64, 256, 0, s>>>(a);       \
+      else       turing_pf_detail::pf_gemm_vtq_turing_t64_kernel<V, false, false, false><<<g64, 256, 0, s>>>(a);      \
     }                                                                                                                 \
     return true;
       XPK_VQ(quant::vtq::kVTQ_T2) XPK_VQ(quant::vtq::kVTQ_T2P5) XPK_VQ(quant::vtq::kVTQ_T3)
@@ -1733,10 +1959,13 @@ inline bool try_launch_pf_kcheck_t64(uint32_t type, vx::kern::PfGemmArgs a, dim3
 #define XPK_FQ(T)                                                                                                     \
   case T:                                                                                                             \
     if (hilo)                                                                                                         \
-      turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<T, true>                                                       \
+      turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<T, true, false>                                                \
+          <<<g64, kPfThreads, turing_pf_detail::pf_fitq_turing_dyn_smem<T>(), s>>>(a);                                \
+    else if (fast_f16)                                                                                                \
+      turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<T, false, true>                                                \
           <<<g64, kPfThreads, turing_pf_detail::pf_fitq_turing_dyn_smem<T>(), s>>>(a);                                \
     else                                                                                                              \
-      turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<T, false>                                                      \
+      turing_pf_detail::pf_gemm_fitq_turing_t64_kernel<T, false, false>                                               \
           <<<g64, kPfThreads, turing_pf_detail::pf_fitq_turing_dyn_smem<T>(), s>>>(a);                                \
     return true;
       XPK_FQ(T_FITQ_T2) XPK_FQ(T_FITQ_T2P5) XPK_FQ(T_FITQ_T3) XPK_FQ(T_FITQ_T3P5) XPK_FQ(T_FITQ_T4) XPK_FQ(T_FITQ_T5)
@@ -1748,10 +1977,13 @@ inline bool try_launch_pf_kcheck_t64(uint32_t type, vx::kern::PfGemmArgs a, dim3
 #define XPK_GG(T)                                                                                                     \
   case T:                                                                                                             \
     if (hilo)                                                                                                         \
-      turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, true>                                                       \
+      turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, true, false>                                                \
+          <<<g64, kPfThreads, turing_pf_detail::pf_ggml_turing_dyn_smem<T>(), s>>>(a);                                \
+    else if (fast_f16 && (T != T_F16) && (T != T_BF16))                                                               \
+      turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, false, true>                                                \
           <<<g64, kPfThreads, turing_pf_detail::pf_ggml_turing_dyn_smem<T>(), s>>>(a);                                \
     else                                                                                                              \
-      turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, false>                                                      \
+      turing_pf_detail::pf_gemm_ggml_turing_t64_kernel<T, false, false>                                               \
           <<<g64, kPfThreads, turing_pf_detail::pf_ggml_turing_dyn_smem<T>(), s>>>(a);                                \
     return true;
     XPK_GG(T_IQ2_S) XPK_GG(T_IQ4_NL) XPK_GG(T_Q2_0) XPK_GG(T_IQ4_XS) XPK_GG(T_IQ3_XXS) XPK_GG(T_IQ3_S)

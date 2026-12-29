@@ -24,6 +24,7 @@
 
 #include "core/error.h"
 #include "fitq/fitq_file.h"
+#include "fitq/fitq2_file.h"
 #include "gguf/gguf.h"
 #include "llama/unicode-data.h"
 #include "platform/platform.h"
@@ -1923,6 +1924,24 @@ VocabData load_vocab_hf_tokenizer_json(const fs::path& tok_json_path, const fs::
 }
 
 VocabData load_vocab_gguf(const gguf::ModelFiles& mf) {
+  if (mf.is_fitq2() && mf.fitq2()) {
+    const auto* f2 = mf.fitq2();
+    const fs::path folder = f2->folder();
+    const fs::path tk_p = folder / "tekken.json";
+    const fs::path tj_p = folder / "tokenizer.json";
+    std::error_code ec;
+    if (fs::is_regular_file(tk_p, ec)) {
+      return load_vocab_tekken_json_impl(tk_p, folder, nullptr);
+    }
+    if (fs::is_regular_file(folder / "vocab.json", ec)) {
+      return load_vocab_dir_impl(folder, nullptr);
+    }
+    if (fs::is_regular_file(tj_p, ec)) {
+      return load_vocab_hf_tokenizer_json_impl(tj_p, folder, nullptr);
+    }
+    fail("tokenizer: FITQ 2.0 model folder '{}' has no tekken.json, vocab.json, or tokenizer.json",
+         platform::path_to_utf8(folder));
+  }
   if (mf.is_fitq()) {
     const auto* ff = mf.fitq();
     VocabData v;

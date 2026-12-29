@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -46,6 +47,32 @@ inline size_t ple_active_copy_bytes(size_t in_bytes,
   const size_t row_stride = has_vram_ple ? ple_id_stride : ple_stride;
   const size_t need = ple_off_b + row_stride * rows;
   return std::min(in_bytes, need);
+}
+
+// Decide whether S7 late-PLE overlap (s7_ple_wait_copy_kernel) should activate (A2).
+// Default (unset VX_S7_LATE_PLE): activates ONLY for SSD-backed PLE (has_ple_reader == true)
+// where disk read latency genuinely needs async overlap behind layers 0..ple_layer-1.
+// RAM-resident PLE (has_ple_tab && !has_ple_reader) uses the <5 us inline memcpy + async DMA
+// path with zero Linux CFS contention against S3 cpu_lane busy-spin.
+// Explicit VX_S7_LATE_PLE=1 opts RAM-resident PLE into late-PLE overlap; VX_S7_LATE_PLE=0 disables it.
+inline bool should_enable_s7_late_ple(bool wddm_driver,
+                                      bool s7_opt_on,
+                                      bool s3_tier,
+                                      int ple_layer,
+                                      bool has_ple_reader,
+                                      bool has_ple_tab,
+                                      bool has_vram_ple,
+                                      bool has_stage_dev,
+                                      const char* env_s7_late_ple = nullptr) noexcept {
+  if (wddm_driver || !s7_opt_on || s3_tier || ple_layer <= 0 || has_vram_ple || !has_stage_dev) {
+    return false;
+  }
+  if (env_s7_late_ple && *env_s7_late_ple) {
+    const int v = std::atoi(env_s7_late_ple);
+    if (v == 0) return false;
+    return has_ple_reader || has_ple_tab;
+  }
+  return has_ple_reader;
 }
 
 // Persistent double-buffered Host-RAM PLE gather worker (NUMA-aware on Linux, portable C++20).

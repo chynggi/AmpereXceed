@@ -2,6 +2,7 @@
 #include "kern/dense_gemv_dec.cuh"
 #include "kern/fitq_dense_gemv.cuh"
 #include "kern/vtq_dense_gemv.cuh"
+#include "kern/xq_moe_gemv.cuh"
 
 namespace vx::kern::dense {
 
@@ -572,6 +573,10 @@ inline void launch_gemv2_t16_ep_impl(int type, const GemvArgs& a, const EP& ep, 
 
 template <class EP>
 inline void launch_gemv2_ep_impl(int type, const GemvArgs& a, int T, const EP& ep, cudaStream_t st) {
+  if (xq_k::is_xq_blk128(type)) {
+    xq_k::launch_xq_gemv2<EP>(type, a, T, st, ep);
+    return;
+  }
   switch (type) {
     case T_F16: gemv2_launch_f<T_F16, EP>(a, T, st, ep); break;
     case T_BF16: gemv2_launch_f<T_BF16, EP>(a, T, st, ep); break;

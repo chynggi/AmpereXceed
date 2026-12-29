@@ -30,6 +30,7 @@ inline constexpr int kSlicedTopKMaxK = 64;
 inline constexpr int kSlicedTopKStride = kSlicedTopKMaxK + 3;
 static_assert(kSlicedTopKStride == kTopK64ShardStrideU64, "sliced and TP shard strides must match");
 inline constexpr int kSlicedStage1MaxCand = 256;
+inline constexpr int kSlicedMaxSlicePen = 256;
 
 enum SlicedBuildMode : int {
   kSlicedNone = 0,
@@ -46,8 +47,9 @@ inline bool sliced_topk_env_on() {
   return on;
 }
 
-__device__ __forceinline__ int sliced_job_mode(const BuildJob& j, const Params& p, int eff_cap) {
-  if (j.mask >= 0 || j.pen_n > 0) return kSlicedNone;
+__device__ __forceinline__ int sliced_job_mode(const BuildJob& j, const Params& p, int eff_cap,
+                                               bool allow_mask_pen = true) {
+  if (!allow_mask_pen && (j.mask >= 0 || j.pen_n > 0)) return kSlicedNone;
   if (!(p.temperature > 0.f)) return kSlicedNone;
   if (p.min_p > 1.f || (j.drafter != 0 && p.q_min_p > 1.f)) return kSlicedNone;
   if (p.top_k > 0) {
@@ -62,13 +64,33 @@ __device__ __forceinline__ int sliced_job_mode(const BuildJob& j, const Params& 
   return kSlicedNone;
 }
 
+__device__ __forceinline__ float sliced_apply_pen(
+    int t, float z, bool has_slice_pen, uint32_t n_slice_pen,
+    const uint32_t* s_pen_bloom, const int32_t* s_pt, const int32_t* s_pc,
+    float p_rep, float p_freq, float p_pres) {
+  if (!has_slice_pen || !finite(z)) return z;
+  if (((s_pen_bloom[(t >> 5) & 7] >> (t & 31)) & 1u) == 0u) return z;
+  for (uint32_t pi = 0u; pi < n_slice_pen; ++pi) {
+    if (s_pt[pi] == t) {
+      float v = z > 0.f ? fdiv(z, p_rep) : fmul(z, p_rep);
+      z = fsub(v, fadd(fmul(static_cast<float>(s_pc[pi]), p_freq), p_pres));
+      if (!finite(z)) return z;
+    }
+  }
+  return z;
+}
+
 // Stage 1: grid = (kSlicedTopKSlices, n_jobs), block = 256.
-// Handles all 3 sliced modes with 128-bit float4 vectorized loads (L1-resident ~31 KB/CTA).
-__global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
+// Fuses grammar bitmask (`j.mask >= 0`) and repetition/frequency/presence penalties (`j.pen_n > 0`)
+// directly into Pass 1/Pass 2 while keeping `rows` strictly READ-ONLY (zero double-penalty on fallback!).
+__global__ void __launch_bounds__(256, 2) ds_topk_sliced_stage1_kernel(
     const BuildJob* __restrict__ jobs, const Params* __restrict__ params,
     const float* __restrict__ rows, int V, int cap,
     uint64_t* __restrict__ part_keys, uint32_t* __restrict__ part_fallback,
-    int vocab_off = 0) {
+    int vocab_off = 0,
+    const uint32_t* __restrict__ masks = nullptr,
+    const int32_t* __restrict__ pen_tok = nullptr,
+    const int32_t* __restrict__ pen_cnt = nullptr) {
   const int slice = static_cast<int>(blockIdx.x);
   const int jidx = static_cast<int>(blockIdx.y);
   const int tid = static_cast<int>(threadIdx.x);
@@ -77,8 +99,10 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
   const BuildJob j = jobs[jidx];
   const Params p = params[j.param];
   const int eff_cap = min(p.cap, cap);
-  const int mode = sliced_job_mode(j, p, eff_cap);
-  if (mode == kSlicedNone) {
+  const bool have_mask_pen_ptrs = (j.mask < 0 || masks != nullptr) &&
+                                  (j.pen_n <= 0 || (pen_tok != nullptr && pen_cnt != nullptr));
+  const int mode = sliced_job_mode(j, p, eff_cap, have_mask_pen_ptrs);
+  if (mode == kSlicedNone || !have_mask_pen_ptrs) {
     if (slice == 0 && tid == 0) part_fallback[jidx] = 1u;
     return;
   }
@@ -93,6 +117,9 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
   const int v_lo = min(slice * per, V);
   const int v_hi = min(v_lo + per, V);
   const float* __restrict__ w = rows + static_cast<size_t>(j.row) * V;
+  const uint32_t* __restrict__ mask_row =
+      (j.mask >= 0) ? (masks + static_cast<size_t>(j.mask) * ((V + 31) / 32)) : nullptr;
+  const bool pen_active = (j.pen_n > 0) && (p.rep != 1.f || p.freq != 0.f || p.pres != 0.f);
   const int v_lo4 = (v_lo + 3) & ~3;
   const int v_hi4 = v_hi & ~3;
   const bool aligned16 = (v_hi4 > v_lo4) && ((reinterpret_cast<uintptr_t>(w + v_lo4) & 15u) == 0u);
@@ -102,6 +129,10 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
 
   __shared__ uint32_t s_hist[kHist];
   __shared__ uint64_t s_keys[kSlicedStage1MaxCand];
+  __shared__ int32_t s_pt[kSlicedMaxSlicePen];
+  __shared__ int32_t s_pc[kSlicedMaxSlicePen];
+  __shared__ uint32_t s_pen_bloom[8];
+  __shared__ uint32_t s_npen;
   __shared__ float s_wmx[8];
   __shared__ uint32_t s_wnfin[8];
   __shared__ double s_wsum[8];
@@ -119,22 +150,62 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
   if (need_hist) {
     for (int i = tid; i < kHist; i += 256) s_hist[i] = 0u;
   }
+  if (tid < 8) s_pen_bloom[tid] = 0u;
   if (tid == 0) {
     s_cnt = 0u;
     s_bad = 0u;
     s_kmin = 0u;
     s_ncand = 0u;
+    s_npen = 0u;
     s_mx = neg_inf();
     s_drop_mx = neg_inf();
     s_nfin = 0u;
   }
   __syncthreads();
 
-  // Pass 1: 128-bit float4 vectorized load across [v_lo, v_hi), populating L1 cache + histogram and/or (mx_s, nfin_s).
+  // Compact slice-local penalty entries into SMEM + 256-bit bloom filter for O(1) skip on unpenalized tokens.
+  if (pen_active) {
+    for (int i = tid; i < j.pen_n; i += 256) {
+      const int32_t gt = __ldg(pen_tok + j.pen_off + i);
+      const int32_t lt = gt - vocab_off;
+      if (lt >= v_lo && lt < v_hi) {
+        const uint32_t pos = atomicAdd(&s_npen, 1u);
+        if (pos < static_cast<uint32_t>(kSlicedMaxSlicePen)) {
+          s_pt[pos] = lt;
+          s_pc[pos] = __ldg(pen_cnt + j.pen_off + i);
+          atomicOr(&s_pen_bloom[(lt >> 5) & 7], 1u << (lt & 31));
+        } else {
+          atomicOr(&s_bad, 1u);
+        }
+      }
+    }
+    __syncthreads();
+    if (s_bad) {
+      if (tid == 0) atomicOr(&part_fallback[jidx], 1u);
+      return;
+    }
+  }
+  const uint32_t n_slice_pen = s_npen;
+  const bool has_slice_pen = (n_slice_pen > 0u);
+  const bool mask_vec4 = (mask_row != nullptr) && ((vocab_off & 3) == 0);
+  const float p_rep = p.rep;
+  const float p_freq = p.freq;
+  const float p_pres = p.pres;
+  const int p_top_k = p.top_k;
+
+  auto mask_allowed_scalar = [&](int t) -> bool {
+    if (!mask_row) return true;
+    const int gt = vocab_off + t;
+    return ((__ldg(mask_row + (gt >> 5)) >> (gt & 31)) & 1u) != 0u;
+  };
+
+  // Pass 1: 128-bit float4 vectorized load across [v_lo, v_hi), applying mask & penalties read-only in registers.
   uint32_t local_bad = 0u;
   float t_mx = neg_inf();
   uint32_t t_nfin = 0u;
-  auto proc_pass1 = [&](float z) {
+  auto proc_pass1 = [&](int t, float z_raw, bool allowed) {
+    if (!allowed) return;
+    const float z = sliced_apply_pen(t, z_raw, has_slice_pen, n_slice_pen, s_pen_bloom, s_pt, s_pc, p_rep, p_freq, p_pres);
     if (finite(z)) {
       const float sc = fmul(z, inv_t);
       if (!finite(sc)) {
@@ -149,17 +220,36 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
     }
   };
   if (aligned16) {
-    if (v_lo + tid < min(v_lo4, v_hi)) proc_pass1(w[v_lo + tid]);
-    for (int vi = tid; vi < n_vec; vi += 256) {
-      const float4 v = __ldg(w4 + vi);
-      proc_pass1(v.x);
-      proc_pass1(v.y);
-      proc_pass1(v.z);
-      proc_pass1(v.w);
+    if (v_lo + tid < min(v_lo4, v_hi)) {
+      const int t = v_lo + tid;
+      proc_pass1(t, w[t], mask_allowed_scalar(t));
     }
-    if (v_hi4 + tid < v_hi) proc_pass1(w[v_hi4 + tid]);
+    for (int vi = tid; vi < n_vec; vi += 256) {
+      const int base_t = v_lo4 + (vi << 2);
+      uint32_t m4 = 0xfu;
+      if (mask_vec4) {
+        const int gbase = vocab_off + base_t;
+        m4 = (__ldg(mask_row + (gbase >> 5)) >> (gbase & 31)) & 0xfu;
+        if (m4 == 0u) continue;
+      } else if (mask_row) {
+        m4 = (mask_allowed_scalar(base_t + 0) ? 1u : 0u) |
+             (mask_allowed_scalar(base_t + 1) ? 2u : 0u) |
+             (mask_allowed_scalar(base_t + 2) ? 4u : 0u) |
+             (mask_allowed_scalar(base_t + 3) ? 8u : 0u);
+        if (m4 == 0u) continue;
+      }
+      const float4 v = __ldg(w4 + vi);
+      proc_pass1(base_t + 0, v.x, (m4 & 1u) != 0u);
+      proc_pass1(base_t + 1, v.y, (m4 & 2u) != 0u);
+      proc_pass1(base_t + 2, v.z, (m4 & 4u) != 0u);
+      proc_pass1(base_t + 3, v.w, (m4 & 8u) != 0u);
+    }
+    if (v_hi4 + tid < v_hi) {
+      const int t = v_hi4 + tid;
+      proc_pass1(t, w[t], mask_allowed_scalar(t));
+    }
   } else {
-    for (int t = v_lo + tid; t < v_hi; t += 256) proc_pass1(w[t]);
+    for (int t = v_lo + tid; t < v_hi; t += 256) proc_pass1(t, w[t], mask_allowed_scalar(t));
   }
   if (local_bad) atomicOr(&s_bad, 1u);
   if (need_stats) {
@@ -192,7 +282,7 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
     s_nfin = nf;
   }
 
-  const int K = (mode == kSlicedTopK) ? p.top_k : kSlicedTopKMaxK;
+  const int K = (mode == kSlicedTopK) ? p_top_k : kSlicedTopKMaxK;
   if (need_hist && tid == 0) {
     uint32_t tot = 0u;
     uint32_t lo = 0u;
@@ -232,7 +322,9 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
   float t_drop_mx = neg_inf();
   const bool run_pass2 = (need_hist && ncand > 0u) || (need_stats && slice_nfin > 0u);
   if (run_pass2) {
-    auto proc_pass2 = [&](int t, float z) {
+    auto proc_pass2 = [&](int t, float z_raw, bool allowed) {
+      if (!allowed) return;
+      const float z = sliced_apply_pen(t, z_raw, has_slice_pen, n_slice_pen, s_pen_bloom, s_pt, s_pc, p_rep, p_freq, p_pres);
       if (finite(z)) {
         const float sc = fmul(z, inv_t);
         if (need_stats) {
@@ -253,18 +345,36 @@ __global__ void __launch_bounds__(256) ds_topk_sliced_stage1_kernel(
       }
     };
     if (aligned16) {
-      if (v_lo + tid < min(v_lo4, v_hi)) proc_pass2(v_lo + tid, w[v_lo + tid]);
-      for (int vi = tid; vi < n_vec; vi += 256) {
-        const float4 v = __ldg(w4 + vi);
-        const int base_t = v_lo4 + (vi << 2);
-        proc_pass2(base_t + 0, v.x);
-        proc_pass2(base_t + 1, v.y);
-        proc_pass2(base_t + 2, v.z);
-        proc_pass2(base_t + 3, v.w);
+      if (v_lo + tid < min(v_lo4, v_hi)) {
+        const int t = v_lo + tid;
+        proc_pass2(t, w[t], mask_allowed_scalar(t));
       }
-      if (v_hi4 + tid < v_hi) proc_pass2(v_hi4 + tid, w[v_hi4 + tid]);
+      for (int vi = tid; vi < n_vec; vi += 256) {
+        const int base_t = v_lo4 + (vi << 2);
+        uint32_t m4 = 0xfu;
+        if (mask_vec4) {
+          const int gbase = vocab_off + base_t;
+          m4 = (__ldg(mask_row + (gbase >> 5)) >> (gbase & 31)) & 0xfu;
+          if (m4 == 0u) continue;
+        } else if (mask_row) {
+          m4 = (mask_allowed_scalar(base_t + 0) ? 1u : 0u) |
+               (mask_allowed_scalar(base_t + 1) ? 2u : 0u) |
+               (mask_allowed_scalar(base_t + 2) ? 4u : 0u) |
+               (mask_allowed_scalar(base_t + 3) ? 8u : 0u);
+          if (m4 == 0u) continue;
+        }
+        const float4 v = __ldg(w4 + vi);
+        proc_pass2(base_t + 0, v.x, (m4 & 1u) != 0u);
+        proc_pass2(base_t + 1, v.y, (m4 & 2u) != 0u);
+        proc_pass2(base_t + 2, v.z, (m4 & 4u) != 0u);
+        proc_pass2(base_t + 3, v.w, (m4 & 8u) != 0u);
+      }
+      if (v_hi4 + tid < v_hi) {
+        const int t = v_hi4 + tid;
+        proc_pass2(t, w[t], mask_allowed_scalar(t));
+      }
     } else {
-      for (int t = v_lo + tid; t < v_hi; t += 256) proc_pass2(t, w[t]);
+      for (int t = v_lo + tid; t < v_hi; t += 256) proc_pass2(t, w[t], mask_allowed_scalar(t));
     }
   }
   if (need_stats) {
@@ -689,7 +799,7 @@ inline bool try_launch_sliced_ds_build(
     return false;
   }
   ds_topk_sliced_stage1_kernel<<<dim3(kSlicedTopKSlices, static_cast<unsigned>(n_jobs)), 256, 0, st>>>(
-      d_jobs, d_params, d_rows, V, cap, part_keys, part_fallback);
+      d_jobs, d_params, d_rows, V, cap, part_keys, part_fallback, 0, d_masks, d_pt, d_pc);
   ds_topk_sliced_stage2_kernel<<<static_cast<unsigned>(n_jobs), 256, 0, st>>>(
       d_jobs, d_params, d_rows, V, d_masks, d_pt, d_pc, d_dists, d_ids, d_e, cap, part_keys, part_fallback);
   return true;

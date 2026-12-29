@@ -40,6 +40,7 @@ struct GatePendingLayer;
 }
 
 namespace vx::offload {
+class DisjointPeerCache;
 namespace loss { struct StagePlanRecord; }  // S1 common F1-A record, consumed by reference
 
 enum class PathForce : uint8_t {
@@ -279,6 +280,11 @@ struct StageConfig {
   bool ssd_pf_plain = true;
   double popularity_window = 0;        // windows the popularity counts cover (0 = from the counts)
   std::string auto_pop_cache_path;     // optional persistent EWMA popularity cache path when no static --popularity file is set
+  // Zero-calibration router-bias / router-norm prior `[n_layers * n_expert]` (used when no popularity file/cache exists).
+  std::vector<double> router_seed_scores;
+  // Multi-GPU DISJOINT_EXPERT_CACHE peer residency tracker (nullptr = single-GPU / off).
+  std::shared_ptr<DisjointPeerCache> peer_cache;
+  int peer_rank = 0;
   double p_use_ewma = 1.0 / 32;        // half-life ~22 windows
   int land_rec = 0;                    // K3 G1 recency: experts used in the last N windows valued at >= land_rec_p (0 = off)
   double land_rec_p = 0.25;

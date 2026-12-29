@@ -1257,7 +1257,238 @@ inline void up_blk128_f32_avx2(const uint8_t* up_blk_base, size_t row_bytes, int
   }
 }
 
-template <int TYPE>
+// ------------------------------------------------------------------------------------------------------------
+// VTQ_T4 whole-block INT8 kernels. The trellis state of a step only depends on two raw bits of the step before
+// it, so all 128 weights of a block decode at once instead of in four dependent steps. The nibbles stay split
+// into even and odd weights; the activations are stored in the same order (t4_reorder_x_avx2). Block sums are
+// exact integers and the float operations keep their order, so results are bit-identical to the generic kernels.
+// ------------------------------------------------------------------------------------------------------------
+inline void t4_reorder_x_avx2(int8_t* q) noexcept {
+  // [st][q][8] -> [q0q1 even][q0q1 odd][q2q3 even][q2q3 odd], each 128-bit lane = one q with st 0..3
+  const __m256i sh = _mm256_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+                                      0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+  __m256i v[4];
+  for (int s = 0; s < 4; ++s) {
+    v[s] = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(q + s * 32)), sh);
+  }
+  const __m256i a = _mm256_unpacklo_epi32(v[0], v[1]), b = _mm256_unpacklo_epi32(v[2], v[3]);
+  const __m256i c = _mm256_unpackhi_epi32(v[0], v[1]), d = _mm256_unpackhi_epi32(v[2], v[3]);
+  const __m256i e0 = _mm256_unpacklo_epi64(a, b), e1 = _mm256_unpackhi_epi64(a, b);
+  const __m256i o0 = _mm256_unpacklo_epi64(c, d), o1 = _mm256_unpackhi_epi64(c, d);
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(q + 0), _mm256_permute2x128_si256(e0, e1, 0x20));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(q + 32), _mm256_permute2x128_si256(o0, o1, 0x20));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(q + 64), _mm256_permute2x128_si256(e0, e1, 0x31));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(q + 96), _mm256_permute2x128_si256(o0, o1, 0x31));
+}
+
+#if defined(_MSC_VER)
+#define VX_M5_FORCEINLINE __forceinline
+#define VX_M5_LAMBDA_FORCEINLINE
+#else
+#define VX_M5_FORCEINLINE __attribute__((always_inline)) inline
+#define VX_M5_LAMBDA_FORCEINLINE __attribute__((always_inline))
+#endif
+
+// Half a block (8 trellis words) -> 2x32 magnitudes with sign, before the per-word inversion `inv`.
+VX_M5_FORCEINLINE void t4_decode_half_avx2(__m256i w, __m256i& ev, __m256i& od, __m256i& inv) noexcept {
+  inv = _mm256_srai_epi32(_mm256_slli_epi32(w, 31), 31);
+  const __m256i s = _mm256_srli_epi32(_mm256_xor_si256(w, inv), 1);
+  const __m256i par = _mm256_mullo_epi32(_mm256_and_si256(s, _mm256_set1_epi32(0x01111111)), _mm256_set1_epi32(0x11111111));
+  const __m256i u = _mm256_or_si256(_mm256_add_epi32(s, _mm256_and_si256(s, _mm256_set1_epi32(0x70000000))),
+                                    _mm256_and_si256(par, _mm256_set1_epi32(0x10000000)));
+  const __m256i prev = _mm256_slli_si256(w, 4);
+  const __m256i sb0 = _mm256_srai_epi32(_mm256_slli_epi32(prev, 30), 31);
+  const __m256i sb1 = _mm256_srai_epi32(_mm256_slli_epi32(prev, 26), 31);
+  const __m256i lo4 = _mm256_set1_epi8(0x0F);
+  const __m256i ie = _mm256_and_si256(u, lo4);
+  const __m256i io = _mm256_and_si256(_mm256_srli_epi32(u, 4), lo4);
+  const __m256i t0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b4[0]));
+  const __m256i t1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b4[1]));
+  const __m256i t2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b4[2]));
+  const __m256i t3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(kVtqAvx2Tab.b4[3]));
+  ev = _mm256_blendv_epi8(_mm256_blendv_epi8(_mm256_shuffle_epi8(t0, ie), _mm256_shuffle_epi8(t1, ie), sb0),
+                          _mm256_blendv_epi8(_mm256_shuffle_epi8(t2, ie), _mm256_shuffle_epi8(t3, ie), sb0), sb1);
+  od = _mm256_blendv_epi8(_mm256_blendv_epi8(_mm256_shuffle_epi8(t0, io), _mm256_shuffle_epi8(t1, io), sb0),
+                          _mm256_blendv_epi8(_mm256_shuffle_epi8(t2, io), _mm256_shuffle_epi8(t3, io), sb0), sb1);
+}
+
+VX_M5_FORCEINLINE __m256i t4_dot32_avx2(__m256i q, __m256i aq, const int8_t* x) noexcept {
+  return _mm256_madd_epi16(
+      _mm256_maddubs_epi16(aq, _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x)), q)),
+      _mm256_set1_epi16(1));
+}
+
+inline __m256i t4_add2_avx2(__m256i x, __m256i y) noexcept {
+  return _mm256_add_epi32(_mm256_unpacklo_epi32(x, y), _mm256_unpackhi_epi32(x, y));
+}
+inline __m256i t4_add4_avx2(__m256i x, __m256i y) noexcept {
+  return _mm256_add_epi32(_mm256_unpacklo_epi64(x, y), _mm256_unpackhi_epi64(x, y));
+}
+
+// Eight horizontal int32 sums -> one vector, in order.
+VX_M5_FORCEINLINE __m256i t4_hsum8x8_avx2(const __m256i* a) noexcept {
+  const __m256i l = t4_add4_avx2(t4_add2_avx2(a[0], a[1]), t4_add2_avx2(a[2], a[3]));
+  const __m256i h = t4_add4_avx2(t4_add2_avx2(a[4], a[5]), t4_add2_avx2(a[6], a[7]));
+  return _mm256_add_epi32(_mm256_permute2x128_si256(l, h, 0x20), _mm256_permute2x128_si256(l, h, 0x31));
+}
+
+// Adds block `blk` of eight rows (row_bytes apart) times active activation blocks to acc[cell][8 rows].
+// xq[c] / xd[c]: activation block and its scale. mask: cells that take part.
+template <int T>  // T = 1: one cell; T = 0: multi-cell
+VX_M5_FORCEINLINE void t4_block_8rows_avx2(const uint8_t* blk, size_t row_bytes, size_t pf,
+                                           const int8_t* const* xq, const float* xd, uint32_t mask,
+                                           float (*acc)[8]) noexcept {
+  __m256i sum[T == 1 ? 1 : 32][8];
+  __m128i dh = _mm_setzero_si128();
+  auto row = [&]<int I>() VX_M5_LAMBDA_FORCEINLINE {
+    const uint8_t* p = blk + static_cast<size_t>(I) * row_bytes;
+    _mm_prefetch(reinterpret_cast<const char*>(p + pf), _MM_HINT_T0);
+    dh = _mm_insert_epi16(dh, rd16(p), I);
+    __m256i e0, o0, n0, e1, o1, n1;
+    t4_decode_half_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 2)), e0, o0, n0);
+    t4_decode_half_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 34)), e1, o1, n1);
+    const __m256i ae0 = _mm256_abs_epi8(e0), ao0 = _mm256_abs_epi8(o0), ae1 = _mm256_abs_epi8(e1), ao1 = _mm256_abs_epi8(o1);
+    if constexpr (T == 1) {
+      const __m256i s0 = _mm256_add_epi32(t4_dot32_avx2(e0, ae0, xq[0]), t4_dot32_avx2(o0, ao0, xq[0] + 32));
+      const __m256i s1 = _mm256_add_epi32(t4_dot32_avx2(e1, ae1, xq[0] + 64), t4_dot32_avx2(o1, ao1, xq[0] + 96));
+      sum[0][I] = _mm256_add_epi32(_mm256_sub_epi32(_mm256_xor_si256(s0, n0), n0),
+                                   _mm256_sub_epi32(_mm256_xor_si256(s1, n1), n1));
+    } else {
+      const __m256i one = _mm256_set1_epi8(1);
+      const __m256i g0 = _mm256_or_si256(n0, one), g1 = _mm256_or_si256(n1, one);
+      e0 = _mm256_sign_epi8(e0, g0);
+      o0 = _mm256_sign_epi8(o0, g0);
+      e1 = _mm256_sign_epi8(e1, g1);
+      o1 = _mm256_sign_epi8(o1, g1);
+      for (uint32_t m = mask; m; m &= m - 1) {
+        const int c = std::countr_zero(m);
+        const int8_t* x = xq[c];
+        sum[c][I] = _mm256_add_epi32(_mm256_add_epi32(t4_dot32_avx2(e0, ae0, x), t4_dot32_avx2(o0, ao0, x + 32)),
+                                     _mm256_add_epi32(t4_dot32_avx2(e1, ae1, x + 64), t4_dot32_avx2(o1, ao1, x + 96)));
+      }
+    }
+  };
+  row.template operator()<0>();
+  row.template operator()<1>();
+  row.template operator()<2>();
+  row.template operator()<3>();
+  row.template operator()<4>();
+  row.template operator()<5>();
+  row.template operator()<6>();
+  row.template operator()<7>();
+  const __m256 d = _mm256_mul_ps(_mm256_set1_ps(0.5f), _mm256_cvtph_ps(dh));
+  auto add_cell = [&](int c) VX_M5_LAMBDA_FORCEINLINE {
+    const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(t4_hsum8x8_avx2(sum[c])), _mm256_set1_ps(xd[c]));
+    _mm256_storeu_ps(acc[c], _mm256_add_ps(_mm256_loadu_ps(acc[c]), _mm256_mul_ps(d, v)));
+  };
+  if constexpr (T == 1) {
+    add_cell(0);
+  } else {
+    for (uint32_t m = mask; m; m &= m - 1) add_cell(std::countr_zero(m));
+  }
+}
+
+// Same for several cells, one cell after the other over the eight decoded rows: faster when many cells are masked out.
+inline void t4_block_8rows_multi_avx2(const uint8_t* blk, size_t row_bytes, size_t pf, const int8_t* const* xq,
+                                      const float* xd, uint32_t mask, float (*acc)[8]) noexcept {
+  alignas(32) __m256i q[8][4];
+  alignas(16) uint16_t dh[8];
+  const __m256i one = _mm256_set1_epi8(1);
+  for (int i = 0; i < 8; ++i) {
+    const uint8_t* p = blk + static_cast<size_t>(i) * row_bytes;
+    _mm_prefetch(reinterpret_cast<const char*>(p + pf), _MM_HINT_T0);
+    dh[i] = rd16(p);
+    for (int h = 0; h < 2; ++h) {
+      __m256i e, o, n;
+      t4_decode_half_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 2 + 32 * h)), e, o, n);
+      const __m256i g = _mm256_or_si256(n, one);
+      q[i][2 * h] = _mm256_sign_epi8(e, g);
+      q[i][2 * h + 1] = _mm256_sign_epi8(o, g);
+    }
+  }
+  const __m256 d = _mm256_mul_ps(_mm256_set1_ps(0.5f), _mm256_cvtph_ps(_mm_load_si128(reinterpret_cast<const __m128i*>(dh))));
+  const __m256i w1 = _mm256_set1_epi16(1);
+  for (uint32_t m = mask; m; m &= m - 1) {
+    const int c = std::countr_zero(m);
+    const __m256i* xp = reinterpret_cast<const __m256i*>(xq[c]);
+    __m256i a[8];
+    for (int g = 0; g < 8; g += 4) {
+      __m256i s0, s1, s2, s3;
+      {
+        const __m256i x = _mm256_loadu_si256(xp), ax = _mm256_abs_epi8(x);
+        s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q[g][0], x)), w1);
+        s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q[g + 1][0], x)), w1);
+        s2 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q[g + 2][0], x)), w1);
+        s3 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q[g + 3][0], x)), w1);
+      }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 3
+#endif
+      for (int j = 1; j < 4; ++j) {
+        const __m256i x = _mm256_loadu_si256(xp + j), ax = _mm256_abs_epi8(x);
+        s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q[g][j], x)), w1));
+        s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q[g + 1][j], x)), w1));
+        s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q[g + 2][j], x)), w1));
+        s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(_mm256_maddubs_epi16(ax, _mm256_sign_epi8(q[g + 3][j], x)), w1));
+      }
+      a[g] = s0; a[g + 1] = s1; a[g + 2] = s2; a[g + 3] = s3;
+    }
+    const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(t4_hsum8x8_avx2(a)), _mm256_set1_ps(xd[c]));
+    _mm256_storeu_ps(acc[c], _mm256_add_ps(_mm256_loadu_ps(acc[c]), _mm256_mul_ps(d, v)));
+  }
+}
+
+template <int T>
+void t4_up_blk128_avx2(const uint8_t* base, size_t row_bytes, int nb_lat, const int8_t* const* xq_ptrs,
+                       const float* const* xd_ptrs, int tn, float (*h_blk)[128]) noexcept {
+  const uint32_t mask = (tn >= 32) ? 0xFFFFFFFFu : ((1u << tn) - 1u);
+  for (int m = 0; m < 128; m += 8) {
+    alignas(32) float acc[T == 1 ? 1 : 32][8];
+    std::memset(acc, 0, static_cast<size_t>(tn) * sizeof(acc[0]));
+    const uint8_t* rows = base + static_cast<size_t>(m) * row_bytes;
+    for (int b = 0; b < nb_lat; ++b) {
+      const int8_t* xq[T == 1 ? 1 : 32];
+      float xd[T == 1 ? 1 : 32];
+      for (int c = 0; c < tn; ++c) {
+        xq[c] = xq_ptrs[c] + b * 128;
+        xd[c] = xd_ptrs[c][b];
+      }
+      t4_block_8rows_avx2<T>(rows + static_cast<size_t>(b) * 66, row_bytes, 8 * row_bytes, xq, xd, mask, acc);
+    }
+    for (int c = 0; c < tn; ++c) _mm256_storeu_ps(h_blk[c] + m, _mm256_load_ps(acc[c]));
+  }
+}
+
+template <int T>
+void t4_down_rows_avx2(const uint8_t* down_raw, size_t row_bytes, int d0, int d1, const int* nz_idx,
+                       const uint32_t* nz_rmask, int n_nz, const int8_t* const* hq_ptrs, const float* const* hd_ptrs,
+                       const float* w_c, float* const* out_ptrs, int tn) noexcept {
+  for (int i = d0; i < d1; i += 8) {
+    alignas(32) float acc[T == 1 ? 1 : 32][8];
+    std::memset(acc, 0, static_cast<size_t>(tn) * sizeof(acc[0]));
+    const uint8_t* rows = down_raw + static_cast<size_t>(i) * row_bytes;
+    for (int k = 0; k < n_nz; ++k) {
+      const int b = nz_idx[k];
+      const int8_t* xq[T == 1 ? 1 : 32];
+      float xd[T == 1 ? 1 : 32];
+      for (int c = 0; c < tn; ++c) {
+        xq[c] = hq_ptrs[c] + b * 128;
+        xd[c] = hd_ptrs[c][b];
+      }
+      const uint8_t* blk = rows + static_cast<size_t>(b) * 66;
+      if constexpr (T == 1) {
+        t4_block_8rows_avx2<T>(blk, row_bytes, 8 * row_bytes, xq, xd, nz_rmask[k], acc);
+      } else {
+        t4_block_8rows_multi_avx2(blk, row_bytes, 8 * row_bytes, xq, xd, nz_rmask[k], acc);
+      }
+    }
+    for (int c = 0; c < tn; ++c) {
+      _mm256_storeu_ps(out_ptrs[c] + i, _mm256_mul_ps(_mm256_set1_ps(w_c[c]), _mm256_load_ps(acc[c])));
+    }
+  }
+}
+
+template <int TYPE, bool FAST_T4 = false>
 void run_up_chunk_avx2(const CpuMoeTask& task,
                        int b_start, int b_end, int D_lat, int exp_ff, float clamp_c, bool use_i8,
                        const int32_t* cell_rows,
@@ -1285,7 +1516,10 @@ void run_up_chunk_avx2(const CpuMoeTask& task,
           xq_ptrs[r] = x_q_all + in_r * D_lat;
           xd_ptrs[r] = x_d_all + in_r * nb_lat;
         }
-        if (tn >= 5) {
+        if constexpr (FAST_T4) {
+          if (tn == 1) t4_up_blk128_avx2<1>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, tn, h_blk);
+          else t4_up_blk128_avx2<0>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, tn, h_blk);
+        } else if (tn >= 5) {
           up_blk128_i8_multi_avx2<TYPE>(up_blk_base, row_bytes, nb_lat, xq_ptrs, xd_ptrs, tn, h_blk);
         } else {
           switch (tn) {
@@ -1307,6 +1541,7 @@ void run_up_chunk_avx2(const CpuMoeTask& task,
             h_d_task[slot * nb_ff + b] = 0.0f;
           } else if (vtq_prepare_block_i8_avx2(h_blk[r], h_q_task + slot * exp_ff + static_cast<size_t>(b) * 128,
                                                &h_d_task[slot * nb_ff + b], false)) {
+            if constexpr (FAST_T4) t4_reorder_x_avx2(h_q_task + slot * exp_ff + static_cast<size_t>(b) * 128);
             blk_any_nz = 1;
           }
         }
@@ -1712,7 +1947,7 @@ inline void down_rows_f32_avx2(const uint8_t* down_raw, size_t row_bytes, int d0
   }
 }
 
-template <int TYPE>
+template <int TYPE, bool FAST_T4 = false>
 void run_down_chunk_avx2(const CpuMoeTask& task, int cell_base,
                          int d0, int d1, int D_lat, int exp_ff, bool use_i8,
                          const float* cell_w,
@@ -1766,7 +2001,10 @@ void run_down_chunk_avx2(const CpuMoeTask& task, int cell_base,
         hq_ptrs[r] = h_q_task + slot * exp_ff;
         hd_ptrs[r] = h_d_task + slot * nb_ff;
       }
-      if (tn >= 5) {
+      if constexpr (FAST_T4) {
+        if (tn == 1) t4_down_rows_avx2<1>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs, tn);
+        else t4_down_rows_avx2<0>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz, hq_ptrs, hd_ptrs, w_c, out_ptrs, tn);
+      } else if (tn >= 5) {
         down_rows_i8_multi_avx2<TYPE>(task.down_raw, row_bytes, d0, d1, nz_idx, nz_rmask, n_nz,
                                       hq_ptrs, hd_ptrs, w_c, out_ptrs, tn);
       } else {
@@ -3248,11 +3486,13 @@ struct M5CpuMoePool::Impl {
     int total_cells = 0;
     float clamp_c = 0.0f;
     bool use_i8 = true;
+    bool fast_t4 = false;  // every task is VTQ_T4 with INT8 activations: whole-block kernels, reordered activations
     int reduce_strip = 16;
   };
 
   bool has_avx2 = false;
   bool numa_sched_enabled = true;
+  bool t4_kernels = true;  // VX_M5_CPU_T4=0: generic kernels (same results, slower)
   std::vector<WorkerCore> cores;
   std::vector<int> numa_nodes;
   std::vector<std::vector<int>> pkg_numa_groups;
@@ -3301,6 +3541,7 @@ struct M5CpuMoePool::Impl {
 #else
     has_avx2 = false;
 #endif
+    if (const char* e = std::getenv("VX_M5_CPU_T4")) t4_kernels = std::strcmp(e, "0") != 0;
     select_worker_topology(gpu_numa_node, n_threads, reserve_copy_cores, cores, numa_nodes, reserved_cpus);
     n_workers = static_cast<int>(cores.size());
     numa_sched_enabled = (parse_m5_tristate_env("VX_M5_NUMA_SCHED", std::getenv("VX_M5_NUMA_SCHED")) != M5TriState::Off);
@@ -3394,6 +3635,9 @@ struct M5CpuMoePool::Impl {
 #if defined(VX_M5_X86)
       if (has_avx2) {
         prepare_x_row_avx2(src, ctx.D_lat, ctx.use_i8, dst_q, dst_d, dst_rot);
+        if (ctx.fast_t4) {
+          for (int b = 0; b < nb_lat; ++b) t4_reorder_x_avx2(dst_q + static_cast<size_t>(b) * 128);
+        }
         return;
       }
 #endif
@@ -3403,6 +3647,15 @@ struct M5CpuMoePool::Impl {
       const size_t t = static_cast<size_t>(job.task_id);
       const size_t h_off = task_h_off[t];
       const bool need_h_rot = !ctx.use_i8 || ctx.tasks[t].w_dn_neuron_major;
+#if defined(VX_M5_X86)
+      if (ctx.fast_t4) {
+        run_up_chunk_avx2<vx::quant::vtq::kVTQ_T4, true>(ctx.tasks[t], job.b_start, job.b_end, ctx.D_lat, task_ff[t],
+                                                         ctx.clamp_c, true, ctx.cell_rows, x_q.data(), x_d.data(), nullptr,
+                                                         h_q.data() + h_off, h_d.data() + (h_off >> 7), nullptr,
+                                                         nz_blk.data() + task_blk_off[t]);
+        return;
+      }
+#endif
       dispatch_up_chunk(has_avx2, ctx.tasks[t],
                         job.b_start, job.b_end, ctx.D_lat, task_ff[t], ctx.clamp_c, ctx.use_i8, ctx.cell_rows,
                         x_q.data(), x_d.data(), x_rot.data(),
@@ -3415,6 +3668,17 @@ struct M5CpuMoePool::Impl {
       const size_t t = static_cast<size_t>(job.task_id);
       const size_t h_off = task_h_off[t];
       const bool need_h_rot = !ctx.use_i8 || ctx.tasks[t].w_dn_neuron_major;
+#if defined(VX_M5_X86)
+      if (ctx.fast_t4) {
+        int nz_idx[256];
+        uint32_t nz_rmask[256];
+        run_down_chunk_avx2<vx::quant::vtq::kVTQ_T4, true>(ctx.tasks[t], task_cell_off[t], job.d_start, job.d_end,
+                                                           ctx.D_lat, task_ff[t], true, ctx.cell_w, h_q.data() + h_off,
+                                                           h_d.data() + (h_off >> 7), nullptr, nz_blk.data() + task_blk_off[t],
+                                                           cell_out.data(), nz_idx, nz_rmask);
+        return;
+      }
+#endif
       dispatch_down_chunk(has_avx2, ctx.tasks[t],
                           task_cell_off[t],
                           job.d_start, job.d_end, ctx.D_lat, task_ff[t], ctx.use_i8,
@@ -3647,6 +3911,12 @@ struct M5CpuMoePool::Impl {
     ctx.total_cells = total_cells;
     ctx.clamp_c = clamp_c;
     ctx.use_i8 = use_i8;
+    ctx.fast_t4 = use_i8 && has_avx2 && t4_kernels;
+    for (int t = 0; t < n_tasks && ctx.fast_t4; ++t) {
+      if (task_ff[static_cast<size_t>(t)] <= 0) continue;
+      ctx.fast_t4 = tasks[t].vtype_up == vx::quant::vtq::kVTQ_T4 && tasks[t].vtype_down == vx::quant::vtq::kVTQ_T4 &&
+                    !tasks[t].w_dn_neuron_major && task_ff[static_cast<size_t>(t)] <= 256 * 128;
+    }
     ctx.reduce_strip = 16;
 
     // Step 0: Pre-prepare z_in [R, D_lat] ONCE for all R rows.

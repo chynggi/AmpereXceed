@@ -1013,6 +1013,42 @@ int run_selftest(bool verbose) {
         }
       }
     }
+    // Large-vocabulary top_p cut parity with full sorting across ties, masks, and NaNs.
+    for (int shape = 0; shape < 5; ++shape) {
+      std::vector<float> logits(20000);
+      for (int token = 0; token < 20000; ++token) {
+        const float r = static_cast<float>(
+            mix(static_cast<uint64_t>(token) + 100000u * static_cast<uint64_t>(shape)) >> 40) / 16777216.f;
+        float value = 1.5f;
+        if (shape == 0) value = r * 12.f - 6.f;
+        else if (shape == 1) value = r * 30.f - 15.f;
+        else if (shape == 2) value = r * 0.01f;
+        else if (shape == 4) value = std::floor(r * 8.f);
+        logits[static_cast<size_t>(token)] = value;
+      }
+      if (shape == 0) {
+        logits[700] = 20.f;
+        logits[19999] = 20.f;
+      }
+      logits[17] = kNegInf;
+      logits[99] = kNaN;
+      for (float top_p_value : {0.f, 0.3f, 0.9f, 0.95f, 0.999f, 0.99999994f}) {
+        for (float temperature_value : {0.3f, 1.f, 5.f}) {
+          for (float min_p_value : {0.f, 0.02f}) {
+            for (int top_k_value : {0, 3000}) {
+              SamplerConfig sampler_cfg;
+              sampler_cfg.temperature = temperature_value;
+              sampler_cfg.top_k = top_k_value;
+              sampler_cfg.top_p = top_p_value;
+              sampler_cfg.min_p = min_p_value;
+              const Dist actual = truncate_softmax(logits, sampler_cfg);
+              const Dist expected = ref_top_k_dist(logits, sampler_cfg);
+              if (actual.tok != expected.tok || actual.p != expected.p) ok_fast = false;
+            }
+          }
+        }
+      }
+    }
     // Two-pointer residual() exact check against brute-force prob() lookup on disjoint + overlapping supports.
     SamplerConfig sc_a, sc_b;
     sc_a.temperature = 0.7f; sc_a.top_k = 12;
@@ -1035,7 +1071,7 @@ int run_selftest(bool verbose) {
     for (double& v : ref_res.p) v /= rs;
     if (res.tok != ref_res.tok || res.p != ref_res.p) ok_fast = false;
     if (!ok_fast) ++failures;
-    std::printf("  [%s] sampler O(N) min-heap top_k + two-pointer residual() bit-exact parity\n",
+    std::printf("  [%s] sampler O(N) min-heap top_k + top_p cut + two-pointer residual() bit-exact parity\n",
                 ok_fast ? "pass" : "FAIL");
   }
   {  // P1-11: verify_relaxed() protects Mistral 262,144-vocab EOS (id=2) and Tekken control tokens [0..999] in BOTH directions.

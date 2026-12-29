@@ -18,6 +18,8 @@
 #include "quant/nl4.h"
 #include "quant/nvfp4.h"
 #include "quant/vtq.h"
+#include "quant/xq/atxq.h"
+#include "quant/xq/vxq.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -1963,6 +1965,216 @@ void down_fitq_avx2(uint32_t type, const uint8_t* down, size_t rb, int nrows, in
     case quant::fitq::kFITQ_T4: down_fitq_type_avx2<quant::fitq::kFITQ_T4>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
     case quant::fitq::kFITQ_T5: down_fitq_type_avx2<quant::fitq::kFITQ_T5>(down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
     default: down_scalar(type, down, rb, nrows, nn, h, ldh, T, out, ldo, accm); break;
+  }
+}
+
+// XQ v2.2 Blk128F16 (VXQ v2.1 80..92 + ATXQ v2 96..108) AVX2 MoE Offload Kernels:
+// Exact R_128 basis (reuses fitq_prepare_x_avx2 / fitq_prepare_x_i8_avx2) + symmetric s8 in [-120..+120]
+// -> 100% overflow-free VPMADDUBSW across ALL 26 types (max pairwise = 2*120*127 = 30,480 < 32,767, 0 kCentreRem!).
+inline void xq_decode_blk_i8_avx2(int tier_idx, bool is_atxq, const uint8_t* blk, __m256i q_out[4]) {
+  const xq::TrellisTierSpec sp = xq::trellis_tier_spec(tier_idx);
+  const uint8_t* pay = blk + 2;
+  const int qb = sp.qtr_bytes;
+  uint32_t tails[4];
+  for (int q = 0; q < 4; ++q) tails[q] = xq::quarter_coarse_tail(pay + q * qb, sp.kS_c);
+  alignas(32) int8_t tmp[128];
+  for (int q = 0; q < 4; ++q) {
+    uint32_t qw[8];
+    const uint32_t pt = (q == 0) ? 0u : tails[q - 1];
+    xq::decode_quarter_u8(tier_idx, pay + q * qb, pt, qw);
+    for (int st = 0; st < 8; ++st) {
+      const int col = is_atxq ? xq::atxq::adapair_step_col128(q, st) : xq::vxq::slice_step_col128(q, st);
+      const uint32_t s4 = xq::u8x4_to_s8x4(tier_idx, qw[st]);
+      std::memcpy(tmp + col, &s4, 4);
+    }
+  }
+  for (int j = 0; j < 4; ++j) q_out[j] = _mm256_load_si256(reinterpret_cast<const __m256i*>(tmp + j * 32));
+}
+
+template <int T, bool F32D>
+inline void xq_dot_row_avx2(int tier_idx, bool is_atxq, int bb, const uint8_t* row, int nb,
+                            const float* x_rot, int ncols, double* out_d) {
+  float sf[T];
+  double sd[T];
+  for (int r = 0; r < T; ++r) { sf[r] = 0.0f; sd[r] = 0.0; }
+  for (int b = 0; b < nb; ++b) {
+    const uint8_t* blk = row + static_cast<size_t>(b) * bb;
+    const float d = h2f(blk);
+    __m256i qs[4];
+    xq_decode_blk_i8_avx2(tier_idx, is_atxq, blk, qs);
+    __m256 a0[T], a1[T];
+    for (int r = 0; r < T; ++r) a0[r] = a1[r] = _mm256_setzero_ps();
+    for (int j = 0; j < 4; ++j) {
+      const __m128i lo16 = _mm256_castsi256_si128(qs[j]);
+      const __m128i hi16 = _mm256_extracti128_si256(qs[j], 1);
+      const __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo16));
+      const __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo16, 8)));
+      const __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi16));
+      const __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi16, 8)));
+      const int xoff = b * 128 + j * 32;
+      for (int r = 0; r < T; ++r) {
+        const float* xp = x_rot + static_cast<size_t>(r) * ncols + xoff;
+        a0[r] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xp), a0[r]);
+        a1[r] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp + 8), a1[r]);
+        a0[r] = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xp + 16), a0[r]);
+        a1[r] = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xp + 24), a1[r]);
+      }
+    }
+    for (int r = 0; r < T; ++r) {
+      const float v = d * hsum8(_mm256_add_ps(a0[r], a1[r]));
+      if constexpr (F32D) sd[r] += static_cast<double>(v);
+      else sf[r] += v;
+    }
+  }
+  for (int r = 0; r < T; ++r) out_d[r] = F32D ? sd[r] : static_cast<double>(sf[r]);
+}
+
+template <int T>
+inline void xq_dot_row_i8_avx2(int tier_idx, bool is_atxq, int bb, const uint8_t* row, int nb,
+                               const int8_t* x_q, int ncols, const float* x_d, double* out_d) {
+  const __m256i v_ones = _mm256_set1_epi16(1);
+  float sf[T];
+  for (int r = 0; r < T; ++r) sf[r] = 0.0f;
+  for (int b = 0; b < nb; ++b) {
+    const uint8_t* blk = row + static_cast<size_t>(b) * bb;
+    const float d = h2f(blk);
+    __m256i qs[4];
+    xq_decode_blk_i8_avx2(tier_idx, is_atxq, blk, qs);
+    __m256i acc[T];
+    for (int r = 0; r < T; ++r) acc[r] = _mm256_setzero_si256();
+    for (int j = 0; j < 4; ++j) {
+      const __m256i aw = _mm256_abs_epi8(qs[j]);
+      const int xoff = b * 128 + j * 32;
+      for (int r = 0; r < T; ++r) {
+        const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q + static_cast<size_t>(r) * ncols + xoff));
+        const __m256i sx = _mm256_sign_epi8(xv, qs[j]);
+        acc[r] = _mm256_add_epi32(acc[r], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), v_ones));
+      }
+    }
+    for (int r = 0; r < T; ++r) {
+      sf[r] += d * (static_cast<float>(hsum8_i32(acc[r])) * x_d[static_cast<size_t>(r) * nb + b]);
+    }
+  }
+  for (int r = 0; r < T; ++r) out_d[r] = static_cast<double>(sf[r]);
+}
+
+void gu_xq_avx2(const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh, Accum accm) {
+  const bool is_atxq = ggml_is_atxq(w.type);
+  const int tier_idx = is_atxq ? (static_cast<int>(w.type) - 96) : (static_cast<int>(w.type) - 80);
+  const int bb = 2 + 4 * xq::trellis_tier_spec(tier_idx).qtr_bytes;
+  const int nb = ncols / 128;
+  const bool f32d = (accm == Accum::F32D);
+  thread_local std::vector<float> x_rot, x_sum;
+  for (int t0 = 0; t0 < T; t0 += 4) {
+    const int tn = T - t0 < 4 ? T - t0 : 4;
+    x_rot.resize(static_cast<size_t>(tn) * ncols);
+    x_sum.resize(static_cast<size_t>(tn) * nb);
+    fitq_prepare_x_avx2(x + static_cast<size_t>(t0) * ldx, ldx, tn, ncols, x_rot.data(), x_sum.data());
+    float* ht = h + static_cast<size_t>(t0) * ldh;
+    double gv[4], uv[4];
+    for (int n = 0; n < nn; ++n) {
+      auto run_n = [&]<int TN>() {
+        if (f32d) {
+          xq_dot_row_avx2<TN, true>(tier_idx, is_atxq, bb, w.gate + static_cast<size_t>(n) * w.rb, nb, x_rot.data(), ncols, gv);
+          xq_dot_row_avx2<TN, true>(tier_idx, is_atxq, bb, w.up + static_cast<size_t>(n) * w.rb, nb, x_rot.data(), ncols, uv);
+        } else {
+          xq_dot_row_avx2<TN, false>(tier_idx, is_atxq, bb, w.gate + static_cast<size_t>(n) * w.rb, nb, x_rot.data(), ncols, gv);
+          xq_dot_row_avx2<TN, false>(tier_idx, is_atxq, bb, w.up + static_cast<size_t>(n) * w.rb, nb, x_rot.data(), ncols, uv);
+        }
+      };
+      if (tn == 1) run_n.template operator()<1>();
+      else if (tn == 2) run_n.template operator()<2>();
+      else if (tn == 3) run_n.template operator()<3>();
+      else run_n.template operator()<4>();
+      for (int r = 0; r < tn; ++r) ht[static_cast<size_t>(r) * ldh + n] = silu(static_cast<float>(gv[r])) * static_cast<float>(uv[r]);
+    }
+  }
+}
+
+void down_xq_avx2(uint32_t type, const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T,
+                  double* out, int ldo, Accum accm) {
+  const bool is_atxq = ggml_is_atxq(type);
+  const int tier_idx = is_atxq ? (static_cast<int>(type) - 96) : (static_cast<int>(type) - 80);
+  const int bb = 2 + 4 * xq::trellis_tier_spec(tier_idx).qtr_bytes;
+  const int nb = nn / 128;
+  const bool f32d = (accm == Accum::F32D);
+  thread_local std::vector<float> h_rot, h_sum;
+  for (int t0 = 0; t0 < T; t0 += 4) {
+    const int tn = T - t0 < 4 ? T - t0 : 4;
+    h_rot.resize(static_cast<size_t>(tn) * nn);
+    h_sum.resize(static_cast<size_t>(tn) * nb);
+    fitq_prepare_x_avx2(h + static_cast<size_t>(t0) * ldh, ldh, tn, nn, h_rot.data(), h_sum.data());
+    double* ot = out + static_cast<size_t>(t0) * ldo;
+    double dv[4];
+    for (int i = 0; i < nrows; ++i) {
+      auto run_i = [&]<int TN>() {
+        if (f32d) xq_dot_row_avx2<TN, true>(tier_idx, is_atxq, bb, down + static_cast<size_t>(i) * rb, nb, h_rot.data(), nn, dv);
+        else xq_dot_row_avx2<TN, false>(tier_idx, is_atxq, bb, down + static_cast<size_t>(i) * rb, nb, h_rot.data(), nn, dv);
+      };
+      if (tn == 1) run_i.template operator()<1>();
+      else if (tn == 2) run_i.template operator()<2>();
+      else if (tn == 3) run_i.template operator()<3>();
+      else run_i.template operator()<4>();
+      for (int r = 0; r < tn; ++r) ot[static_cast<size_t>(r) * ldo + i] = dv[r];
+    }
+  }
+}
+
+void gu_xq_q8_avx2(const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh) {
+  const bool is_atxq = ggml_is_atxq(w.type);
+  const int tier_idx = is_atxq ? (static_cast<int>(w.type) - 96) : (static_cast<int>(w.type) - 80);
+  const int bb = 2 + 4 * xq::trellis_tier_spec(tier_idx).qtr_bytes;
+  const int nb = ncols / 128;
+  thread_local std::vector<int8_t> x_q;
+  thread_local std::vector<float> x_d, x_sum;
+  for (int t0 = 0; t0 < T; t0 += 4) {
+    const int tn = T - t0 < 4 ? T - t0 : 4;
+    x_q.resize(static_cast<size_t>(tn) * ncols);
+    x_d.resize(static_cast<size_t>(tn) * nb);
+    x_sum.resize(static_cast<size_t>(tn) * nb);
+    fitq_prepare_x_i8_avx2(x + static_cast<size_t>(t0) * ldx, ldx, tn, ncols, x_q.data(), x_d.data(), x_sum.data());
+    float* ht = h + static_cast<size_t>(t0) * ldh;
+    double gv[4], uv[4];
+    for (int n = 0; n < nn; ++n) {
+      auto run_n = [&]<int TN>() {
+        xq_dot_row_i8_avx2<TN>(tier_idx, is_atxq, bb, w.gate + static_cast<size_t>(n) * w.rb, nb, x_q.data(), ncols, x_d.data(), gv);
+        xq_dot_row_i8_avx2<TN>(tier_idx, is_atxq, bb, w.up + static_cast<size_t>(n) * w.rb, nb, x_q.data(), ncols, x_d.data(), uv);
+      };
+      if (tn == 1) run_n.template operator()<1>();
+      else if (tn == 2) run_n.template operator()<2>();
+      else if (tn == 3) run_n.template operator()<3>();
+      else run_n.template operator()<4>();
+      for (int r = 0; r < tn; ++r) ht[static_cast<size_t>(r) * ldh + n] = silu(static_cast<float>(gv[r])) * static_cast<float>(uv[r]);
+    }
+  }
+}
+
+void down_xq_q8_avx2(uint32_t type, const uint8_t* down, size_t rb, int nrows, int nn, const float* h, int ldh, int T,
+                     double* out, int ldo) {
+  const bool is_atxq = ggml_is_atxq(type);
+  const int tier_idx = is_atxq ? (static_cast<int>(type) - 96) : (static_cast<int>(type) - 80);
+  const int bb = 2 + 4 * xq::trellis_tier_spec(tier_idx).qtr_bytes;
+  const int nb = nn / 128;
+  thread_local std::vector<int8_t> h_q;
+  thread_local std::vector<float> h_d, h_sum;
+  for (int t0 = 0; t0 < T; t0 += 4) {
+    const int tn = T - t0 < 4 ? T - t0 : 4;
+    h_q.resize(static_cast<size_t>(tn) * nn);
+    h_d.resize(static_cast<size_t>(tn) * nb);
+    h_sum.resize(static_cast<size_t>(tn) * nb);
+    fitq_prepare_x_i8_avx2(h + static_cast<size_t>(t0) * ldh, ldh, tn, nn, h_q.data(), h_d.data(), h_sum.data());
+    double* ot = out + static_cast<size_t>(t0) * ldo;
+    double dv[4];
+    for (int i = 0; i < nrows; ++i) {
+      auto run_i = [&]<int TN>() {
+        xq_dot_row_i8_avx2<TN>(tier_idx, is_atxq, bb, down + static_cast<size_t>(i) * rb, nb, h_q.data(), nn, h_d.data(), dv);
+      };
+      if (tn == 1) run_i.template operator()<1>();
+      else if (tn == 2) run_i.template operator()<2>();
+      else if (tn == 3) run_i.template operator()<3>();
+      else run_i.template operator()<4>();
+      for (int r = 0; r < tn; ++r) ot[static_cast<size_t>(r) * ldo + i] = dv[r];
+    }
   }
 }
 
@@ -4852,7 +5064,8 @@ bool fast_gu(uint32_t t) {
       t == kQ8_0 || t == kIQ4_NL)
     return true;
 #if defined(VX_X86)
-  if (quant::fitq::is_fitq(static_cast<int>(t)) || quant::vtq::is_vtq(static_cast<int>(t))) return true;
+  if (quant::fitq::is_fitq(static_cast<int>(t)) || quant::vtq::is_vtq(static_cast<int>(t)) ||
+      ggml_is_vxq2(t) || ggml_is_atxq(t)) return true;
 #endif
   if (kern::lane::is_nl3(static_cast<int>(t)) || kern::lane::is_nl4(static_cast<int>(t))) {
     static const bool nl3_en = []() {
@@ -4866,7 +5079,8 @@ bool fast_gu(uint32_t t) {
 bool fast_down(uint32_t t) {
   if (t == kIQ4_NL || t == kQ8_0 || t == kQ2_0) return true;
 #if defined(VX_X86)
-  if (quant::fitq::is_fitq(static_cast<int>(t)) || quant::vtq::is_vtq(static_cast<int>(t))) return true;
+  if (quant::fitq::is_fitq(static_cast<int>(t)) || quant::vtq::is_vtq(static_cast<int>(t)) ||
+      ggml_is_vxq2(t) || ggml_is_atxq(t)) return true;
 #endif
   return false;
 }
@@ -4960,6 +5174,11 @@ void chunk_gate_up(Isa isa, const GuWeights& w, int nn, int ncols, const float* 
     return;
   }
   if ((isa == Isa::Avx512 || isa == Isa::Avx2) && !w.r4 && acc != Accum::F64 &&
+      (ggml_is_vxq2(w.type) || ggml_is_atxq(w.type)) && ncols > 0 && (ncols % 128 == 0)) {
+    gu_xq_avx2(w, nn, ncols, x, ldx, T, h, ldh, acc);
+    return;
+  }
+  if ((isa == Isa::Avx512 || isa == Isa::Avx2) && !w.r4 && acc != Accum::F64 &&
       quant::vtq::is_vtq(static_cast<int>(w.type)) && ncols > 0 && (ncols % 128 == 0)) {
     gu_vtq_avx2(w, nn, ncols, x, ldx, T, h, ldh, acc);
     return;
@@ -5003,6 +5222,11 @@ void chunk_down(Isa isa, uint32_t type, const uint8_t* down, size_t rb, int nrow
     down_fitq_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
     return;
   }
+  if ((isa == Isa::Avx512 || isa == Isa::Avx2) && !qp && acc != Accum::F64 &&
+      (ggml_is_vxq2(type) || ggml_is_atxq(type)) && nn > 0 && (nn % 128 == 0)) {
+    down_xq_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc);
+    return;
+  }
   if ((isa == Isa::Avx512 || isa == Isa::Avx2) && acc != Accum::F64 &&
       quant::vtq::is_vtq(static_cast<int>(type)) && nn > 0 && (nn % 128 == 0) && (!qp || (nrows > 0 && (nrows % 8 == 0)))) {
     down_vtq_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo, acc, qp);
@@ -5040,6 +5264,10 @@ void chunk_gate_up_q8(Isa isa, const GuWeights& w, int nn, int ncols, const floa
       gu_fitq_q8_avx2(w, nn, ncols, x, ldx, T, h, ldh);
       return;
     }
+    if (!w.qp && (ggml_is_vxq2(w.type) || ggml_is_atxq(w.type))) {
+      gu_xq_q8_avx2(w, nn, ncols, x, ldx, T, h, ldh);
+      return;
+    }
     if (quant::vtq::is_vtq(static_cast<int>(w.type))) {
       gu_vtq_q8_avx2(w, nn, ncols, x, ldx, T, h, ldh);
       return;
@@ -5070,6 +5298,10 @@ void chunk_down_q8(Isa isa, uint32_t type, const uint8_t* down, size_t rb, int n
   if ((isa == Isa::Avx512 || isa == Isa::Avx2) && nn > 0 && (nn % 128 == 0)) {
     if (!qp && quant::fitq::is_fitq(static_cast<int>(type))) {
       down_fitq_q8_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo);
+      return;
+    }
+    if (!qp && (ggml_is_vxq2(type) || ggml_is_atxq(type))) {
+      down_xq_q8_avx2(type, down, rb, nrows, nn, h, ldh, T, out, ldo);
       return;
     }
     if (quant::vtq::is_vtq(static_cast<int>(type)) && (!qp || (nrows > 0 && (nrows % 8) == 0))) {

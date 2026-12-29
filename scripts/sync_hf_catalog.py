@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
-"""Canonical Bidirectional Hugging Face <-> CUDAXceed & 10-Fork Catalog Sync Utility.
+"""Canonical Bidirectional Hugging Face <-> CUDAXceed & 12-Fork Catalog Sync Utility.
 
 Single deterministic CLI providing:
 1. Canonical engine compatibility matrix derived verbatim from `src/arch/execution_tier.h`.
-2. Loading from a canonical catalog JSON (e.g. `hf_catalog_147.json`) OR live-fetching
+2. Loading from a canonical catalog JSON (e.g. `hf_catalog.json`) OR live-fetching
    `https://huggingface.co/api/models?author=karwin7664&limit=500` with optional
    `--in-flight` repositories (automatically flipping in-flight entries to clickable live
    links once published on Hugging Face).
 3. Generating all 4 language editions (`EN / KO / ZH-CN / JA`) of `docs/MODELS*.md` in
-   `CUDAXceed` and syncing them into all 5 full MoE forks.
+   `CUDAXceed` and syncing them into all 6 full MoE forks.
 4. Idempotently updating `<!-- XCEED_HF_MODELS_START --> ... <!-- XCEED_HF_MODELS_END -->`
-   in all 44 GitHub READMEs (`CUDAXceed` + 10 specialized architecture forks x 4 languages)
+   in all 52 GitHub READMEs (`CUDAXceed` + 12 specialized architecture forks x 4 languages)
    tailored to each repository's exact compatible model scope (`MoE + Dense` vs lean `Dense`).
 5. Idempotently syncing & publicly verifying `<!-- XCEED_ECOSYSTEM_LINKS_START --> ...`
-   on `karwin7664/*` Hugging Face model cards (`--sync-hf` / `--verify-hf`).
+   and `<!-- XCEED-HUB-BANNER-V1 -->` on `karwin7664/*` Hugging Face model cards (`--sync-hf` / `--verify-hf`).
 6. Strict pre-push verification (`--verify-github`) checking markers, 4-language 1:1 parity,
    all live HF links, zero clickable in-flight links, zero MoE leaks in Dense forks, and
    zero broken relative Markdown links.
 
 Usage examples:
-  # Generate 4-language docs/MODELS*.md & update all 11 repos (44 READMEs) from catalog JSON:
-  python scripts/sync_hf_catalog.py --catalog D:/xceed-v1/campaign/results/hf_catalog_147.json \
+  # Generate 4-language docs/MODELS*.md & update all 13 repos (52 READMEs) from catalog JSON:
+  python scripts/sync_hf_catalog.py --catalog D:/xceed-v1/campaign/results/hf_catalog.json \
       --sync-github --cudaxceed-root D:/xceed-v1/cudaxceed --fanout-root D:/xceed-v1/fanout
 
-  # Refresh live from Hugging Face API + sync GitHub repos (auto-promotes published repos):
-  python scripts/sync_hf_catalog.py --fetch-live --sync-github \
+  # Refresh live from Hugging Face API (with per-repo sizes) + sync GitHub repos:
+  python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github \
       --cudaxceed-root . --fanout-root ../fanout
 
-  # Verify all 11 GitHub repos (44 READMEs + 24 docs/MODELS*.md):
-  python scripts/sync_hf_catalog.py --catalog D:/xceed-v1/campaign/results/hf_catalog_147.json \
+  # Verify all 13 GitHub repos (52 READMEs + 28 docs/MODELS*.md):
+  python scripts/sync_hf_catalog.py --catalog D:/xceed-v1/campaign/results/hf_catalog.json \
       --verify-github --cudaxceed-root D:/xceed-v1/cudaxceed --fanout-root D:/xceed-v1/fanout
 
   # Sync or verify Hugging Face model cards (HF -> GitHub direction):
@@ -59,7 +59,7 @@ HUB_BANNER_MARKER = "<!-- XCEED-HUB-BANNER-V1 -->"
 HUB_BANNER_BLOCK = (
     "<!-- XCEED-HUB-BANNER-V1 -->\n"
     "> ⚡ **Run at native Tensor-Core speed with "
-    "[CUDAXceed v1.0.0](https://github.com/wjsghk7664/CUDAXceed)**"
+    "[CUDAXceed v1.1.0](https://github.com/wjsghk7664/CUDAXceed)**"
     " · [Interactive GPU Setup & Simulator](https://wjsghk7664.github.io/CUDAXceed/)"
     " · [Discussions & Benchmarks](https://github.com/wjsghk7664/CUDAXceed/discussions)"
     " · [X (@CudaXceed)](https://x.com/CudaXceed)"
@@ -100,6 +100,7 @@ MOE_FORKS: Tuple[str, ...] = (
     "TuringXceed",
     "AmpereXceed",
     "AdaXceed",
+    "HopperXceed",
     "BlackwellXceed",
 )
 
@@ -108,10 +109,14 @@ DENSE_FORKS: Tuple[str, ...] = (
     "TuringXceed-Dense",
     "AmpereXceed-Dense",
     "AdaXceed-Dense",
+    "HopperXceed-Dense",
     "BlackwellXceed-Dense",
 )
 
 ALL_FORKS: Tuple[str, ...] = MOE_FORKS + DENSE_FORKS
+TOTAL_FORKS: int = len(ALL_FORKS)
+TOTAL_REPOS: int = 1 + TOTAL_FORKS
+TOTAL_READMES: int = TOTAL_REPOS * len(LANGS)
 
 ENGINE_META: Dict[str, Dict[str, Any]] = {
     "CUDAXceed": {
@@ -163,11 +168,21 @@ ENGINE_META: Dict[str, Dict[str, Any]] = {
         "sibling": "AdaXceed-Dense",
         "binaries": ["vx", "vx-serve", "vx-prefill", "vx-spec", "vx-tier"],
     },
+    "HopperXceed": {
+        "name": "HopperXceed",
+        "url": "https://github.com/wjsghk7664/HopperXceed",
+        "arch": "Hopper (H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200)",
+        "sm": "sm_90a",
+        "scope": "all",
+        "role": "moe_fork",
+        "sibling": "HopperXceed-Dense",
+        "binaries": ["vx", "vx-serve", "vx-prefill", "vx-spec", "vx-tier"],
+    },
     "BlackwellXceed": {
         "name": "BlackwellXceed",
         "url": "https://github.com/wjsghk7664/BlackwellXceed",
-        "arch": "Blackwell (B200 / RTX PRO 6000 / RTX 50 / DGX Spark)",
-        "sm": "sm_100a/120a/121a",
+        "arch": "Blackwell (B200 / B300 Ultra / RTX PRO 6000 / RTX 50 / DGX Spark)",
+        "sm": "sm_100a/103a/120a/121a",
         "scope": "all",
         "role": "moe_fork",
         "sibling": "BlackwellXceed-Dense",
@@ -213,11 +228,21 @@ ENGINE_META: Dict[str, Dict[str, Any]] = {
         "sibling": "AdaXceed",
         "binaries": ["adx", "vx"],
     },
+    "HopperXceed-Dense": {
+        "name": "HopperXceed-Dense",
+        "url": "https://github.com/wjsghk7664/HopperXceed-Dense",
+        "arch": "Hopper (H100 SXM5 / H100 PCIe / H100 NVL / H200 / GH200)",
+        "sm": "sm_90a",
+        "scope": "dense",
+        "role": "dense_fork",
+        "sibling": "HopperXceed",
+        "binaries": ["hxd", "vx"],
+    },
     "BlackwellXceed-Dense": {
         "name": "BlackwellXceed-Dense",
         "url": "https://github.com/wjsghk7664/BlackwellXceed-Dense",
-        "arch": "Blackwell (RTX PRO 6000 / RTX 50 / DGX Spark)",
-        "sm": "sm_120a/121a",
+        "arch": "Blackwell (B200 / B300 Ultra / RTX PRO 6000 / RTX 50 / DGX Spark)",
+        "sm": "sm_100a/103a/120a/121a",
         "scope": "dense",
         "role": "dense_fork",
         "sibling": "BlackwellXceed",
@@ -226,6 +251,11 @@ ENGINE_META: Dict[str, Dict[str, Any]] = {
 }
 
 QUANTIZER_META: Dict[str, Dict[str, str]] = {
+    "fitq": {
+        "name": "Morrowmake/fitq",
+        "url": "https://github.com/Morrowmake/fitq",
+        "role": "FITQ 2.0 (Container v2) 15-code trellis quantizer, verifier & reference evaluator",
+    },
     "VTQ": {
         "name": "VTQ",
         "url": "https://github.com/wjsghk7664/VTQ",
@@ -245,19 +275,35 @@ QUANTIZER_META: Dict[str, Dict[str, str]] = {
 
 # Derived verbatim from src/arch/execution_tier.h
 NATIVE_ARCHS_BY_EXEC_FAMILY: Dict[str, set] = {
-    "Dense": {"Volta", "Turing", "Ampere", "Ada", "Blackwell"},
-    "Qwen4Exp": {"Volta", "Turing", "Ampere", "Ada", "Blackwell"},
-    "Mistral5": {"Volta", "Turing", "Ampere", "Ada", "Blackwell"},
-    "Gemma4Moe": {"Turing", "Ampere", "Ada"},
-    "DeepSeekV41": {"Volta", "Ampere", "Ada", "Blackwell"},
-    "HyV4Flash": {"Volta", "Turing", "Ampere", "Ada", "Blackwell"},
+    "Dense": {"Volta", "Turing", "Ampere", "Ada", "Hopper", "Blackwell"},
+    "Qwen4Exp": {"Volta", "Turing", "Ampere", "Ada", "Hopper", "Blackwell"},
+    "Mistral5": {"Volta", "Turing", "Ampere", "Ada", "Hopper", "Blackwell"},
+    "Gemma4Moe": {"Volta", "Turing", "Ampere", "Ada", "Hopper", "Blackwell"},
+    "DeepSeekV41": {"Volta", "Ampere", "Ada", "Hopper", "Blackwell"},
+    "HyV4Flash": {"Volta", "Turing", "Ampere", "Ada", "Hopper", "Blackwell"},
 }
+
+# In src/arch/execution_tier.h, these 4 MoE families specialize Blackwell on sm_120a/121a
+# (while datacenter Blackwell sm_100a/103a runs via PortableCompat).
+BLACKWELL_SM12X_ONLY_EXEC_FAMILIES: set = {"Qwen4Exp", "Mistral5", "Gemma4Moe", "DeepSeekV41"}
 
 TIER_BADGES: Dict[str, str] = {
     "primary_hub": "⭐ **Primary Hub** *(통합 허브 · 主仓库 · 統合ハブ)*",
     "primary_native": "⭐ **Primary (Native)** *(주력 네이티브 · 主力原生 · 主要ネイティブ)*",
+    "primary_native_sm12x": (
+        "⭐ **Primary (`sm_120a/121a` Native · `sm_100a/103a` Portable)** "
+        "*(주력 `sm_120a/121a` 네이티브 · `sm_100a/103a` 포터블 · "
+        "主力 `sm_120a/121a` 原生 / `sm_100a/103a` 兼容 · "
+        "主要 `sm_120a/121a` ネイティブ / `sm_100a/103a` 互換)*"
+    ),
     "primary_portable": "⭐ **Primary (Portable)** *(주력 호환 · 主力兼容 · 主要互換)*",
     "compatible_native": "✅ **Compatible (Native)** *(호환 네이티브 · 兼容原生 · 互換ネイティブ)*",
+    "compatible_native_sm12x": (
+        "✅ **Compatible (`sm_120a/121a` Native · `sm_100a/103a` Portable)** "
+        "*(호환 `sm_120a/121a` 네이티브 · `sm_100a/103a` 포터블 · "
+        "兼容 `sm_120a/121a` 原生 / `sm_100a/103a` 通用 · "
+        "互換 `sm_120a/121a` ネイティブ / `sm_100a/103a` ポータブル)*"
+    ),
     "compatible_portable": "✅ **Compatible (Portable)** *(호환 포터블 · 兼容通用 · 互換ポータブル)*",
 }
 
@@ -375,12 +421,12 @@ CATALOG_GROUPS: List[Dict[str, Any]] = [
             "ja": "Qwen4-35B-A3B",
         },
         "subtitle": {
-            "en": "MoE (`qwen4exp`, 35B / 3B active — KO & Uncensored across `VTQ`, `FITQ-128`, `FITQ 1.0`, `Q8_0` & `DFlash2`/`DMTP` Drafters)",
-            "ko": "MoE (`qwen4exp`, 35B / 활성 3B — KO 및 Uncensored, `VTQ`·`FITQ-128`·`FITQ 1.0`·`Q8_0` 및 `DFlash2`/`DMTP` 드래프터)",
-            "zh-CN": "MoE（`qwen4exp`，35B / 3B 激活 —— KO 与 Uncensored，覆盖 `VTQ`、`FITQ-128`、`FITQ 1.0`、`Q8_0` 及 `DFlash2`/`DMTP` 草稿模型）",
-            "ja": "MoE（`qwen4exp`、35B / 3B 活性 — KO・Uncensored、`VTQ`・`FITQ-128`・`FITQ 1.0`・`Q8_0`・`DFlash2`/`DMTP` ドラフター）",
+            "en": "MoE (`qwen4exp`, 35B / 3B active — KO & Uncensored across `FITQ 2.0`, `VTQ`, `FITQ-128`, `FITQ 1.0`, `Q8_0` & `DFlash2`/`DMTP` Drafters)",
+            "ko": "MoE (`qwen4exp`, 35B / 활성 3B — KO 및 Uncensored, `FITQ 2.0`·`VTQ`·`FITQ-128`·`FITQ 1.0`·`Q8_0` 및 `DFlash2`/`DMTP` 드래프터)",
+            "zh-CN": "MoE（`qwen4exp`，35B / 3B 激活 —— KO 与 Uncensored，覆盖 `FITQ 2.0`、`VTQ`、`FITQ-128`、`FITQ 1.0`、`Q8_0` 及 `DFlash2`/`DMTP` 草稿模型）",
+            "ja": "MoE（`qwen4exp`、35B / 3B 活性 — KO・Uncensored、`FITQ 2.0`・`VTQ`・`FITQ-128`・`FITQ 1.0`・`Q8_0`・`DFlash2`/`DMTP` ドラフター）",
         },
-        "formats_short": "`VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP`",
+        "formats_short": "`FITQ 2.0`, `VTQ`, `FITQ`, `Q8_0`, `DFlash2/DMTP`",
         "anchor": "6-qwen4-35b-a3b",
     },
     {
@@ -422,12 +468,12 @@ CATALOG_GROUPS: List[Dict[str, Any]] = [
             "ja": "汎用 Dense & VLM",
         },
         "subtitle": {
-            "en": "`Muse-Glimmer-1.5-30B`, `Gemma-4-31B-it` / `G4-MeroMero-31B`, `Gemma-4-12B-it`, `Llama-3.3-70B-Instruct`, `Qwen3-32B` — Standard & Uncensored across `VX-* VTQ`, `AX-* FITQ`, `AX-* NVFP4`, `BX-* NVFP4/Win12G/Win16G`",
-            "ko": "`Muse-Glimmer-1.5-30B`, `Gemma-4-31B-it` / `G4-MeroMero-31B`, `Gemma-4-12B-it`, `Llama-3.3-70B-Instruct`, `Qwen3-32B` — `VX-* VTQ`, `AX-* FITQ`, `AX-* NVFP4`, `BX-* NVFP4/Win12G/Win16G` (Standard 및 Uncensored)",
-            "zh-CN": "`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` —— 覆盖 `VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard 与 Uncensored）",
-            "ja": "`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` — `VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard・Uncensored）",
+            "en": "`Muse-Glimmer-1.5-30B`, `Gemma-4-31B-it` / `G4-MeroMero-31B`, `Gemma-4-12B-it`, `Llama-3.3-70B-Instruct`, `Qwen3-32B` — Standard & Uncensored across `FITQ 2.0`, `VX-* VTQ`, `AX-* FITQ`, `AX-* NVFP4`, `BX-* NVFP4/Win12G/Win16G`",
+            "ko": "`Muse-Glimmer-1.5-30B`, `Gemma-4-31B-it` / `G4-MeroMero-31B`, `Gemma-4-12B-it`, `Llama-3.3-70B-Instruct`, `Qwen3-32B` — `FITQ 2.0`, `VX-* VTQ`, `AX-* FITQ`, `AX-* NVFP4`, `BX-* NVFP4/Win12G/Win16G` (Standard 및 Uncensored)",
+            "zh-CN": "`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` —— 覆盖 `FITQ 2.0`、`VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard 与 Uncensored）",
+            "ja": "`Muse-Glimmer-1.5-30B`、`Gemma-4-31B-it` / `G4-MeroMero-31B`、`Gemma-4-12B-it`、`Llama-3.3-70B-Instruct`、`Qwen3-32B` — `FITQ 2.0`、`VX-* VTQ`、`AX-* FITQ`、`AX-* NVFP4`、`BX-* NVFP4/Win12G/Win16G`（Standard・Uncensored）",
         },
-        "formats_short": "`VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ`",
+        "formats_short": "`FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `NVFP4`, `NVFP4+VTQ`",
         "anchor": "8-universal-dense--vlm",
     },
 ]
@@ -460,20 +506,21 @@ I18N: Dict[str, Dict[str, str]] = {
             "Complete catalog of all **{total}** pre-quantized checkpoints hosted under "
             "[**`karwin7664`**](https://huggingface.co/karwin7664) (**{live}** live + **{inflight}** uploading), "
             "mapped directly to [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) across "
-            "[**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) and all **10** specialized architecture forks."
+            "[**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) and all **12** specialized architecture forks."
         ),
         "inflight_note": (
             "> [!NOTE]\n"
             "> **In-Progress Uploads (`{inflight}` checkpoints)**: Checkpoints marked `⏳ Uploading` are currently "
             "being quantized/uploaded and are displayed in backticks (non-clickable) to avoid 404 links. "
-            "Re-running `python scripts/sync_hf_catalog.py --fetch-live --sync-github` automatically switches them "
+            "Re-running `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` automatically switches them "
             "to clickable live links as soon as publication completes."
         ),
         "v11_note": (
             "> [!NOTE]\n"
-            "> **Quantization Scope (`v1.0.0` → `v1.1`)**: All live checkpoints below ship in verified `v1.0.0` "
-            "formats (`VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `NL3`/`NL4`, `Q8_0`, standard GGUF). "
-            "Dedicated **`FITQ 2.0`** support is scheduled for the upcoming **`v1.1`** release."
+            "> **Quantization Scope (`v1.1.0`)**: Dedicated **`FITQ 2.0`** (`Container v2`, 15-code trellis, "
+            "Block-128 A8, Dense/MoE/AVX2 via [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)) is now "
+            "shipped in **`v1.1.0`** alongside verified `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, "
+            "`NL3`/`NL4`, `Q8_0`, and standard GGUF checkpoints."
         ),
         "overview_h2": "Catalog Overview by Model Family",
         "col_family": "Model Family",
@@ -506,6 +553,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "variant_drafter": "Drafter",
         "variant_finetune": "Fine-tune",
         "tier_native": "⭐ Native Specialized",
+        "tier_native_sm12x": "⭐ Native (`sm_120a/121a`) · ✅ Portable (`sm_100a/103a`)",
         "tier_portable": "✅ Portable Compat",
         "lbl_primary": "Primary",
         "lbl_standard": "Standard",
@@ -513,11 +561,11 @@ I18N: Dict[str, Dict[str, str]] = {
         "lbl_sidecar": "Shared / Engram",
         "lbl_drafter": "Drafters",
         "lbl_finetune": "Fine-tune",
-        "lbl_all_dense_forks": "All 5 Dense + 5 MoE forks",
-        "lbl_other_moe_forks": "All 5 MoE forks",
+        "lbl_all_dense_forks": "All 6 Dense + 6 MoE forks",
+        "lbl_other_moe_forks": "All 6 MoE forks",
         "maint_h2": "Refreshing & Verifying This Catalog",
         "maint_desc": (
-            "This 4-language catalog and all 44 GitHub READMEs (`CUDAXceed` + 10 forks) are deterministically "
+            "This 4-language catalog and all 52 GitHub READMEs (`CUDAXceed` + 12 forks) are deterministically "
             "generated and bidirectionally linked with Hugging Face via `scripts/sync_hf_catalog.py`:"
         ),
         "hub_intro": (
@@ -528,7 +576,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "hub_footer": (
             "- **Full {total}-Checkpoint Catalog**: {doc_links} · Pull VRAM-matched presets via `vx pull --list`.\n"
             "- **Bidirectional Sync**: Keep GitHub catalogs and Hugging Face model cards synchronized with "
-            "`python scripts/sync_hf_catalog.py --fetch-live --sync-github`."
+            "`python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github`."
         ),
         "fork_h2": "Pre-Quantized Hugging Face Models (`karwin7664`)",
         "fork_intro_moe": (
@@ -546,6 +594,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "fork_footer_moe": (
             "- **Full {all_total}-Checkpoint 4-Language Catalog (Local)**: {local_links}\n"
             "- **Upstream Catalog & Quantizers**: [**CUDAXceed `docs/MODELS.md`**]({upstream_doc_url}) · "
+            "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
             "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) · "
@@ -554,6 +603,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "fork_footer_dense": (
             "- **Full 4-Language Model Catalog (`CUDAXceed`)**: {upstream_links}\n"
             "- **Companion Quantizers & Full MoE Sibling**: "
+            "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
             "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**{sibling}**]({sibling_url})"
@@ -573,19 +623,20 @@ I18N: Dict[str, Dict[str, str]] = {
             "Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664)에 호스팅된 전체 **{total}**종 "
             "사전 양자화 체크포인트(**{live}**종 라이브 + **{inflight}**종 업로드 중) 통합 카탈로그입니다. "
             "모든 엔진 호환성은 [`src/arch/execution_tier.h`](../src/arch/execution_tier.h)를 기준으로 "
-            "[**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) 및 **10개** 아키텍처 특화 포크에 직접 매핑됩니다."
+            "[**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) 및 **12개** 아키텍처 특화 포크에 직접 매핑됩니다."
         ),
         "inflight_note": (
             "> [!NOTE]\n"
             "> **업로드 진행 중 (`{inflight}`종)**: `⏳ 업로드 중`으로 표시된 체크포인트는 현재 양자화·업로드 "
             "진행 중이며 404 링크를 방지하기 위해 백틱(비클릭)으로 표기합니다. 게시 완료 후 "
-            "`python scripts/sync_hf_catalog.py --fetch-live --sync-github`를 재실행하면 자동으로 라이브 링크로 전환됩니다."
+            "`python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github`를 재실행하면 자동으로 라이브 링크로 전환됩니다."
         ),
         "v11_note": (
             "> [!NOTE]\n"
-            "> **양자화 포맷 범위 (`v1.0.0` → `v1.1`)**: 아래 모든 라이브 체크포인트는 검증된 `v1.0.0` 포맷"
-            "(`VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `NL3`/`NL4`, `Q8_0`, 표준 GGUF)으로 제공됩니다. "
-            "전용 **`FITQ 2.0`** 지원은 차기 **`v1.1`** 릴리즈에 예정되어 있습니다."
+            "> **양자화 포맷 범위 (`v1.1.0`)**: 전용 **`FITQ 2.0`**(`Container v2`, 15-code 트렐리스, "
+            "Block-128 A8, Dense/MoE/AVX2, [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)) 지원이 "
+            "**`v1.1.0`**에 정식 탑재되었으며, 검증된 `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, "
+            "`NL3`/`NL4`, `Q8_0`, 표준 GGUF 체크포인트와 함께 제공됩니다."
         ),
         "overview_h2": "모델 패밀리별 카탈로그 요약",
         "col_family": "모델 패밀리",
@@ -618,6 +669,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "variant_drafter": "드래프터",
         "variant_finetune": "파인튜닝",
         "tier_native": "⭐ 네이티브 특화",
+        "tier_native_sm12x": "⭐ 네이티브 (`sm_120a/121a`) · ✅ 포터블 (`sm_100a/103a`)",
         "tier_portable": "✅ 포터블 호환",
         "lbl_primary": "주력",
         "lbl_standard": "표준",
@@ -625,11 +677,11 @@ I18N: Dict[str, Dict[str, str]] = {
         "lbl_sidecar": "공유 / Engram",
         "lbl_drafter": "드래프터",
         "lbl_finetune": "파인튜닝",
-        "lbl_all_dense_forks": "전체 5 Dense + 5 MoE 포크",
-        "lbl_other_moe_forks": "전체 5 MoE 포크",
+        "lbl_all_dense_forks": "전체 6 Dense + 6 MoE 포크",
+        "lbl_other_moe_forks": "전체 6 MoE 포크",
         "maint_h2": "카탈로그 갱신 및 검증",
         "maint_desc": (
-            "이 4개국어 카탈로그와 44개 GitHub README(`CUDAXceed` + 10개 포크)는 `scripts/sync_hf_catalog.py`로 "
+            "이 4개국어 카탈로그와 52개 GitHub README(`CUDAXceed` + 12개 포크)는 `scripts/sync_hf_catalog.py`로 "
             "결정론적 생성되며 Hugging Face 모델 카드와 양방향 동기화됩니다:"
         ),
         "hub_intro": (
@@ -639,7 +691,7 @@ I18N: Dict[str, Dict[str, str]] = {
         ),
         "hub_footer": (
             "- **전체 {total}종 상세 카탈로그**: {doc_links} · `vx pull --list`로 VRAM 맞춤 프리셋 즉시 다운로드.\n"
-            "- **양방향 자동 동기화**: `python scripts/sync_hf_catalog.py --fetch-live --sync-github`로 "
+            "- **양방향 자동 동기화**: `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github`로 "
             "GitHub 카탈로그와 Hugging Face 모델 카드를 상시 동기화할 수 있습니다."
         ),
         "fork_h2": "사전 양자화 Hugging Face 모델 (`karwin7664`)",
@@ -657,6 +709,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "fork_footer_moe": (
             "- **전체 {all_total}종 4개국어 카탈로그 (로컬)**: {local_links}\n"
             "- **업스트림 카탈로그 및 양자화 도구**: [**CUDAXceed `docs/MODELS.ko.md`**]({upstream_doc_url}) · "
+            "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
             "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) · "
@@ -665,6 +718,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "fork_footer_dense": (
             "- **전체 4개국어 모델 카탈로그 (`CUDAXceed`)**: {upstream_links}\n"
             "- **동반 양자화 도구 및 통합 MoE 형제 저장소**: "
+            "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
             "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**{sibling}**]({sibling_url})"
@@ -684,19 +738,20 @@ I18N: Dict[str, Dict[str, str]] = {
             "托管于 Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) 的全部 **{total}** 个"
             "预量化检查点完整目录（**{live}** 个已上线 + **{inflight}** 个上传中），"
             "直接依据 [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) 映射至 "
-            "[**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) 与全部 **10** 个架构特化分支仓库。"
+            "[**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) 与全部 **12** 个架构特化分支仓库。"
         ),
         "inflight_note": (
             "> [!NOTE]\n"
             "> **上传中检查点（`{inflight}` 个）**：标注 `⏳ 上传中` 的检查点正在量化或上传中，为避免 404 链接，"
-            "暂以反引号（不可点击）显示。发布完成后重新运行 `python scripts/sync_hf_catalog.py --fetch-live --sync-github` "
+            "暂以反引号（不可点击）显示。发布完成后重新运行 `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` "
             "即可自动转换为可点击的上线链接。"
         ),
         "v11_note": (
             "> [!NOTE]\n"
-            "> **量化格式范围（`v1.0.0` → `v1.1`）**：下表所有已上线检查点均采用经过验证的 `v1.0.0` 格式"
-            "（`VTQ 1.0`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`NL3`/`NL4`、`Q8_0` 与标准 GGUF）。"
-            "专用 **`FITQ 2.0`** 支持已排期在即将发布的 **`v1.1`** 版本中提供。"
+            "> **量化格式范围（`v1.1.0`）**：专用 **`FITQ 2.0`**（`Container v2`、15-code 网格量化、"
+            "Block-128 A8、Dense/MoE/AVX2，配套 [`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)）"
+            "已在 **`v1.1.0`** 正式上线，与经过验证的 `VTQ 1.0`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、"
+            "`NL3`/`NL4`、`Q8_0` 及标准 GGUF 检查点并行提供。"
         ),
         "overview_h2": "按模型家族汇总",
         "col_family": "模型家族",
@@ -729,6 +784,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "variant_drafter": "草稿模型",
         "variant_finetune": "微调版",
         "tier_native": "⭐ 原生特化",
+        "tier_native_sm12x": "⭐ 原生特化（`sm_120a/121a`）· ✅ 通用兼容（`sm_100a/103a`）",
         "tier_portable": "✅ 通用兼容",
         "lbl_primary": "主力",
         "lbl_standard": "标准版",
@@ -736,11 +792,11 @@ I18N: Dict[str, Dict[str, str]] = {
         "lbl_sidecar": "共享 / Engram",
         "lbl_drafter": "草稿模型",
         "lbl_finetune": "微调版",
-        "lbl_all_dense_forks": "全部 5 个 Dense + 5 个 MoE 分支",
-        "lbl_other_moe_forks": "全部 5 个 MoE 分支",
+        "lbl_all_dense_forks": "全部 6 个 Dense + 6 个 MoE 分支",
+        "lbl_other_moe_forks": "全部 6 个 MoE 分支",
         "maint_h2": "刷新与校验本目录",
         "maint_desc": (
-            "本四语模型目录及全部 44 份 GitHub README（`CUDAXceed` + 10 个分支）均由 `scripts/sync_hf_catalog.py` "
+            "本四语模型目录及全部 52 份 GitHub README（`CUDAXceed` + 12 个分支）均由 `scripts/sync_hf_catalog.py` "
             "确定性生成，并与 Hugging Face 模型卡保持双向互链："
         ),
         "hub_intro": (
@@ -750,7 +806,7 @@ I18N: Dict[str, Dict[str, str]] = {
         ),
         "hub_footer": (
             "- **完整 {total} 模型四语目录**：{doc_links} · 亦可通过 `vx pull --list` 拉取按显存匹配的预设。\n"
-            "- **双向自动同步**：运行 `python scripts/sync_hf_catalog.py --fetch-live --sync-github` "
+            "- **双向自动同步**：运行 `python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` "
             "即可保持 GitHub 目录与 Hugging Face 模型卡实时同步。"
         ),
         "fork_h2": "预量化 Hugging Face 模型（`karwin7664`）",
@@ -768,6 +824,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "fork_footer_moe": (
             "- **完整 {all_total} 模型四语目录（本地）**：{local_links}\n"
             "- **上游目录与量化工具**：[**CUDAXceed `docs/MODELS.zh-CN.md`**]({upstream_doc_url}) · "
+            "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
             "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) · "
@@ -776,6 +833,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "fork_footer_dense": (
             "- **完整四语模型目录（`CUDAXceed`）**：{upstream_links}\n"
             "- **配套量化工具与完整 MoE 兄弟仓库**："
+            "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
             "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**{sibling}**]({sibling_url})"
@@ -795,19 +853,20 @@ I18N: Dict[str, Dict[str, str]] = {
             "Hugging Face [**`karwin7664`**](https://huggingface.co/karwin7664) で公開されている全 **{total}** 件の"
             "事前量子化チェックポイント（公開済み **{live}** 件 + アップロード中 **{inflight}** 件）の完全カタログです。"
             "すべてのエンジン互換性は [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) に基づき "
-            "[**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) および全 **10** 特化アーキテクチャフォークに対応付けられています。"
+            "[**CUDAXceed**](https://github.com/wjsghk7664/CUDAXceed) および全 **12** 特化アーキテクチャフォークに対応付けられています。"
         ),
         "inflight_note": (
             "> [!NOTE]\n"
             "> **アップロード中のチェックポイント（`{inflight}` 件）**：`⏳ アップロード中` と記載されたリポジトリは現在量子化・"
             "アップロード中であり、404 リンクを防ぐためバッククォート（非リンク）で表記しています。公開完了後に "
-            "`python scripts/sync_hf_catalog.py --fetch-live --sync-github` を再実行すると自動で公開リンクに切り替わります。"
+            "`python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` を再実行すると自動で公開リンクに切り替わります。"
         ),
         "v11_note": (
             "> [!NOTE]\n"
-            "> **量子化フォーマット範囲（`v1.0.0` → `v1.1`）**：以下の公開済みチェックポイントはすべて検証済みの `v1.0.0` "
-            "フォーマット（`VTQ 1.0`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`NL3`/`NL4`、`Q8_0`、標準 GGUF）で提供されています。"
-            "専用 **`FITQ 2.0`** サポートは次期 **`v1.1`** リリースで導入予定です。"
+            "> **量子化フォーマット範囲（`v1.1.0`）**：専用 **`FITQ 2.0`**（`Container v2`、15-code トレリス、"
+            "Block-128 A8、Dense/MoE/AVX2、[`Morrowmake/fitq`](https://github.com/Morrowmake/fitq)）が **`v1.1.0`** で"
+            "正式搭載され、検証済みの `VTQ 1.0`、`FITQ 1.0`、`FITQ-128`、`NVFP4`、`MXFP4`、`NL3`/`NL4`、`Q8_0`、"
+            "標準 GGUF チェックポイントと併せて提供されています。"
         ),
         "overview_h2": "モデルファミリー別カタログ概要",
         "col_family": "モデルファミリー",
@@ -840,6 +899,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "variant_drafter": "ドラフター",
         "variant_finetune": "ファインチューン",
         "tier_native": "⭐ ネイティブ特化",
+        "tier_native_sm12x": "⭐ ネイティブ特化（`sm_120a/121a`）· ✅ ポータブル互換（`sm_100a/103a`）",
         "tier_portable": "✅ ポータブル互換",
         "lbl_primary": "主要",
         "lbl_standard": "標準",
@@ -847,11 +907,11 @@ I18N: Dict[str, Dict[str, str]] = {
         "lbl_sidecar": "共有 / Engram",
         "lbl_drafter": "ドラフター",
         "lbl_finetune": "ファインチューン",
-        "lbl_all_dense_forks": "全 5 Dense + 5 MoE フォーク",
-        "lbl_other_moe_forks": "全 5 MoE フォーク",
+        "lbl_all_dense_forks": "全 6 Dense + 6 MoE フォーク",
+        "lbl_other_moe_forks": "全 6 MoE フォーク",
         "maint_h2": "カタログの更新と検証",
         "maint_desc": (
-            "この 4 言語カタログと全 44 件の GitHub README（`CUDAXceed` + 10 フォーク）は `scripts/sync_hf_catalog.py` "
+            "この 4 言語カタログと全 52 件の GitHub README（`CUDAXceed` + 12 フォーク）は `scripts/sync_hf_catalog.py` "
             "により決定論的に生成され、Hugging Face モデルカードと双方向リンクされます："
         ),
         "hub_intro": (
@@ -861,7 +921,7 @@ I18N: Dict[str, Dict[str, str]] = {
         ),
         "hub_footer": (
             "- **全 {total} チェックポイント 4 言語完全カタログ**：{doc_links} · `vx pull --list` から VRAM 別プリセットを取得可能。\n"
-            "- **双方向自動同期**：`python scripts/sync_hf_catalog.py --fetch-live --sync-github` により "
+            "- **双方向自動同期**：`python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github` により "
             "GitHub カタログと Hugging Face モデルカードを常に同期できます。"
         ),
         "fork_h2": "事前量子化 Hugging Face モデル（`karwin7664`）",
@@ -879,6 +939,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "fork_footer_moe": (
             "- **全 {all_total} チェックポイント 4 言語カタログ（ローカル）**：{local_links}\n"
             "- **アップストリームカタログ・量子化ツール**：[**CUDAXceed `docs/MODELS.ja.md`**]({upstream_doc_url}) · "
+            "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
             "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) · "
@@ -887,6 +948,7 @@ I18N: Dict[str, Dict[str, str]] = {
         "fork_footer_dense": (
             "- **4 言語完全モデルカタログ（`CUDAXceed`）**：{upstream_links}\n"
             "- **コンパニオン量子化ツール・フル MoE 兄弟リポジトリ**："
+            "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
             "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**{sibling}**]({sibling_url})"
@@ -908,7 +970,7 @@ I18N: Dict[str, Dict[str, str]] = {
 
 
 def _arch_prefix(engine_name: str) -> str:
-    for prefix in ("Volta", "Turing", "Ampere", "Ada", "Blackwell"):
+    for prefix in ("Volta", "Turing", "Ampere", "Ada", "Hopper", "Blackwell"):
         if engine_name.startswith(prefix):
             return prefix
     return "Hub"
@@ -966,13 +1028,16 @@ def classify_repo(repo_id: str) -> Dict[str, Any]:
 
     if variant == "drafter":
         qfmt = "Speculative Drafter (DFlash2)" if "dflash2" in nl else "Speculative Drafter (DMTP)"
-        primary = ["CUDAXceed", "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed", "BlackwellXceed"]
+        primary = ["CUDAXceed"] + list(MOE_FORKS)
         compat: List[str] = []
     elif scope == "dense":
         if name.startswith("AX-Muse-") and "nvfp4" in nl:
             qfmt = "NVFP4 (Pure QAT GGUF)"
             primary = ["CUDAXceed", "AdaXceed-Dense"]
-            compat = ["BlackwellXceed-Dense", "AdaXceed", "BlackwellXceed"]
+            compat = [
+                "HopperXceed-Dense", "BlackwellXceed-Dense",
+                "AdaXceed", "HopperXceed", "BlackwellXceed",
+            ]
         elif name.startswith("BX-"):
             if "nvfp4-vtq" in nl:
                 qfmt = "NVFP4 + VTQ 1.0 Hybrid (GGUF)"
@@ -985,22 +1050,34 @@ def classify_repo(repo_id: str) -> Dict[str, Any]:
             else:
                 qfmt = "Blackwell Dense (GGUF)"
             primary = ["CUDAXceed", "BlackwellXceed-Dense"]
-            compat = ["AdaXceed-Dense", "BlackwellXceed", "AdaXceed"]
+            compat = [
+                "AdaXceed-Dense", "HopperXceed-Dense",
+                "BlackwellXceed", "AdaXceed", "HopperXceed",
+            ]
         elif name.startswith("TX-") and "tq4" in nl:
             qfmt = "TuringQ TQ4 (GGUF)"
             primary = ["CUDAXceed", "TuringXceed-Dense"]
             compat = [
-                "VoltaXceed-Dense", "AmpereXceed-Dense", "AdaXceed-Dense", "BlackwellXceed-Dense",
-                "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed", "BlackwellXceed",
+                "VoltaXceed-Dense", "AmpereXceed-Dense", "AdaXceed-Dense",
+                "HopperXceed-Dense", "BlackwellXceed-Dense",
+                "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed",
+                "HopperXceed", "BlackwellXceed",
             ]
         elif (name.startswith("VX-") and "vtq" in nl) or ("-vtq" in nl and "nvfp4" not in nl):
             qfmt = "VTQ 1.0 (GGUF)"
             primary = ["CUDAXceed", "VoltaXceed-Dense"]
             compat = [
-                "TuringXceed-Dense", "AmpereXceed-Dense", "AdaXceed-Dense", "BlackwellXceed-Dense",
-                "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed", "BlackwellXceed",
+                "TuringXceed-Dense", "AmpereXceed-Dense", "AdaXceed-Dense",
+                "HopperXceed-Dense", "BlackwellXceed-Dense",
+                "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed",
+                "HopperXceed", "BlackwellXceed",
             ]
             quantizers = ["VTQ"]
+        elif "fitq2" in nl:
+            qfmt = "FITQ 2.0 (Container v2)"
+            primary = ["CUDAXceed"] + list(DENSE_FORKS)
+            compat = list(MOE_FORKS)
+            quantizers = ["fitq"]
         elif "fitq" in nl:
             if name.startswith("AX-"):
                 qfmt = "FITQ (GGUF)"
@@ -1012,47 +1089,49 @@ def classify_repo(repo_id: str) -> Dict[str, Any]:
                 qfmt = "FITQ 1.0 (.fitq)"
                 primary = ["CUDAXceed", "AmpereXceed-Dense", "VoltaXceed-Dense"]
             compat = [
-                "TuringXceed-Dense", "AdaXceed-Dense", "BlackwellXceed-Dense",
-                "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed", "BlackwellXceed",
+                "TuringXceed-Dense", "AdaXceed-Dense", "HopperXceed-Dense", "BlackwellXceed-Dense",
+                "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed", "HopperXceed", "BlackwellXceed",
             ]
             quantizers = ["fitq-Volta"]
         else:
             qfmt = "Universal Dense (GGUF)"
-            primary = [
-                "CUDAXceed", "VoltaXceed-Dense", "TuringXceed-Dense",
-                "AmpereXceed-Dense", "AdaXceed-Dense", "BlackwellXceed-Dense",
-            ]
-            compat = ["VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed", "BlackwellXceed"]
+            primary = ["CUDAXceed"] + list(DENSE_FORKS)
+            compat = list(MOE_FORKS)
     else:
         if "mxfp4" in nl and name.startswith("BX-"):
             qfmt = "MXFP4 MoE + Q8_0 Dense (GGUF)"
             primary = ["CUDAXceed", "BlackwellXceed"]
-            compat = ["AdaXceed", "AmpereXceed", "TuringXceed", "VoltaXceed"]
+            compat = ["HopperXceed", "AdaXceed", "AmpereXceed", "TuringXceed", "VoltaXceed"]
             force_portable = {"AdaXceed", "AmpereXceed", "TuringXceed", "VoltaXceed"}
+        elif "fitq2" in nl:
+            qfmt = "FITQ 2.0 (Container v2)"
+            primary = ["CUDAXceed"] + list(MOE_FORKS)
+            compat = []
+            quantizers = ["fitq"]
         elif "fitq" in nl:
             if exec_family == "Gemma4Moe":
                 qfmt = "FITQ 1.0 (.fitq)"
-                primary = ["CUDAXceed", "AmpereXceed", "TuringXceed", "AdaXceed"]
+                primary = ["CUDAXceed", "AmpereXceed", "TuringXceed", "AdaXceed", "HopperXceed"]
                 compat = ["VoltaXceed", "BlackwellXceed"]
                 quantizers = ["fitq-Volta"]
             elif exec_family == "DeepSeekV41":
                 qfmt = "FITQ 1.0 Engram Sidecar (.fitq)" if "engram" in nl else "FITQ 1.0 (.fitq)"
-                primary = ["CUDAXceed", "AmpereXceed", "VoltaXceed"]
+                primary = ["CUDAXceed", "AmpereXceed", "VoltaXceed", "HopperXceed"]
                 compat = ["AdaXceed", "BlackwellXceed", "TuringXceed"]
                 quantizers = ["fitq-Volta", "fitq-engram-assembler"]
             else:
                 qfmt = "FITQ-128 (GGUF)" if name.startswith("VX-") else "FITQ 1.0 (.fitq)"
-                primary = ["CUDAXceed", "AmpereXceed", "VoltaXceed", "TuringXceed"]
+                primary = ["CUDAXceed", "AmpereXceed", "VoltaXceed", "TuringXceed", "HopperXceed"]
                 compat = ["AdaXceed", "BlackwellXceed"]
                 quantizers = ["fitq-Volta"]
         elif "vtq" in nl or (name.startswith("VX-") and nl.endswith("-shared")):
             qfmt = "Shared Sidecars (GGUF)" if nl.endswith("-shared") else "VTQ 1.0 (GGUF)"
             if exec_family == "DeepSeekV41":
                 primary = ["CUDAXceed", "VoltaXceed"]
-                compat = ["AmpereXceed", "AdaXceed", "BlackwellXceed", "TuringXceed"]
+                compat = ["AmpereXceed", "AdaXceed", "HopperXceed", "BlackwellXceed", "TuringXceed"]
             else:
                 primary = ["CUDAXceed", "VoltaXceed"]
-                compat = ["TuringXceed", "AmpereXceed", "AdaXceed", "BlackwellXceed"]
+                compat = ["TuringXceed", "AmpereXceed", "AdaXceed", "HopperXceed", "BlackwellXceed"]
             quantizers = ["VTQ"]
         elif any(k in nl for k in ("-nl3-", "-nl4", "-q8_0", "-t4-", "-t5-", "-t6-")):
             if "-nl3-" in nl:
@@ -1063,15 +1142,15 @@ def classify_repo(repo_id: str) -> Dict[str, Any]:
                 qfmt = "Q8_0 (GGUF)"
             else:
                 qfmt = "Mixed K/IQ Tier (GGUF)"
-            primary = ["CUDAXceed", "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed", "BlackwellXceed"]
+            primary = ["CUDAXceed"] + list(MOE_FORKS)
             compat = []
         else:
             qfmt = "MoE Checkpoint (GGUF)"
-            primary = ["CUDAXceed", "VoltaXceed", "TuringXceed", "AmpereXceed", "AdaXceed", "BlackwellXceed"]
+            primary = ["CUDAXceed"] + list(MOE_FORKS)
             compat = []
 
     m = re.search(
-        r"(\d+(?:\.\d+)?bpw(?:-tp\d+)?|mixed-160g|Win12G|Win16G|16G-32k|80G-256k-bf16kv|sm70-16G-32k|"
+        r"(\d+(?:\.\d+)?bpw(?:-tp\d+)?|mixed-160g|Win12G|Win16G|12G-Full|16G-32k|80G-256k-bf16kv|sm70-16G-32k|"
         r"NL3-CNY256|NL3-XXS|NL4|Q8_0|T4-IQ4XS-IQ4NL|T5-Q5K-Q51|T6-Q6K-Q80|VTQ-T3|MXFP4|NVFP4-VTQ|"
         r"NVFP4|Shared|DFlash2-B16|DMTP-B16|DMTP-v3|DMTP-v4|dflash2-gen3|dmtp-b16|dmtp)",
         name,
@@ -1080,15 +1159,20 @@ def classify_repo(repo_id: str) -> Dict[str, Any]:
     tier = m.group(1) if m else qfmt
 
     native_archs = NATIVE_ARCHS_BY_EXEC_FAMILY[exec_family]
+    bw_sm12x_only = exec_family in BLACKWELL_SM12X_ONLY_EXEC_FAMILIES
     engine_tiers: Dict[str, str] = {}
     for eng in primary:
         if eng == "CUDAXceed":
             engine_tiers[eng] = "primary_hub"
+        elif eng == "BlackwellXceed" and bw_sm12x_only:
+            engine_tiers[eng] = "primary_native_sm12x"
         else:
             engine_tiers[eng] = "primary_native" if _arch_prefix(eng) in native_archs else "primary_portable"
     for eng in compat:
         if eng in force_portable or _arch_prefix(eng) not in native_archs:
             engine_tiers[eng] = "compatible_portable"
+        elif eng == "BlackwellXceed" and bw_sm12x_only:
+            engine_tiers[eng] = "compatible_native_sm12x"
         else:
             engine_tiers[eng] = "compatible_native"
 
@@ -1135,6 +1219,7 @@ def fetch_live_catalog(
     rows: List[Dict[str, Any]] = []
     seen: set = set()
 
+    size_targets: List[Tuple[int, str]] = []
     for item in sorted(raw_models, key=lambda x: str(x.get("id", "")).lower()):
         rid = str(item.get("id", "")).strip()
         if not rid:
@@ -1143,16 +1228,9 @@ def fetch_live_catalog(
         cls = classify_repo(rid)
         siblings = item.get("siblings") or []
         total_bytes = sum(int(s.get("size") or 0) for s in siblings)
+        idx = len(rows)
         if with_sizes and total_bytes == 0:
-            try:
-                detail = _http_get_json(
-                    f"https://huggingface.co/api/models/{urllib.parse.quote(rid, safe='/')}?blobs=true",
-                    token=token,
-                )
-                siblings = detail.get("siblings") or siblings
-                total_bytes = sum(int(s.get("size") or 0) for s in siblings)
-            except Exception:
-                pass
+            size_targets.append((idx, rid))
         rows.append({
             "repo_id": rid,
             "name": rid.split("/")[-1],
@@ -1168,6 +1246,34 @@ def fetch_live_catalog(
             "last_modified": str(item.get("lastModified") or ""),
             "tags": list(item.get("tags") or []),
         })
+
+    if size_targets:
+        def _fetch_blob_size(target: Tuple[int, str]) -> Tuple[int, int, int]:
+            idx_i, rid_i = target
+            url_i = f"https://huggingface.co/api/models/{urllib.parse.quote(rid_i, safe='/')}?blobs=true"
+            for attempt in range(3):
+                try:
+                    detail = _http_get_json(url_i, token=token)
+                    sibs = detail.get("siblings") or []
+                    tbytes = sum(
+                        int(s.get("size") or (s.get("lfs") or {}).get("size") or 0)
+                        for s in sibs
+                    )
+                    if tbytes > 0 or attempt == 2:
+                        return idx_i, len(sibs), tbytes
+                except Exception:
+                    if attempt == 2:
+                        return idx_i, 0, 0
+                time.sleep(0.5 * (attempt + 1))
+            return idx_i, 0, 0
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for idx_i, fcnt, tbytes in pool.map(_fetch_blob_size, size_targets):
+                if fcnt > 0:
+                    rows[idx_i]["file_count"] = fcnt
+                if tbytes > 0:
+                    rows[idx_i]["total_bytes"] = tbytes
+                    rows[idx_i]["total_gib"] = round(tbytes / (1024 ** 3), 2)
 
     for raw_rid in in_flight_repos:
         rid = raw_rid.strip()
@@ -1218,14 +1324,26 @@ def fetch_live_catalog(
 
 def load_catalog(path: Path) -> Dict[str, Any]:
     doc = json.loads(path.read_text(encoding="utf-8"))
-    # Ensure every entry has derived fields consistent with classify_repo
-    for r in doc.get("repos", []):
-        if "all_engines" not in r:
-            r.update(classify_repo(r["repo_id"]))
+    rows = doc.get("repos", [])
+    # Always recompute derived engine classification & aggregates from current rules
+    # (while preserving raw metadata such as status, file_count, total_bytes, total_gib).
+    for r in rows:
+        r.update(classify_repo(r["repo_id"]))
         if "url" not in r:
             r["url"] = f"https://huggingface.co/{r['repo_id']}"
         if "status" not in r:
             r["status"] = "live"
+    per_engine_compat = Counter(e for r in rows for e in r["all_engines"])
+    per_engine_primary = Counter(e for r in rows for e in r["primary_engines"])
+    doc["engines"] = ENGINE_META
+    doc["quantizers"] = QUANTIZER_META
+    doc["total_repos"] = len(rows)
+    doc["live_count"] = sum(1 for r in rows if r["status"] == "live")
+    doc["in_flight_count"] = doc["total_repos"] - doc["live_count"]
+    doc["summary"] = {
+        "per_engine_compatible_count": {k: per_engine_compat[k] for k in ENGINE_META},
+        "per_engine_primary_count": {k: per_engine_primary[k] for k in ENGINE_META},
+    }
     return doc
 
 
@@ -1305,11 +1423,13 @@ def format_engines_cell(repo: Dict[str, Any], lang: str) -> str:
         dense_all = [e for e in repo["all_engines"] if e.endswith("-Dense")]
         moe_all = [e for e in repo["all_engines"] if e in MOE_FORKS]
         prim_str = _short_list(prim) if prim else "`CUDAXceed`"
-        if len(dense_all) == 5 and len(moe_all) == 5:
+        if len(dense_all) == len(DENSE_FORKS) and len(moe_all) == len(MOE_FORKS):
+            if len(prim) == len(DENSE_FORKS):
+                return f"⭐ `CUDAXceed` + {t['lbl_all_dense_forks']}"
             return f"⭐ `CUDAXceed`, {prim_str} · ✅ {t['lbl_all_dense_forks']}"
         return f"⭐ `CUDAXceed`, {prim_str} · ✅ {_short_list(comp)}"
     else:
-        if len(prim) == 5 and not comp:
+        if len(prim) == len(MOE_FORKS) and not comp:
             return f"⭐ `CUDAXceed` + {t['lbl_other_moe_forks']}"
         prim_str = _short_list(prim) if prim else "`CUDAXceed`"
         comp_str = _short_list(comp)
@@ -1381,9 +1501,10 @@ def short_label_for_repo(repo: Dict[str, Any]) -> str:
             return m.group(1) if m else name
         if "q8_0" in nl:
             return "Q8_0"
-        m = re.search(r"-(FITQ|VTQ)-(\d+(?:\.\d+)?bpw)$", name, re.I)
+        m = re.search(r"-(FITQ2|FITQ|VTQ)-(\d+(?:\.\d+)?bpw)$", name, re.I)
         if m:
-            tag = "FITQ-128" if (m.group(1).upper() == "FITQ" and name.startswith("VX-")) else m.group(1).upper()
+            kind = m.group(1).upper()
+            tag = "FITQ-128" if (kind == "FITQ" and name.startswith("VX-")) else kind
             return f"{tag} {m.group(2)}"
         return name
 
@@ -1392,6 +1513,8 @@ def short_label_for_repo(repo: Dict[str, Any]) -> str:
         bpw = m.group(1) if m else ""
         if "heretic" in nl:
             return f"Heretic FITQ {bpw}"
+        if "fitq2" in nl:
+            return f"FITQ2 {bpw}"
         return f"FITQ {bpw}"
 
     # Dense families
@@ -1402,9 +1525,13 @@ def short_label_for_repo(repo: Dict[str, Any]) -> str:
             return "BX-Win12G NVFP4+VTQ"
         if "win16g" in nl:
             return "BX-Win16G NVFP4+VTQ"
+        if "fitq2-12g-full" in nl:
+            return "FITQ2 12G-Full"
+        if "fitq2-16g-32k" in nl:
+            return "FITQ2 16G-32k"
         if "fitq-16g-32k" in nl:
             return "FITQ 16G-32k"
-        m = re.search(r"-(FITQ|VTQ)-(\d+(?:\.\d+)?bpw)$", name, re.I)
+        m = re.search(r"-(FITQ2|FITQ|VTQ)-(\d+(?:\.\d+)?bpw)$", name, re.I)
         if m:
             return f"{m.group(1).upper()} {m.group(2)}"
         if nl.endswith("-vtq"):
@@ -1557,7 +1684,7 @@ def render_models_doc(catalog: Dict[str, Any], lang: str) -> str:
         )
     out.append(
         f"| — | {t['total_row']} | `{t['scope_all']}` | "
-        f"{_format_count_badge(total, live, inflight, lang)} | `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |"
+        f"{_format_count_badge(total, live, inflight, lang)} | `FITQ 2.0`, `VTQ 1.0`, `FITQ 1.0`, `FITQ-128`, `NVFP4`, `MXFP4`, `GGUF` |"
     )
     out.append("")
     out.append("---")
@@ -1635,11 +1762,11 @@ def render_models_doc(catalog: Dict[str, Any], lang: str) -> str:
     out.append(t["maint_desc"])
     out.append("")
     out.append("```bash")
-    out.append("# Refresh directly from Hugging Face API and update CUDAXceed + 10 forks")
-    out.append("python scripts/sync_hf_catalog.py --fetch-live --sync-github --cudaxceed-root . --fanout-root ../fanout")
+    out.append("# Refresh directly from Hugging Face API (with per-repo sizes) and update CUDAXceed + 12 forks")
+    out.append("python scripts/sync_hf_catalog.py --fetch-live --with-sizes --sync-github --cudaxceed-root . --fanout-root ../fanout")
     out.append("")
-    out.append("# Verify all 44 GitHub READMEs + 4-language docs/MODELS*.md + live Hugging Face model cards")
-    out.append("python scripts/sync_hf_catalog.py --fetch-live --verify-github --cudaxceed-root . --fanout-root ../fanout")
+    out.append("# Verify all 52 GitHub READMEs + 4-language docs/MODELS*.md + live Hugging Face model cards")
+    out.append("python scripts/sync_hf_catalog.py --fetch-live --with-sizes --verify-github --cudaxceed-root . --fanout-root ../fanout")
     out.append("python scripts/sync_hf_catalog.py --verify-hf")
     out.append("```")
     out.append("")
@@ -1747,14 +1874,16 @@ def _pick_hub_flagships(grp_key: str, grp_repos: Sequence[Dict[str, Any]], lang:
         std = _link_names(
             [
                 "VX-Qwen4-35B-A3B-KO-FITQ-2.2bpw",
+                "VX-Qwen4-35B-A3B-KO-FITQ-3.4bpw",
                 "VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw",
-                "VX-Qwen4-35B-A3B-KO-FITQ-4.5bpw",
                 "VX-Qwen4-35B-A3B-KO-VTQ-4.2bpw",
             ]
         )
         unc = _link_names(
             [
-                "Qwen4-35B-A3B-Uncensored-FITQ-4.5bpw",
+                "Qwen4-35B-A3B-Uncensored-FITQ2-2.75bpw",
+                "Qwen4-35B-A3B-Uncensored-FITQ2-3.75bpw",
+                "Qwen4-35B-A3B-Uncensored-FITQ2-4.5bpw",
                 "VX-Qwen4-35B-A3B-Uncensored-VTQ-4.2bpw",
             ]
         )
@@ -1777,8 +1906,9 @@ def _pick_hub_flagships(grp_key: str, grp_repos: Sequence[Dict[str, Any]], lang:
 
     # Universal Dense & VLM — model-clear names for the combined row
     dense_std_pairs = [
+        ("Muse-Glimmer-1.5-30B-FITQ2-16G-32k", "Muse-30B FITQ2 16G-32k"),
+        ("Muse-Glimmer-1.5-30B-FITQ2-4.5bpw", "Muse-30B FITQ2 4.5bpw"),
         ("AX-Muse-Glimmer-1.5-30B-NVFP4", "Muse-30B NVFP4"),
-        ("Muse-Glimmer-1.5-30B-FITQ-4.5bpw", "Muse-30B FITQ"),
         ("VX-Muse-Glimmer-1.5-30B-VTQ-4.1bpw", "Muse-30B VTQ"),
         ("BX-Gemma-4-31B-it-NVFP4-VTQ", "Gemma-4-31B NVFP4+VTQ"),
         ("BX-Gemma-4-12B-it-NVFP4", "Gemma-4-12B NVFP4"),
@@ -1786,8 +1916,9 @@ def _pick_hub_flagships(grp_key: str, grp_repos: Sequence[Dict[str, Any]], lang:
         ("AX-Qwen3-32B-FITQ", "Qwen3-32B"),
     ]
     dense_unc_pairs = [
+        ("Muse-Glimmer-1.5-30B-Uncensored-FITQ2-12G-Full", "Muse-30B Unc FITQ2 12G"),
+        ("Muse-Glimmer-1.5-30B-Uncensored-FITQ2-16G-32k", "Muse-30B Unc FITQ2 16G-32k"),
         ("AX-Muse-Glimmer-1.5-30B-Uncensored-NVFP4", "Muse-30B Unc NVFP4"),
-        ("Muse-Glimmer-1.5-30B-Uncensored-FITQ-4.5bpw", "Muse-30B Unc FITQ"),
         ("VX-Gemma-4-31B-it-Uncensored-VTQ", "Gemma-4-31B Unc VTQ"),
         ("BX-Gemma-4-12B-it-Uncensored-NVFP4", "Gemma-4-12B Unc NVFP4"),
         ("VX-Llama-3.3-70B-Instruct-Uncensored-VTQ", "Llama-3.3-70B Unc"),
@@ -1839,7 +1970,7 @@ def render_cudaxceed_hub_block(catalog: Dict[str, Any], lang: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Generator 3: Tailored 10-Fork README*.md Blocks
+# Generator 3: Tailored 12-Fork README*.md Blocks
 # ---------------------------------------------------------------------------
 
 
@@ -1901,22 +2032,27 @@ def _format_moe_fork_group_cell(
             # Prefer architecture-native prefix for this fork
             arch = _arch_prefix(engine_name)
             pref_order = {
-                "Volta": ("VX-", "FITQ", "AX-"),
-                "Turing": ("AX-", "VX-", "FITQ"),
-                "Ampere": ("AX-", "FITQ", "VX-"),
-                "Ada": ("AX-Muse-", "BX-", "AX-", "VX-"),
-                "Blackwell": ("BX-", "AX-Muse-", "AX-", "VX-"),
-            }.get(arch, ("VX-", "AX-"))
+                "Volta": ("FITQ2", "VX-", "FITQ", "AX-"),
+                "Turing": ("FITQ2", "AX-", "VX-", "FITQ"),
+                "Ampere": ("FITQ2", "AX-", "FITQ", "VX-"),
+                "Ada": ("FITQ2", "AX-Muse-", "BX-", "AX-", "VX-"),
+                "Hopper": ("FITQ2", "AX-Muse-", "BX-", "AX-", "VX-"),
+                "Blackwell": ("BX-", "FITQ2", "AX-Muse-", "AX-", "VX-"),
+            }.get(arch, ("FITQ2", "VX-", "AX-"))
 
             def _score(r: Dict[str, Any]) -> Tuple[int, int, str]:
                 nm = r["name"]
                 p_idx = len(pref_order)
                 for idx, pf in enumerate(pref_order):
-                    if nm.startswith(pf) or (pf == "FITQ" and "FITQ" in nm and not nm.startswith("AX-")):
+                    if (
+                        nm.startswith(pf)
+                        or (pf == "FITQ2" and "FITQ2" in nm)
+                        or (pf == "FITQ" and "FITQ" in nm and "FITQ2" not in nm and not nm.startswith("AX-"))
+                    ):
                         p_idx = idx
                         break
-                # Prefer flagship bpw (~4.x) when multiple exist
-                bpw_pref = 0 if any(x in nm for x in ("4.5bpw", "4.1bpw", "Win16G", "NVFP4")) else 1
+                # Prefer flagship bpw (~4.x) or 16G-32k when multiple exist
+                bpw_pref = 0 if any(x in nm for x in ("16G-32k", "4.5bpw", "4.1bpw", "Win16G", "NVFP4")) else 1
                 return (p_idx, bpw_pref, nm.lower())
 
             cands.sort(key=_score)
@@ -2081,7 +2217,10 @@ def render_fork_readme_block(catalog: Dict[str, Any], engine_name: str, lang: st
             g_live = sum(1 for r in grp_repos if r["status"] == "live")
             g_inf = len(grp_repos) - g_live
             is_native = arch in NATIVE_ARCHS_BY_EXEC_FAMILY[g["exec_family"]]
-            tier_lbl = t["tier_native"] if is_native else t["tier_portable"]
+            if engine_name == "BlackwellXceed" and g["exec_family"] in BLACKWELL_SM12X_ONLY_EXEC_FAMILIES:
+                tier_lbl = t["tier_native_sm12x"]
+            else:
+                tier_lbl = t["tier_native"] if is_native else t["tier_portable"]
             fam_link = f"[**{g['title'][lang]}**]({local_doc}#{g['anchor']})"
             cell = _format_moe_fork_group_cell(engine_name, g["key"], grp_repos, lang)
             lines.append(
@@ -2219,7 +2358,7 @@ def sync_github(
             changed += 1
         written += 1
 
-    # 3. If fanout_root is specified, sync docs/MODELS*.md into 5 MoE forks + update all 40 fork READMEs
+    # 3. If fanout_root is specified, sync docs/MODELS*.md into 6 MoE forks + update all 48 fork READMEs
     if fanout_root is not None:
         for fork_name in ALL_FORKS:
             fork_dir = fanout_root / fork_name
@@ -2321,6 +2460,11 @@ def verify_github(
                 if r["url"] in txt:
                     errors.append(f"{label}/docs/{MODELS_DOC_BY_LANG[lang]}: clickable 404 URL found for in-flight {r['repo_id']}")
             row_counts[lang] = sum(1 for ln in txt.splitlines() if ln.startswith("| "))
+            if live_repos and " GiB`" not in txt:
+                errors.append(
+                    f"{label}/docs/{MODELS_DOC_BY_LANG[lang]}: 0 live checkpoint sizes populated "
+                    f"(re-run with --with-sizes or a catalog JSON containing total_gib)"
+                )
             for b in _check_relative_links(dp, repo_root):
                 errors.append(f"{label}: broken link {b}")
         if len(set(row_counts.values())) > 1:
@@ -2370,7 +2514,7 @@ def verify_github(
             if f"(docs/{mdoc})" not in txt:
                 errors.append(f"CUDAXceed/{README_BY_LANG[lang]}: missing Documentation Map link to docs/{mdoc}")
 
-    # Verify all 10 forks
+    # Verify all 12 forks
     if fanout_root is not None:
         for fork_name in ALL_FORKS:
             fdir = fanout_root / fork_name
@@ -2408,7 +2552,7 @@ def render_ecosystem_block(entry: Dict[str, Any]) -> str:
     dense_forks = [e for e in non_hub if e.endswith("-Dense")]
     full_forks = [e for e in non_hub if not e.endswith("-Dense")]
 
-    if scope == "dense" and len(dense_forks) == 5 and len(full_forks) == 5:
+    if scope == "dense" and len(dense_forks) == len(DENSE_FORKS) and len(full_forks) == len(MOE_FORKS):
         for e in dense_forks:
             m = ENGINE_META[e]
             t = et[e]
@@ -2422,7 +2566,7 @@ def render_ecosystem_block(entry: Dict[str, Any]) -> str:
         rows.append(
             f"| **Full MoE + Dense Forks** *(통합 포크 · 全量分支 · フルフォーク)* "
             f"| {full_links} "
-            f"| All 5 architectures (`sm_70..sm_121a`, full `vx` suite) "
+            f"| All 6 architectures (`sm_70..sm_121a`, full `vx` suite) "
             f"| {TIER_BADGES['compatible_native']} |"
         )
     else:
@@ -2438,6 +2582,10 @@ def render_ecosystem_block(entry: Dict[str, Any]) -> str:
             extra = ""
             if "NVFP4" in qfmt and e in ("AdaXceed-Dense", "AdaXceed") and not t.startswith("primary"):
                 extra = "; `NVFP4 -> FP8` QMMA bridge"
+            elif "NVFP4" in qfmt and e in ("HopperXceed-Dense", "HopperXceed"):
+                extra = "; `W4A8-FP8` WGMMA native"
+            elif "MXFP4" in qfmt and e.startswith("Hopper"):
+                extra = "; `W4A8-FP8` WGMMA native"
             elif "MXFP4" in qfmt and not e.startswith("Blackwell"):
                 extra = "; Q8-act / portable CUDA"
             rows.append(
@@ -2487,8 +2635,12 @@ def inject_ecosystem_block(readme_text: str, entry: Dict[str, Any], ensure_banne
     block = render_ecosystem_block(entry)
     fm, body = _split_frontmatter(readme_text)
 
-    if ensure_banner and HUB_BANNER_MARKER not in body:
-        body = f"\n{HUB_BANNER_BLOCK}\n\n" + body.lstrip("\r\n")
+    if ensure_banner:
+        banner_re = re.compile(re.escape(HUB_BANNER_MARKER) + r"\r?\n>[^\r\n]*")
+        if banner_re.search(body):
+            body = banner_re.sub(lambda _: HUB_BANNER_BLOCK, body, count=1)
+        elif HUB_BANNER_MARKER not in body:
+            body = f"\n{HUB_BANNER_BLOCK}\n\n" + body.lstrip("\r\n")
 
     pattern = re.compile(re.escape(ECO_START) + r".*?" + re.escape(ECO_END), flags=re.S)
     if pattern.search(body):
@@ -2600,9 +2752,9 @@ def sync_single_hf_repo(api: Any, repo_id: str, dry_run: bool = False) -> Dict[s
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Bidirectional Hugging Face <-> CUDAXceed & 10-Fork 4-Language Catalog Sync"
+        description="Bidirectional Hugging Face <-> CUDAXceed & 12-Fork 4-Language Catalog Sync"
     )
-    ap.add_argument("--catalog", default="", help="Path to canonical catalog JSON (e.g. hf_catalog_147.json)")
+    ap.add_argument("--catalog", default="", help="Path to canonical catalog JSON (e.g. hf_catalog_158.json)")
     ap.add_argument("--fetch-live", action="store_true", help="Fetch live repos from Hugging Face API")
     ap.add_argument("--with-sizes", action="store_true", help="Also query per-repo blob sizes when using --fetch-live")
     ap.add_argument("--author", default="karwin7664", help="Hugging Face author/namespace (default: karwin7664)")
@@ -2625,7 +2777,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument(
         "--fanout-root",
         default="",
-        help="Optional path to parent directory containing all 10 fork checkouts",
+        help="Optional path to parent directory containing all 12 fork checkouts",
     )
 
     # Hugging Face actions

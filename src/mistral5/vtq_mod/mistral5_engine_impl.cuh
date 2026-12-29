@@ -35,7 +35,9 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <unistd.h>
 #endif
 
 #include "core/error.h"

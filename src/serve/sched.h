@@ -26,6 +26,7 @@
 
 #include "prefill/prefill.h"
 #include "serve/backend.h"
+#include "serve/lora_cache_key.h"
 #include "serve/prefix_disk_cache.h"
 
 namespace vx::serve {
@@ -199,6 +200,8 @@ class Scheduler {
   LoraScaleStatus unload_lora_adapter(const std::string& name_or_idx, std::string& err);
   bool reproducible() const { return c_.reproducible; }
   uint64_t prefix_compat_hash() const;
+  uint64_t lora_cache_version() const noexcept { return lora_version_atomic_.load(std::memory_order_acquire); }
+  uint64_t lora_state_hash() const noexcept { return lora_state_hash_atomic_.load(std::memory_order_acquire); }
   const Backend& backend() const { return b_; }
 
  private:
@@ -255,6 +258,7 @@ class Scheduler {
   void trim_radix_cache();
   void clear_radix_cache();
   void radix_warm_from_disk();
+  bool sync_lora_epoch(const std::vector<LoraAdapterState>& ads);
   void prune_empty_radix_path(RadixNode* n);
   int radix_checkpoint_count() const;
   // Async lanes
@@ -376,6 +380,9 @@ class Scheduler {
   std::vector<SlotSnap> slots_snap_;
   std::string lora_json_;  // thread-safe cached snapshot of backend lora_json()
   std::vector<LoraAdapterState> lora_adapters_;  // thread-safe typed adapter state snapshot
+  LoraCacheEpoch lora_epoch_;                    // scheduler-thread LoRA prefix cache isolation epoch
+  std::atomic<uint64_t> lora_version_atomic_{0};
+  std::atomic<uint64_t> lora_state_hash_atomic_{0};
   std::atomic<int> inflight_{0};
   std::atomic<int> active_count_{0};
   std::atomic<int> queued_count_{0};

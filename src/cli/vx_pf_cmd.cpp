@@ -31,6 +31,7 @@
 #include <cuda_runtime.h>
 #include "ds41/ds41_config.h"
 #include "ds41/ds41_engine.h"
+#include "ds41/ds41_fitq2_engine.h"
 #include "ds41/vxds_format.h"
 #endif
 #include "gemma4/gemma4_engine.h"
@@ -39,6 +40,7 @@
 #endif
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
+#include "gpu/qwen4_fitq2_engine.h"
 #include "kern/registry.h"
 #include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
@@ -393,6 +395,7 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty()) fail("usage: vx-prefill pf-kcheck <model.gguf> [--rows N] [--timing]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
+  if (mf.is_fitq2() && mb.hp.arch_kind == model::ArchKind::Qwen4Exp) return qwen4_fitq2::run_cli_kcheck(mf, mb, o);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
   if (mb.hp.is_gemma4()) return gemma4::run_cli_kcheck(mf, mb, o);
 #if defined(CX_ENABLE_HY4)
@@ -475,6 +478,9 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
                                            /*discover_vision=*/false};
     if (!ds41::resolve_deepseek_v41_paths(platform::utf8_path(pos[0]), &rp, &rerr, pf_opts)) {
       fail("deepseek_v41: {}", rerr.empty() ? ("failed to resolve checkpoint paths for '" + pos[0] + "'") : rerr);
+    }
+    if (rp.format == ds41::SourceFormat::Fitq2) {
+      return ds41::run_ds41_fitq2_prefill(rp, o);
     }
     if (rp.core_paths.empty()) fail("deepseek_v41: no core shards found for '{}'", pos[0]);
     const int req_ctx = has(o, "max-context")
@@ -722,6 +728,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   if (mb.hp.is_hy4()) return hy4::run_cli_prefill(mf, mb, o);
 #endif
   if (!has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
+  if (mf.is_fitq2() && mb.hp.arch_kind == model::ArchKind::Qwen4Exp) return qwen4_fitq2::run_cli_prefill(mf, mb, o);
   if (mb.hp.is_mistral5()) return mistral5::run_cli_prefill(mf, mb, o);
   if (mb.hp.is_gemma4()) return gemma4::run_cli_prefill(mf, mb, o);
   struct P {

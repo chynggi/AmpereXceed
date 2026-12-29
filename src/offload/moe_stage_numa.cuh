@@ -182,48 +182,7 @@ double st_p0_mhz() {
 }
 #if defined(__linux__)
 bool st_should_use_madv_hugepage(size_t bytes) {
-  const char* env = std::getenv("VX_THP");
-  if (env && *env) {
-    if (*env == '0') return false;
-    if (*env == '1') return true;
-  }
-  {
-    std::ifstream thp("/sys/kernel/mm/transparent_hugepage/enabled");
-    std::string line;
-    if (std::getline(thp, line)) {
-      if (line.find("[always]") != std::string::npos || line.find("[never]") != std::string::npos) return false;
-    }
-  }
-  bool sync_defrag = false;
-  {
-    std::ifstream df("/sys/kernel/mm/transparent_hugepage/defrag");
-    std::string line;
-    if (std::getline(df, line)) {
-      sync_defrag = (line.find("[madvise]") != std::string::npos || line.find("[always]") != std::string::npos);
-    }
-  }
-  if (sync_defrag && bytes > (256ull << 20)) return false;
-  {
-    std::ifstream bi("/proc/buddyinfo");
-    std::string line;
-    uint64_t free_huge_bytes = 0;
-    bool parsed_any = false;
-    while (std::getline(bi, line)) {
-      const size_t pos = line.find("zone");
-      if (pos == std::string::npos) continue;
-      std::istringstream ss(line.substr(pos + 4));
-      std::string zone_name;
-      if (!(ss >> zone_name)) continue;
-      uint64_t count = 0;
-      for (int order = 0; ss >> count; ++order) {
-        parsed_any = true;
-        if (order >= 9) free_huge_bytes += count * (4096ull << order);
-      }
-    }
-    const uint64_t need = sync_defrag ? static_cast<uint64_t>(bytes) : (static_cast<uint64_t>(bytes) / 2ull);
-    if (parsed_any && free_huge_bytes < need) return false;
-  }
-  return true;
+  return vx::tier::should_use_madv_hugepage_linux(static_cast<uint64_t>(bytes));
 }
 #endif
 void* st_pool_alloc(size_t bytes) {
@@ -231,9 +190,7 @@ void* st_pool_alloc(size_t bytes) {
   void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p == MAP_FAILED) fail("s3: mmap of {} bytes failed", bytes);
   if (st_should_use_madv_hugepage(bytes)) {
-    madvise(p, bytes, MADV_HUGEPAGE);  // Back pinned pool with 2 MB THP only when buddyinfo avoids sync compaction stalls
-  } else {
-    madvise(p, bytes, MADV_NOHUGEPAGE);
+    madvise(p, bytes, MADV_HUGEPAGE);  // Back pinned pool with 2 MB THP when buddyinfo/defrag permits (never MADV_NOHUGEPAGE)
   }
   return p;
 #else
@@ -720,6 +677,7 @@ struct MoeStage::Impl {
   }
 
   ~Impl() {
+    if (cfg.peer_cache) cfg.peer_cache->clear_rank(cfg.peer_rank);
     pre_stop();
     if (lane) lane->stop();
     if (!cfg.auto_pop_cache_path.empty() && dec_acc.windows >= 16) save_ewma_popularity_atomic();
@@ -1285,19 +1243,22 @@ struct MoeStage::Impl {
         }
       } sg;
       VX_CK(cudaStreamCreateWithFlags(&sg.s, cudaStreamNonBlocking));
+      MemcpyBatch grow_batch;
+      grow_batch.reserve(landed.size() * 3);
       for (const Landing& d : landed) {
         const size_t i = static_cast<size_t>(d.layer) * E + d.expert;
         uint8_t* dst = reinterpret_cast<uint8_t*>(mk->ptr(d.layer, d.expert));
         const uint8_t* src = hex[i].blob;
         if (src) {
-          VX_CK(cudaMemcpyAsync(dst, src, static_cast<size_t>(L[d.layer].blob), cudaMemcpyHostToDevice, sg.s));
+          grow_batch.add(dst, src, static_cast<size_t>(L[d.layer].blob));
         } else if (hex[i].gate_slab && hex[i].up_slab && hex[i].down_slab) {
           const auto& lw = L[d.layer];
-          VX_CK(cudaMemcpyAsync(dst, hex[i].gate_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
-          VX_CK(cudaMemcpyAsync(dst + lw.slab_gu, hex[i].up_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
-          VX_CK(cudaMemcpyAsync(dst + 2 * lw.slab_gu, hex[i].down_slab, static_cast<size_t>(lw.slab_down), cudaMemcpyHostToDevice, sg.s));
+          grow_batch.add(dst, hex[i].gate_slab, static_cast<size_t>(lw.slab_gu));
+          grow_batch.add(dst + lw.slab_gu, hex[i].up_slab, static_cast<size_t>(lw.slab_gu));
+          grow_batch.add(dst + 2 * lw.slab_gu, hex[i].down_slab, static_cast<size_t>(lw.slab_down));
         }
       }
+      VX_CK(grow_batch.submit(BatchDirection::HostToDevice, sg.s, device));
       VX_CK(cudaStreamSynchronize(sg.s));
       VX_CK(cudaStreamDestroy(sg.s));
       sg.s = nullptr;

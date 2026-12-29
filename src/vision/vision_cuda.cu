@@ -685,19 +685,29 @@ bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out
 
   DevBuf d_x, d_aux, d_wide_f32, d_in_f16, d_w_f16, d_w_q, d_w_s, d_b_f32, d_ln_w, d_ln_b, d_cos, d_sin;
   const size_t x_aux_elems = std::max(N * H, NM * OD);
-  if (!d_x.alloc(x_aux_elems * sizeof(float)) ||
-      !d_aux.alloc(x_aux_elems * sizeof(float)) ||
-      !d_wide_f32.alloc(max_wide_f32 * sizeof(float)) ||
-      !d_in_f16.alloc(max_in_f16 * sizeof(__half)) ||
-      !d_w_f16.alloc(max_w_f16 * sizeof(__half)) ||
-      !d_w_q.alloc(max_w_q_bytes) ||
-      !d_w_s.alloc(max_w_s_elems * sizeof(float)) ||
-      !d_b_f32.alloc(max_b_f32 * sizeof(float)) ||
-      !d_ln_w.alloc(H * sizeof(float)) ||
-      !d_ln_b.alloc(H * sizeof(float)) ||
-      !d_cos.alloc(N * rope_w * sizeof(float)) ||
-      !d_sin.alloc(N * rope_w * sizeof(float))) {
-    return fail_msg("insufficient free VRAM for vision scratch workspace");
+  const struct { DevBuf& buf; const char* name; size_t bytes; } scratch[] = {
+      {d_x, "d_x", x_aux_elems * sizeof(float)},
+      {d_aux, "d_aux", x_aux_elems * sizeof(float)},
+      {d_wide_f32, "d_wide_f32", max_wide_f32 * sizeof(float)},
+      {d_in_f16, "d_in_f16", max_in_f16 * sizeof(__half)},
+      {d_w_f16, "d_w_f16", max_w_f16 * sizeof(__half)},
+      {d_w_q, "d_w_q", max_w_q_bytes},
+      {d_w_s, "d_w_s", max_w_s_elems * sizeof(float)},
+      {d_b_f32, "d_b_f32", max_b_f32 * sizeof(float)},
+      {d_ln_w, "d_ln_w", H * sizeof(float)},
+      {d_ln_b, "d_ln_b", H * sizeof(float)},
+      {d_cos, "d_cos", N * rope_w * sizeof(float)},
+      {d_sin, "d_sin", N * rope_w * sizeof(float)},
+  };
+  size_t scratch_total = 0;
+  for (const auto& a : scratch) scratch_total += a.bytes;
+  for (const auto& a : scratch) {
+    if (a.buf.alloc(a.bytes)) continue;
+    size_t free_b = 0, total_b = 0;
+    const bool have_free = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+    return fail_msg("insufficient free VRAM for vision scratch workspace (buffer " + std::string(a.name) + " needs " +
+                    std::to_string(a.bytes) + " bytes of " + std::to_string(scratch_total) + " total, cudaMemGetInfo free " +
+                    (have_free ? std::to_string(free_b) + " bytes" : std::string("unknown")) + ")");
   }
 
   auto h2d = [&](void* dst, const void* src, size_t bytes) -> bool {

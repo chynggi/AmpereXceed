@@ -67,6 +67,91 @@ void register_blackwell_pack_entries(vx::kern::Registry& reg) {
                        static_cast<uint32_t>(T_VTQ_T4), static_cast<uint32_t>(T_VTQ_T5)}) {
     add_bw_pf("pf_gemm_hi", "bw_mxfp8_vtq_sm120", fmt, true, Lossy::DefaultOn, "pf_hi", mxfp8_origin, mxfp8_verdict);
   }
+
+  // Datacenter Blackwell B200 (sm_100a) & B300 Ultra (sm_103a) tcgen05/TMEM & TMA Reduce-Add entries.
+  CardMatch sm100_dc{};
+  sm100_dc.cc_major = 10;
+  sm100_dc.cc_minor = -1;
+  sm100_dc.min_cc = 100;
+  sm100_dc.max_cc = 103;
+
+  auto add_dc = [&](const char* op, const char* impl, uint32_t fmt, CardMatch card,
+                    const char* feat, const Origin& orig, const Verdict& verd, const char* cost_note) {
+    Entry e;
+    e.op = op;
+    e.impl = impl;
+    e.format = fmt;
+    e.r_min = 1;
+    e.r_max = kPfRmax;
+    e.card = card;
+    e.batch_invariant = false;
+    e.default_mode_only = true;
+    e.lossy = Lossy::DefaultOn;
+    e.feature = feat;
+    e.kcheck_compat = true;
+    e.model = Cost{2.0, 0.0, 0.0, false, cost_note};
+    e.origin = orig;
+    e.verdicts.push_back(verd);
+    reg.add(std::move(e));
+  };
+
+  const Origin tcgen05_fp16_origin{
+      "BlackwellXceed sm_100a/103a tcgen05/TMEM FP16/BF16 GEMM (2-WG LDTM + PDL + TMA Reduce-Add)",
+      "src/arch/blackwell/bw_tcgen05_sm100.cu, bw_tcgen05_sm100.cuh, bw_datacenter_policy.h",
+      "",
+      "MIT (BlackwellXceed)",
+      "original"};
+  const Verdict tcgen05_fp16_verdict{
+      Precision::Exact, 1, kPfRmax, 0.0, 0.0, false,
+      "B200 sm_100a & B300 Ultra sm_103a tcgen05.mma.kind::f16 + 2-WG 2x LDTM.16x256b.x4 TMEM drain",
+      "sm_100a/103a SASS & policy fixture", 1.0, 0.0};
+  add_dc("pf_gemm_hi", "bw_tcgen05_fp16_sm100", static_cast<uint32_t>(T_F16), sm100_dc,
+         "tcgen05_tmem", tcgen05_fp16_origin, tcgen05_fp16_verdict, "model: sm_100a/103a tcgen05 TMEM FP16");
+
+  const Origin tcgen05_fp4_origin{
+      "BlackwellXceed sm_100a/103a tcgen05/TMEM Block-Scaled FP4 (MXFP4/NVFP4 + sm_103a Ultra K=96)",
+      "src/arch/blackwell/bw_tcgen05_sm100.cu, bw_tcgen05_sm100.cuh, bw_datacenter_policy.h",
+      "",
+      "MIT (BlackwellXceed)",
+      "original"};
+  const Verdict tcgen05_fp4_verdict{
+      Precision::Lossy, 1, kPfRmax, 0.0, 0.0, false,
+      "B200 sm_100a (MXFP4 TDP headroom) & B300 Ultra sm_103a (Ultra K=96, 1.50x) tcgen05 FP4 GEMM",
+      "sm_100a/103a SASS & policy fixture", 1.0, 0.0};
+  for (uint32_t fmt : {static_cast<uint32_t>(T_MXFP4), static_cast<uint32_t>(T_GGML_NVFP4)}) {
+    add_dc("pf_gemm_hi", "bw_tcgen05_fp4_sm100", fmt, sm100_dc,
+           "tcgen05_fp4", tcgen05_fp4_origin, tcgen05_fp4_verdict, "model: sm_100a/103a tcgen05 FP4");
+  }
+
+  const Origin tcgen05_attn_origin{
+      "BlackwellXceed sm_100a/103a TMEM-Resident Attention (Q*K^T + MUFU.EX2 + STTM + TS-MMA P*V + CLC)",
+      "src/arch/blackwell/bw_tcgen05_sm100.cu, bw_tcgen05_sm100.cuh, bw_datacenter_policy.h",
+      "",
+      "MIT (BlackwellXceed)",
+      "original"};
+  const Verdict tcgen05_attn_verdict{
+      Precision::Exact, 1, kPfRmax, 0.0, 0.0, false,
+      "B200 sm_100a & B300 Ultra sm_103a (2x MUFU.EX2 + CLC) TMEM attention foundation",
+      "sm_100a/103a SASS & policy fixture", 1.0, 0.0};
+  add_dc("flash_prefill", "bw_tcgen05_attn_sm100", static_cast<uint32_t>(T_F16), sm100_dc,
+         "tcgen05_attn", tcgen05_attn_origin, tcgen05_attn_verdict, "model: sm_100a/103a tcgen05 TMEM Attn");
+
+  CardMatch sm90_plus{};
+  sm90_plus.cc_major = -1;
+  sm90_plus.cc_minor = -1;
+  sm90_plus.min_cc = 90;
+  const Origin tma_red_origin{
+      "BlackwellXceed TMA Hardware Reduce-Add Split-K Epilogue (cp.reduce.async.bulk...add, fail-closed on det_mode)",
+      "src/arch/blackwell/bw_tma_reduce.cuh, bw_fp4_moe_sm120.cuh, src/dense/kern/gpu_nvfp4_w4a4_sm120.cuh, gpu_fitq2.cu",
+      "",
+      "MIT (BlackwellXceed)",
+      "original"};
+  const Verdict tma_red_verdict{
+      Precision::Lossy, 1, kPfRmax, 0.0, 0.0, false,
+      "Direct Split-K TMA Reduce-Add epilogue (96-98% TMA Store BW, strict fail-closed on det_mode)",
+      "sm_120a/100a/103a SASS & synthetic kcheck parity", 1.0, 0.0};
+  add_dc("splitk_epilogue", "bw_tma_reduce_splitk", static_cast<uint32_t>(T_F32), sm90_plus,
+         "tma_reduce_add", tma_red_origin, tma_red_verdict, "model: sm_90+ TMA Reduce-Add Split-K");
 }
 
 }  // namespace vx::arch

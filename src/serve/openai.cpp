@@ -296,13 +296,16 @@ class Router {
   Router(bool reasoning, bool allow_think_open, bool tools, std::vector<std::string> stops, json tool_defs,
          bool mistral_dialect = false, bool strict_tools = false, int32_t require_tool_token_id = -1,
          int32_t require_think_end_token_id = -1, bool gemma4_dialect = false, bool parallel_tools = true,
-         bool hy4_dialect = false)
-      : state_(reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content)),
+         bool hy4_dialect = false, bool muse_dialect = false)
+      : state_(muse_dialect
+                   ? (reasoning ? State::MuseSelf : (allow_think_open ? State::MuseHeader : State::Content))
+                   : (reasoning ? State::Reasoning : (allow_think_open ? State::ThinkProbe : State::Content))),
         tools_(tools),
         parallel_tools_(parallel_tools),
         mistral_dialect_(mistral_dialect),
         gemma4_dialect_(gemma4_dialect),
         hy4_dialect_(hy4_dialect),
+        muse_dialect_(muse_dialect),
         strip_think_leading_nl_(reasoning && (gemma4_dialect || hy4_dialect)),
         strict_tools_(strict_tools),
         require_tool_token_id_(require_tool_token_id),
@@ -312,6 +315,8 @@ class Router {
 
   int32_t require_tool_token_id() const { return require_tool_token_id_; }
   int32_t require_think_end_token_id() const { return require_think_end_token_id_; }
+  bool is_muse_dialect() const { return muse_dialect_; }
+  bool in_reasoning() const { return state_ == State::Reasoning || state_ == State::MuseSelf; }
 
   // Invoked when the exact reasoning-end control token (</think> or [/THINK]) arrives under a lazy strict tool grammar.
   bool feed_think_end_trigger() {
@@ -412,6 +417,17 @@ class Router {
       case State::Tool:
         flush_tool();
         break;
+      case State::MuseHeader:
+        if (!muse_saw_tag_ && !rb_.empty()) emit(Part::Content, rb_);
+        break;
+      case State::MuseSelf:
+        emit_muse(Part::Reasoning, rb_);
+        break;
+      case State::MuseUser:
+        emit_muse(Part::Content, rb_);
+        break;
+      case State::MuseDiscard:
+        break;
       default:
         emit(Part::Content, rb_);
         break;
@@ -422,7 +438,41 @@ class Router {
   int tool_calls() const { return n_tools_; }
 
  private:
-  enum class State : uint8_t { ThinkProbe, Reasoning, ContentStart, Content, Tool };
+  enum class State : uint8_t {
+    ThinkProbe,
+    Reasoning,
+    ContentStart,
+    Content,
+    Tool,
+    MuseHeader,
+    MuseSelf,
+    MuseUser,
+    MuseDiscard,
+  };
+
+  void emit_muse(Part p, std::string_view s) {
+    if (s.empty()) return;
+    if (p == Part::Reasoning) {
+      if (!muse_reasoning_seg_started_ && muse_has_emitted_reasoning_) {
+        emit(Part::Reasoning, "\n\n");
+      }
+      emit(Part::Reasoning, std::string(s));
+      muse_has_emitted_reasoning_ = true;
+      muse_reasoning_seg_started_ = true;
+    } else {
+      if (!muse_content_seg_started_ && muse_has_emitted_content_) {
+        emit(Part::Content, "\n");
+      }
+      emit(Part::Content, std::string(s));
+      muse_has_emitted_content_ = true;
+      muse_content_seg_started_ = true;
+    }
+  }
+
+  static bool muse_prefix_match(std::string_view sv, std::string_view lit) {
+    return (sv.size() < lit.size()) ? (lit.compare(0, sv.size(), sv) == 0)
+                                    : (sv.compare(0, lit.size(), lit) == 0);
+  }
   enum class ToolPhase : uint8_t {
     Header,
     ParamWait,
@@ -1842,6 +1892,96 @@ class Router {
           }
           return;
         }
+        case State::MuseHeader: {
+          static constexpr std::string_view kMsg = "<|message|>";
+          static constexpr std::string_view kEom = "<|eom|>";
+          const size_t p_msg = rb_.find(kMsg);
+          const size_t p_eom = rb_.find(kEom);
+          if (p_eom != std::string::npos && (p_msg == std::string::npos || p_eom < p_msg)) {
+            rb_.erase(0, p_eom + kEom.size());
+            muse_saw_tag_ = true;
+            continue;
+          }
+          if (p_msg != std::string::npos) {
+            const std::string hdr = rb_.substr(0, p_msg);
+            rb_.erase(0, p_msg + kMsg.size());
+            muse_saw_tag_ = true;
+            std::string_view recipient;
+            const size_t to_pos = hdr.find("to=");
+            if (to_pos != std::string::npos) {
+              std::string_view rest(hdr.data() + to_pos + 3, hdr.size() - (to_pos + 3));
+              while (!rest.empty() && is_xml_ws(rest.front())) rest.remove_prefix(1);
+              size_t sp = 0;
+              while (sp < rest.size() && !is_xml_ws(rest[sp])) ++sp;
+              recipient = rest.substr(0, sp);
+            }
+            muse_reasoning_seg_started_ = false;
+            muse_content_seg_started_ = false;
+            if (recipient == "self" || recipient == "thought" || recipient == "thinking") {
+              state_ = State::MuseSelf;
+            } else if (recipient.empty() || recipient == "user" || recipient == "commentary") {
+              state_ = State::MuseUser;
+            } else {
+              state_ = tools_ ? State::MuseUser : State::MuseDiscard;
+            }
+            continue;
+          }
+          if (!muse_saw_tag_) {
+            size_t k = 0;
+            while (k < rb_.size() && is_xml_ws(rb_[k])) ++k;
+            if (k < rb_.size()) {
+              const std::string_view sv(rb_.data() + k, rb_.size() - k);
+              const bool maybe_hdr = muse_prefix_match(sv, "to=") || muse_prefix_match(sv, "<|start|>") ||
+                                     muse_prefix_match(sv, "assistant") || muse_prefix_match(sv, "<|eom|>") ||
+                                     muse_prefix_match(sv, "<|message|>");
+              if (!maybe_hdr || rb_.size() > 160) {
+                state_ = State::Content;
+                continue;
+              }
+            }
+          } else if (rb_.size() > 256) {
+            state_ = State::MuseUser;
+            continue;
+          }
+          return;
+        }
+        case State::MuseSelf:
+        case State::MuseUser:
+        case State::MuseDiscard: {
+          static constexpr std::string_view kEom = "<|eom|>";
+          static constexpr std::string_view kStart = "<|start|>";
+          static constexpr std::string_view kEot = "<|eot|>";
+          const size_t p_eom = rb_.find(kEom);
+          const size_t p_start = rb_.find(kStart);
+          const size_t p_eot = rb_.find(kEot);
+          size_t hit = std::string::npos;
+          size_t hit_len = 0;
+          if (p_eom != std::string::npos && p_eom < hit) { hit = p_eom; hit_len = kEom.size(); }
+          if (p_start != std::string::npos && p_start < hit) { hit = p_start; hit_len = kStart.size(); }
+          if (p_eot != std::string::npos && p_eot < hit) { hit = p_eot; hit_len = kEot.size(); }
+          if (hit != std::string::npos) {
+            if (state_ == State::MuseSelf) {
+              emit_muse(Part::Reasoning, std::string_view(rb_.data(), hit));
+            } else if (state_ == State::MuseUser) {
+              emit_muse(Part::Content, std::string_view(rb_.data(), hit));
+            }
+            rb_.erase(0, hit + hit_len);
+            muse_saw_tag_ = true;
+            state_ = State::MuseHeader;
+            continue;
+          }
+          const size_t hold = std::max({held_prefix(rb_, kEom), held_prefix(rb_, kStart), held_prefix(rb_, kEot)});
+          const size_t safe = rb_.size() - hold;
+          if (safe > 0) {
+            if (state_ == State::MuseSelf) {
+              emit_muse(Part::Reasoning, std::string_view(rb_.data(), safe));
+            } else if (state_ == State::MuseUser) {
+              emit_muse(Part::Content, std::string_view(rb_.data(), safe));
+            }
+            rb_.erase(0, safe);
+          }
+          return;
+        }
       }
     }
   }
@@ -1853,6 +1993,12 @@ class Router {
   bool mistral_dialect_ = false;
   bool gemma4_dialect_ = false;
   bool hy4_dialect_ = false;
+  bool muse_dialect_ = false;
+  bool muse_saw_tag_ = false;
+  bool muse_has_emitted_reasoning_ = false;
+  bool muse_has_emitted_content_ = false;
+  bool muse_reasoning_seg_started_ = false;
+  bool muse_content_seg_started_ = false;
   bool strip_think_leading_nl_ = false;
   bool strict_tools_ = false;
   int32_t require_tool_token_id_ = -1;
@@ -1940,6 +2086,7 @@ struct ApiSink final : Sink {
   // accumulated (non-streaming) and final state
   std::string content, reasoning;
   std::vector<ToolCall> calls;
+  int muse_reasoning_tokens = 0;
   std::mutex mu;
   std::condition_variable cv;
   bool done = false;
@@ -2138,8 +2285,10 @@ struct ApiSink final : Sink {
         if (!pre.empty() && !router.feed(pre)) { trim_stop_logprobs(); return false; }
         if (!router.feed_tool_trigger()) { trim_stop_logprobs(); return false; }
       } else {
+        const bool was_muse_r = router.is_muse_dialect() && router.in_reasoning();
         const std::string chunk = dec.push(t[i]);
         if (!chunk.empty() && !router.feed(chunk)) { trim_stop_logprobs(); return false; }
+        if (was_muse_r && router.in_reasoning()) ++muse_reasoning_tokens;
       }
     }
     return !router.stopped();
@@ -2185,17 +2334,20 @@ struct ApiSink final : Sink {
     std::lock_guard lk(mu);
     fin = f;
     usage = u;
+    if (usage.reasoning == 0 && muse_reasoning_tokens > 0) {
+      usage.reasoning = muse_reasoning_tokens;
+    }
     error = err;
     if (stream) {
       if (multi) {
         std::lock_guard mlk(multi->mu);
         if (count_prompt_in_usage) {
-          multi->sum_prompt += u.prompt;
-          multi->sum_reused += u.reused;
+          multi->sum_prompt += usage.prompt;
+          multi->sum_reused += usage.reused;
         }
-        multi->sum_completion += u.completion;
-        multi->sum_reasoning += u.reasoning;
-        multi->sum_windows += u.windows;
+        multi->sum_completion += usage.completion;
+        multi->sum_reasoning += usage.reasoning;
+        multi->sum_windows += usage.windows;
         multi->max_total_ms = std::max(multi->max_total_ms, u.total_ms);
         multi->max_queue_ms = std::max(multi->max_queue_ms, u.queue_ms);
         if (u.ttft_ms > 0.0 && (!multi->have_ttft || u.ttft_ms < multi->min_ttft_ms)) {
@@ -2654,6 +2806,7 @@ struct Api::Impl {
   bool mistral_dialect = false;
   bool gemma4_dialect = false;
   bool hy4_dialect = false;
+  bool muse_dialect = false;
   std::shared_ptr<const std::vector<uint8_t>> ws_tokens;
   mutable std::mutex resp_store_mu;
   std::shared_ptr<ResponseStore> resp_store;
@@ -2711,6 +2864,11 @@ struct Api::Impl {
     mistral_dialect = (m_think_s >= 0 || m_tool >= 0) && q_think_s < 0 && q_tool < 0;
     gemma4_dialect = !mistral_dialect && (g_think_e >= 0 || g_tool >= 0) && q_think_s < 0 && q_tool < 0;
     hy4_dialect = !mistral_dialect && !gemma4_dialect && (h_think_s >= 0 || h_think_e >= 0 || h_tool >= 0) && q_think_s < 0;
+    const int32_t mu_start = find_active("<|start|>");
+    const int32_t mu_msg = find_active("<|message|>");
+    const int32_t mu_eom = find_active("<|eom|>");
+    muse_dialect = !mistral_dialect && !gemma4_dialect && !hy4_dialect &&
+                   mu_start >= 0 && mu_msg >= 0 && mu_eom >= 0 && q_think_s < 0;
     think_start = (q_think_s >= 0) ? q_think_s : (m_think_s >= 0 ? m_think_s : (g_think_s >= 0 ? g_think_s : h_think_s));
     think_header = gemma4_dialect ? find_active("thought") : -1;
     think_end = (q_think_e >= 0) ? q_think_e : (m_think_e >= 0 ? m_think_e : (g_think_e >= 0 ? g_think_e : h_think_e));
@@ -3866,6 +4024,49 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       }
     }
 
+    // Mistral loses track of whose turn it is when [INST] is about 500k tokens back: the first token becomes a near
+    // tie, and answers come back empty or repeat the question. Cut such a message once, at a paragraph shortly before its
+    // end, so a fresh [INST] stands near the question, and repeat its start there. Off by
+    // default because it adds text to the prompt; VX_M5_SPLIT_USER_CHARS sets the size in bytes from which it happens.
+    if (mistral_dialect) {
+      static const size_t split_min = [] {
+        const char* e = std::getenv("VX_M5_SPLIT_USER_CHARS");
+        return (e && *e) ? static_cast<size_t>(std::max(0LL, std::atoll(e))) : size_t{0};
+      }();
+      constexpr size_t kTail = 4000, kSearch = 40000;  // keep the last ~4,000 characters together, look back at most 40,000
+      json cut = json::array();
+      for (auto& m : msgs) {
+        const bool longu = split_min > kTail + kSearch && m["role"].is_string() && m["role"].get_ref<const std::string&>() == "user" &&
+                           m["content"].is_string() && m["content"].get_ref<const std::string&>().size() > split_min;
+        if (longu) {
+          const std::string& txt = m["content"].get_ref<const std::string&>();
+          const size_t lim = txt.size() - kTail;
+          size_t p = txt.rfind("\n\n", lim);
+          size_t at = (p == std::string::npos || lim - p > kSearch) ? std::string::npos : p + 2;
+          if (at == std::string::npos && (p = txt.rfind('\n', lim)) != std::string::npos && lim - p <= kSearch) at = p + 1;
+          if (at != std::string::npos) {
+            json a = m, b = m;
+            a["content"] = txt.substr(0, at);
+            // An instruction at the start of the message is just as far away: show the start (up to ~2,000 characters,
+            // whole paragraphs or lines) again in front of the last part. Nothing is removed from the message.
+            constexpr size_t kHead = 2000;
+            size_t he = txt.rfind("\n\n", kHead);
+            if (he == std::string::npos || he < 20) he = txt.rfind('\n', kHead);
+            if (he == std::string::npos || he < 20) he = txt.rfind(' ', kHead);
+            std::string head = (he == std::string::npos || he < 20) ? std::string() : txt.substr(0, he);
+            b["content"] = head.empty() ? txt.substr(at)
+                                        : "My long message above started with this:\n\"\"\"\n" + head +
+                                              "\n\"\"\"\n\nHere is the last part of it:\n\n" + txt.substr(at);
+            cut.push_back(std::move(a));
+            cut.push_back(std::move(b));
+            continue;
+          }
+        }
+        cut.push_back(m);
+      }
+      msgs = std::move(cut);
+    }
+
     const std::string raw_dump = msgs.dump(-1, ' ', false, json::error_handler_t::replace);
     const std::string tools_dump = tools.is_null() ? std::string() : tools.dump(-1, ' ', false, json::error_handler_t::replace);
     const std::string kw_dump = kw.is_null() ? std::string() : kw.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -3902,6 +4103,7 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     // so earlier turns never cause a false positive.
     size_t tail_pos = std::string::npos;
     for (const std::string_view marker : {"<|im_start|>", "<|start_header_id|>", "[/INST]", "[/TOOL_RESULTS]", "<|turn>model",
+                                          "<|start|>",
                                           "<\xEF\xBD\x9C" "hy_middle:opensource\xEF\xBD\x9C>", "<\xEF\xBD\x9C" "hy_start:opensource\xEF\xBD\x9C>"}) {
       const size_t p = rendered_raw.rfind(marker);
       if (p != std::string::npos && (tail_pos == std::string::npos || p > tail_pos)) tail_pos = p;
@@ -3909,10 +4111,30 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const std::string_view tail = (tail_pos != std::string::npos)
         ? std::string_view(rendered_raw).substr(tail_pos)
         : std::string_view(rendered_raw);
-    const std::string_view open_tag = hy4_dialect ? "<think:opensource>" : (gemma4_dialect ? "<|channel>" : (mistral_dialect ? "[THINK]" : "<think>"));
-    const std::string_view close_tag = hy4_dialect ? "</think:opensource>" : (gemma4_dialect ? "<channel|>" : (mistral_dialect ? "[/THINK]" : "</think>"));
-    const size_t o = tail.rfind(open_tag), cl = tail.rfind(close_tag);
-    reasoning_start = o != std::string_view::npos && (cl == std::string_view::npos || cl < o);
+    if (muse_dialect) {
+      const size_t mpos = tail.rfind("<|message|>");
+      const size_t epos = tail.rfind("<|eom|>");
+      if (mpos != std::string_view::npos && (epos == std::string_view::npos || epos < mpos)) {
+        const std::string_view hdr = tail.substr(0, mpos);
+        const size_t tp = hdr.rfind("to=");
+        std::string_view rec;
+        if (tp != std::string_view::npos) {
+          rec = hdr.substr(tp + 3);
+          while (!rec.empty() && (rec.front() == ' ' || rec.front() == '\t')) rec.remove_prefix(1);
+          size_t sp = 0;
+          while (sp < rec.size() && rec[sp] != ' ' && rec[sp] != '\t' && rec[sp] != '\r' && rec[sp] != '\n') ++sp;
+          rec = rec.substr(0, sp);
+        }
+        reasoning_start = (rec == "self" || rec == "thought" || rec == "thinking");
+      } else {
+        reasoning_start = false;
+      }
+    } else {
+      const std::string_view open_tag = hy4_dialect ? "<think:opensource>" : (gemma4_dialect ? "<|channel>" : (mistral_dialect ? "[THINK]" : "<think>"));
+      const std::string_view close_tag = hy4_dialect ? "</think:opensource>" : (gemma4_dialect ? "<channel|>" : (mistral_dialect ? "[/THINK]" : "</think>"));
+      const size_t o = tail.rfind(open_tag), cl = tail.rfind(close_tag);
+      reasoning_start = o != std::string_view::npos && (cl == std::string_view::npos || cl < o);
+    }
     std::vector<std::pair<size_t, size_t>> literal_spans;
     std::string text = esc.unescape(rendered_raw, literal_spans);
     if (tokens) {
@@ -4372,7 +4594,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
     const std::string cmpl_id = "chatcmpl-" + random_hex(8);
     if (n_choices == 1) {
       Router router(reasoning, allow_think_open, tools_active, std::move(stops), tools, mistral_dialect,
-                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools, hy4_dialect);
+                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools,
+                    hy4_dialect, muse_dialect);
       auto sink = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                             cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs));
       return submit(std::move(g), sink, stream, is_closed);
@@ -4397,7 +4620,8 @@ vxjnum ::= "-"? ("0" | [1-9] [0-9]{0,15}) ("." [0-9]{1,16})? ([eE] [+-]? [0-9]{1
       gk.seed = base_seed + static_cast<uint64_t>(k);
       gk.sampler.seed = gk.seed;
       Router router(reasoning, allow_think_open, tools_active, stops, tools, mistral_dialect,
-                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools, hy4_dialect);
+                    strict_tools_active, require_tool_tok, require_think_end_tok, gemma4_dialect, parallel_tools,
+                    hy4_dialect, muse_dialect);
       auto sk = std::make_shared<ApiSink>(tok, std::move(router), true, stream, usage_chunk,
                                           cmpl_id, c.model_id, want_lp, std::max(0, g.want_top_logprobs),
                                           std::string(), k, ms, nullptr, k == 0);

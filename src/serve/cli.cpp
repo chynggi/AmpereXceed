@@ -187,7 +187,7 @@ const std::set<std::string> kFlags = {
     "show-reasoning", "no-share", "json", "probe", "no-probe", "stream", "verbose", "no-mem", "no-link",
     "ignore-driver", "notice", "raw", "think", "each-item", "list", "all", "enable-swap",
     "allow-remote-images", "no-remote-images", "allow-private-image-urls", "allow-unauthenticated",
-    "no-vision", "no-external-mmproj", "drafter-auto", "help"};
+    "no-vision", "no-external-mmproj", "drafter-auto", "mmproj-auto", "help"};
 
 const std::set<std::string> kBooleanOr01Flags = {
     "verify", "reproducible", "no-prefill", "no-drafter", "allow-hdd", "snapshots-off", "ple-map", "ple-direct",
@@ -454,6 +454,24 @@ Args parse(int argc, char** argv, int from) {
   return a;
 }
 
+void apply_discovered_vision_opts(Args& a, const DiscoveredServeBundle& b, bool no_vision, bool reset_existing) {
+  if (reset_existing) {
+    a.opt.erase("mmproj");
+    a.opt.erase("mmproj-auto");
+    a.opt.erase("no-external-mmproj");
+    if (no_vision) a.opt["no-vision"] = "1";
+  }
+  const auto env_mm = platform::env_utf8("VX_MMPROJ");
+  const bool has_env_mm = (env_mm && !env_mm->empty());
+  if (no_vision || a.has("mmproj") || has_env_mm) return;
+  if (!b.vision_path.empty()) {
+    a.opt["mmproj"] = path_to_utf8(b.vision_path);
+    a.opt["mmproj-auto"] = "1";
+  } else if (b.vision_external_suppressed) {
+    a.opt["no-external-mmproj"] = "1";
+  }
+}
+
 void apply_serve_bundle_discovery(Args& a) {
   const bool no_drafter = a.get("no-drafter", "0") != "0";
   const bool no_vision = a.has("no-vision");
@@ -486,12 +504,7 @@ void apply_serve_bundle_discovery(Args& a) {
   if (!no_drafter && !a.has("dflash2-dir") && !b.dflash_dir.empty()) {
     a.opt["dflash2-dir"] = path_to_utf8(b.dflash_dir);
   }
-  if (!no_vision && !a.has("mmproj") && !b.vision_path.empty()) {
-    a.opt["mmproj"] = path_to_utf8(b.vision_path);
-  }
-  if (!no_vision && !a.has("mmproj") && b.vision_external_suppressed) {
-    a.opt["no-external-mmproj"] = "1";
-  }
+  apply_discovered_vision_opts(a, b, no_vision, /*reset_existing=*/false);
 }
 
 kern::Selection parse_selection(const Args& a) {
@@ -888,7 +901,7 @@ void load_model(const Args& a, ModelCtx& m, bool need_model) {
       std::error_code ec;
       if (a.has("tok-dir")) {
         v = load_vocab_dir(utf8_path(a.get("tok-dir")));
-      } else if (m.dense_meta.is_fitq1_container) {
+      } else if (m.dense_meta.is_fitq1_container || m.dense_meta.is_fitq2_container) {
         if (!m.dense_meta.tokenizer_json_path.empty()) {
           v = load_vocab_dir(m.dense_meta.tokenizer_json_path.parent_path());
         } else if (fs::is_directory(mp, ec)) {
@@ -1205,7 +1218,8 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
           const double nom_link = eff_width > 0 ? (0.81 * lane * static_cast<double>(eff_width)) : 12.4;
           est_link_gbs = (est_link_gbs <= 0.0) ? nom_link : std::min(est_link_gbs, nom_link);
           const double card_hbm = plan::estimate_unprobed_hbm_gbs(
-              g.cc_major, g.cc_minor, v, g.mem_clock_max_mhz, g.integrated);
+              g.cc_major, g.cc_minor, v, g.mem_clock_max_mhz, g.integrated,
+              g.mem_bus_width_bits, g.mem_clock_khz);
           est_hbm_gbs = (est_hbm_gbs <= 0.0) ? card_hbm : std::min(est_hbm_gbs, card_hbm);
           break;
         }
@@ -1833,7 +1847,8 @@ plan::Inputs plan_inputs(const ModelCtx& m, const probe::Result* p, const Args& 
       if (g.error.empty()) {
         in.cards.push_back({g.vram_total, "GPU " + std::to_string(g.index) + " " + g.name, g.integrated});
         est_hbm = std::max(est_hbm, plan::estimate_unprobed_hbm_gbs(
-                                        g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated));
+                                        g.cc_major, g.cc_minor, g.vram_total, g.mem_clock_max_mhz, g.integrated,
+                                        g.mem_bus_width_bits, g.mem_clock_khz));
       }
     }
     if (m.mb) {
@@ -1930,7 +1945,9 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
 
   Args a_serve = a;
   const bool no_drafter_cli = a_serve.get("no-drafter", "0") != "0";
-  const bool no_vision_cli = a_serve.has("no-vision");
+  const bool no_vision_cli =
+      a_serve.has("no-vision") ||
+      (a_serve.has("mmproj") && !a_serve.has("mmproj-auto") && vision::is_vision_disabled(false, a_serve.get("mmproj")));
   apply_serve_bundle_discovery(a_serve);
 
   // Discover `--models-dir` Router Mode catalog (plus VX_MODELS_DIR if set).
@@ -1959,7 +1976,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
       entry.id = b.model_id;
       entry.meta.size_bytes = b.total_bytes;
       entry.meta.quantization_level = b.quant_tag;
-      entry.meta.has_vision = !b.vision_path.empty();
+      entry.meta.has_vision = !vision::is_vision_disabled(no_vision_cli, "") && !b.vision_path.empty();
       entry.loaded = false;
       http_catalog.push_back(std::move(entry));
       catalog_map.emplace(b.model_id, std::move(b));
@@ -2209,13 +2226,14 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
         } else {
           next_a.opt.erase("drafter");
         }
-        if (!no_vision_cli && !b.vision_path.empty()) {
-          next_a.opt["mmproj"] = path_to_utf8(b.vision_path);
-        } else {
-          next_a.opt.erase("mmproj");
-        }
+        apply_discovered_vision_opts(next_a, b, no_vision_cli, /*reset_existing=*/true);
       }
     } else {
+      if (next_a.has("mmproj-auto")) {
+        next_a.opt.erase("mmproj");
+        next_a.opt.erase("mmproj-auto");
+      }
+      next_a.opt.erase("no-external-mmproj");
       std::string perr;
       if (!validate_swap_file(new_model, "model", perr, /*allow_fitq_dir=*/true)) {
         return swap_err(400, perr, "invalid_request_error");

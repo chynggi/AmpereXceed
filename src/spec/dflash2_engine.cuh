@@ -45,6 +45,7 @@
 #include "platform/platform.h"
 #include "quant/dequant.h"
 #include "spec/dmtp_policy.h"
+#include "spec/head_proxy.cuh"
 
 namespace vx::spec::dflash2 {
 
@@ -6364,6 +6365,7 @@ class DFlash2Engine {
   int64_t emb_row_bytes = 1360;
   int emb_ggml_type = 23;
   D2Mat head_f16;
+  vx::spec::head_proxy::HeadProxy head_proxy;
   int32_t* d_vocab_map = nullptr;
 
   __half* d_k_cache[kLayers] = {};
@@ -6464,6 +6466,7 @@ class DFlash2Engine {
     m32_dyn_smem_ok = false;
     fc.free();
     t1_fc.free();
+    head_proxy.destroy();
     head_f16.free();
     if (d_hidden_norm) { cudaFree(d_hidden_norm); d_hidden_norm = nullptr; }
     if (d_norm) { cudaFree(d_norm); d_norm = nullptr; }
@@ -7259,6 +7262,16 @@ class DFlash2Engine {
         }
         D2_CK(cudaGetLastError());
         D2_CK(cudaStreamSynchronize(st));
+      }
+      if (!quantizes_head && head_f16.d_f16 != nullptr && d_vocab_map == nullptr &&
+          (kH % vx::spec::head_proxy::kGroupSize) == 0 &&
+          vx::spec::head_proxy::dflash_head_proxy_enabled()) {
+        if (head_proxy.build_from_f16(head_f16.d_f16, vocab_head, kH, kMaxBatchReqs * 16, st) == cudaSuccess) {
+          D2_CK(cudaStreamSynchronize(st));
+        } else {
+          (void)cudaGetLastError();
+          head_proxy.destroy();
+        }
       }
     }
 
@@ -8258,10 +8271,16 @@ class DFlash2Engine {
 
     const int hid_start = (is_dmtp && dmtp_inplace_mask) ? 2 : 1;
     d2_rmsnorm_f32_kernel<<<M, 256, 0, st>>>(d_hidden + static_cast<size_t>(hid_start) * kH, d_norm, M, kH, kEps, nullptr, d_norm_f16);
-    matmul_f16(head_f16, d_norm_f16, M, d_logits);
 
     const bool do_zfull = (use_zfull && (vocab_head == 16384 || vocab_head == 32768 || vocab_head == 65536 || vocab_head == 131072) &&
                            d_part_lse != nullptr && d_row_mass != nullptr);
+    const bool use_head_proxy = (!do_zfull && head_proxy.ready() && head_f16.d_f16 != nullptr &&
+                                 d_vocab_map == nullptr && d_ban_bits == nullptr && d_soft_bits == nullptr &&
+                                 M <= head_proxy.max_rows);
+    if (use_head_proxy) {
+      D2_CK(head_proxy.screen_and_rescore(head_f16.d_f16, d_norm_f16, M, kTopK, d_top_v, d_top_i, st));
+    } else {
+    matmul_f16(head_f16, d_norm_f16, M, d_logits);
     if (vocab_head == 16384) {
       d2_topk_stage1_f16_v64k_kernel<4, 16384><<<dim3(4, M), 256, 0, st>>>(
           d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i,
@@ -8294,6 +8313,7 @@ class DFlash2Engine {
       d2_topk_stage1_f16_kernel<<<dim3(kTopParts, M), 256, 0, st>>>(
           d_logits, vocab_head, d_vocab_map, d_ban_bits, d_soft_bits, &d_ctrl->guard_on, 0, d_part_v, d_part_i);
       d2_topk_stage2_kernel<<<M, 256, 0, st>>>(d_part_v, d_part_i, d_top_v, d_top_i);
+    }
     }
 
     if (use_selector) {

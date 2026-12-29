@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "gpu/arch_policy.cuh"
+#include "gpu/device_ctx.cuh"
 #include "gpu/launch_bounds.cuh"
 #include "quant/nvfp4.h"
 #if defined(CX_ARCH_PACK_BLACKWELL)
@@ -481,8 +483,8 @@ k_mhc_mix_proj_tiled_f16(const __half* __restrict__ x, const float* __restrict__
                             : nullptr;
   float sq_acc = 0.0f;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  // Native sm_80+ FP16 Tensor Core MMA (mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32):
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  // Native sm_75+ FP16 Tensor Core MMA (sm_80+: m16n8k16; sm_75: 2x m16n8k8):
   // 8 warps split the 128-element K-tile (16 cols/warp = 1 single m16n8k16 MMA per kt!), zero scalar cvt!
   __shared__ __half s_xh[16][136];
   __shared__ __half s_wh[8][136];
@@ -517,11 +519,7 @@ k_mhc_mix_proj_tiled_f16(const __half* __restrict__ x, const float* __restrict__
     const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_xh[gid + 8][k1]);
     const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&s_wh[gid][k0]);
     const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&s_wh[gid][k1]);
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
     __syncthreads();
   }
 
@@ -1092,21 +1090,18 @@ k_linear_fp8_sm70(const __half* __restrict__ A, const uint8_t* __restrict__ W,
   }
 }
 
-// Native Ampere/Ada/Blackwell (sm_80+) FP16 Tensor Core MMA (16x8x16, row x col -> f32)
+// Native Turing/Ampere/Ada/Blackwell (sm_75+) FP16 Tensor Core MMA (16x8x16, row x col -> f32; 2x m16n8k8 on sm_75)
 [[maybe_unused]] __device__ __forceinline__ void hmma16816_f32(
     float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  vx::gpu::mma_m16n8k16_f32_f16(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
 #else
   (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
 #endif
 }
 
 // Native Volta sm_70 FP16 Tensor Core MMA (8x8x4, row x col -> f32)
+// Kept visible for __CUDA_ARCH__ < 800 so non-cp.async sm_75 fallbacks (e.g. CSA2) compile cleanly.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
 [[maybe_unused]] __device__ __forceinline__ void hmma884_sm70(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
@@ -1145,36 +1140,129 @@ k_linear_fp8_sm70(const __half* __restrict__ A, const uint8_t* __restrict__ W,
 }
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void mma_m16n8k16_f16_ds41(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 }
 #endif
 
-// Volta sm_70 Tensor Core FP8 E4M3 + UE8M0 (32x32) GEMM for M >= 2 (NP=1 -> M<=8, NP=2 -> M<=16):
-// Wave 7C: Zero-SMEM bit-exact register E4M3->FP16x2 decode + 8-CTA/SM occupancy (~1000 GB/s HBM2 roofline!).
+// Turing sm_75+ Tensor Core FP8 E4M3 + UE8M0 (32x32) GEMM for M >= 2 (NP=1 -> M<=8, NP=2 -> M<=16):
+// Enables native 2x mma.m16n8k8 on Turing sm_75 and mma.m16n8k16 on Ampere+ (never Volta shuffle emulation!).
 static inline bool ds41_kern_is_ampere_plus() {
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-  static int cache[64] = {};
-  int v = cache[dev];
-  if (v == 0) {
-    int maj = 0;
-    (void)cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-    v = (maj >= 8) ? 2 : 1;
-    cache[dev] = v;
-  }
-  return v == 2;
+  const auto info = vx::gpu::query_device_exec_info();
+  return (info.cc_major > 7) || (info.cc_major == 7 && info.cc_minor >= 5);
 }
 
-// Clean-room Ampere sm_80 Transposed 16-Row/Warp W[16,16] @ A[8,16]^T FP8 TC kernel:
+// Blackwell sm_120a Law 1 full-rate unit-scale MXFP8 (`UE8M0 = 0x7F7F7F7Fu`) 16-Row/Warp FP8 TC kernel:
+// Avoids 0.50x consumer GeForce plain FP8->FP32 & FP16->FP32 fuses while eliminating FP8->FP16 weight decode.
+template <int WARPS, int NP, bool OUT_F32>
+__global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? 8 : 4)
+k_linear_fp8_tc_m16_sm120(const __half* __restrict__ A, const uint8_t* __restrict__ W,
+                          const uint8_t* __restrict__ S, void* __restrict__ C_void,
+                          int M_total, int m_base, int N, int K) {
+#if VX_ARCH_HAS_MMA_SM120_FP4
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int gid = lane >> 2;
+  const int tid4 = lane & 3;
+  const int row0 = (blockIdx.x * WARPS + wid) * 16;
+  if (row0 >= N) return;
+
+  const int r0 = (row0 + gid < N) ? (row0 + gid) : (N - 1);
+  const int r1 = (row0 + gid + 8 < N) ? (row0 + gid + 8) : (N - 1);
+  const int k_blks = K >> 5;
+  const int m_lim = min(M_total, m_base + 8 * NP);
+  const uint32_t* w4_0 = reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(r0) * K);
+  const uint32_t* w4_1 = reinterpret_cast<const uint32_t*>(W + static_cast<size_t>(r1) * K);
+  const uint8_t* srow = S + static_cast<size_t>(row0 >> 5) * k_blks;
+
+  float acc[NP][4];
+#pragma unroll
+  for (int p = 0; p < NP; ++p) acc[p][0] = acc[p][1] = acc[p][2] = acc[p][3] = 0.0f;
+
+  for (int kb = 0; kb < k_blks; ++kb) {
+    const uint32_t a0 = __ldg(w4_0 + kb * 8 + tid4);
+    const uint32_t a2 = __ldg(w4_0 + kb * 8 + 4 + tid4);
+    const uint32_t a1 = __ldg(w4_1 + kb * 8 + tid4);
+    const uint32_t a3 = __ldg(w4_1 + kb * 8 + 4 + tid4);
+    const float sc_w = ue8m0_fast_f32(__ldg(srow + kb));
+#pragma unroll
+    for (int p = 0; p < NP; ++p) {
+      const int tok = m_base + 8 * p + gid;
+      uint2 alo = make_uint2(0u, 0u);
+      uint2 ahi = make_uint2(0u, 0u);
+      if (tok < m_lim) {
+        const uint2* ap = reinterpret_cast<const uint2*>(A + static_cast<size_t>(tok) * K);
+        alo = __ldg(ap + kb * 8 + tid4);
+        ahi = __ldg(ap + kb * 8 + 4 + tid4);
+      }
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&alo.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&alo.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&ahi.x));
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&ahi.y));
+      float amax = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+      const float sc_a = (amax > 0.0f) ? (amax * (1.0f / 448.0f)) : 0.0f;
+      const float inv_a = (amax > 0.0f) ? (448.0f / amax) : 0.0f;
+      const uint16_t b0_lo = vx::gpu::cvt_f32x2_to_e4m3x2_u16(f0.x * inv_a, f0.y * inv_a);
+      const uint16_t b0_hi = vx::gpu::cvt_f32x2_to_e4m3x2_u16(f1.x * inv_a, f1.y * inv_a);
+      const uint16_t b1_lo = vx::gpu::cvt_f32x2_to_e4m3x2_u16(f2.x * inv_a, f2.y * inv_a);
+      const uint16_t b1_hi = vx::gpu::cvt_f32x2_to_e4m3x2_u16(f3.x * inv_a, f3.y * inv_a);
+      const uint32_t b0 = static_cast<uint32_t>(b0_lo) | (static_cast<uint32_t>(b0_hi) << 16);
+      const uint32_t b1 = static_cast<uint32_t>(b1_lo) | (static_cast<uint32_t>(b1_hi) << 16);
+      float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+      vx::gpu::mma_m16n8k32_mxfp8_unit_f32_e4m3_sm120(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
+      const float sc_a0 = __shfl_sync(0xffffffffu, sc_a, (2 * tid4) * 4) * sc_w;
+      const float sc_a1 = __shfl_sync(0xffffffffu, sc_a, (2 * tid4 + 1) * 4) * sc_w;
+      acc[p][0] = fmaf(d0, sc_a0, acc[p][0]);
+      acc[p][1] = fmaf(d1, sc_a1, acc[p][1]);
+      acc[p][2] = fmaf(d2, sc_a0, acc[p][2]);
+      acc[p][3] = fmaf(d3, sc_a1, acc[p][3]);
+    }
+  }
+
+  const int out_r0 = row0 + gid;
+  const int out_r1 = row0 + gid + 8;
+#pragma unroll
+  for (int p = 0; p < NP; ++p) {
+    const int t0 = m_base + 8 * p + 2 * tid4;
+    const int t1 = t0 + 1;
+    if (t0 < m_lim) {
+      if (out_r0 < N) {
+        const size_t idx = static_cast<size_t>(t0) * N + out_r0;
+        if constexpr (OUT_F32) reinterpret_cast<float*>(C_void)[idx] = acc[p][0];
+        else reinterpret_cast<__half*>(C_void)[idx] = __float2half(acc[p][0]);
+      }
+      if (out_r1 < N) {
+        const size_t idx = static_cast<size_t>(t0) * N + out_r1;
+        if constexpr (OUT_F32) reinterpret_cast<float*>(C_void)[idx] = acc[p][2];
+        else reinterpret_cast<__half*>(C_void)[idx] = __float2half(acc[p][2]);
+      }
+    }
+    if (t1 < m_lim) {
+      if (out_r0 < N) {
+        const size_t idx = static_cast<size_t>(t1) * N + out_r0;
+        if constexpr (OUT_F32) reinterpret_cast<float*>(C_void)[idx] = acc[p][1];
+        else reinterpret_cast<__half*>(C_void)[idx] = __float2half(acc[p][1]);
+      }
+      if (out_r1 < N) {
+        const size_t idx = static_cast<size_t>(t1) * N + out_r1;
+        if constexpr (OUT_F32) reinterpret_cast<float*>(C_void)[idx] = acc[p][3];
+        else reinterpret_cast<__half*>(C_void)[idx] = __float2half(acc[p][3]);
+      }
+    }
+  }
+#else
+  (void)A; (void)W; (void)S; (void)C_void; (void)M_total; (void)m_base; (void)N; (void)K;
+#endif
+}
+
+// Clean-room Turing/Ampere sm_75+ Transposed 16-Row/Warp W[16,16] @ A[8,16]^T FP8 TC kernel:
 // Maps 16 output rows onto mma.m16n8k16 operand A and 8 tokens onto operand B -> 100% full TC fill
 // for DSpark M=2..8 (eliminates 50% zero-padded rows and halves grid/activation loads!).
 template <int WARPS, int NP, bool OUT_F32>
@@ -1182,7 +1270,7 @@ __global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? 8 : 4)
 k_linear_fp8_tc_m16_sm80(const __half* __restrict__ A, const uint8_t* __restrict__ W,
                          const uint8_t* __restrict__ S, void* __restrict__ C_void,
                          int M_total, int m_base, int N, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int gid = lane >> 2;
@@ -1275,7 +1363,7 @@ __global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? 8 : 4)
 k_linear_fp8_tc_sm70(const __half* __restrict__ A, const uint8_t* __restrict__ W,
                      const uint8_t* __restrict__ S, void* __restrict__ C_void,
                      int M_total, int m_base, int N, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int gid = lane >> 2;
@@ -1462,7 +1550,7 @@ k_fused_gate_up_swiglu_fp8_tc_sm70(const __half* __restrict__ A,
                                    const uint8_t* __restrict__ Wu, const uint8_t* __restrict__ Su,
                                    __half* __restrict__ out,
                                    int M_total, int N, int K, float limit) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int gid = lane >> 2;
@@ -1666,7 +1754,7 @@ k_fused_gate_up_swiglu_fp8_tc_sm70(const __half* __restrict__ A,
 }
 
 // Wave D.1: Zero-Atomic Intra-CTA Split-K Volta HMMA.884 FP8 Linear & Fused Gate+Up+SwiGLU (N <= 1536, 2 <= M <= 8)
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
 [[maybe_unused]] __device__ __forceinline__ void fp8_hmma_chunk_m8(float (&cs)[8], uint32_t wa, uint32_t wb,
                                                   const uint4* a16, int kb, int c, bool valid) {
   const uint32_t a0 = e4m3x2_lo_to_f16x2_div256(wa);
@@ -1685,7 +1773,7 @@ k_linear_fp8_tc_splitk_sm70(const __half* __restrict__ A, const uint8_t* __restr
                             const uint8_t* __restrict__ S, void* __restrict__ C_void,
                             int M_total, int m_base, int N, int K) {
   static_assert(SPLIT_K == 4 || SPLIT_K == 8, "SPLIT_K must be 4 or 8");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -1816,7 +1904,7 @@ k_linear_fp8_tc_splitk_sm70(const __half* __restrict__ A, const uint8_t* __restr
 #endif
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
 __device__ __forceinline__ void fp8_hmma_pair_m8(float (&csg)[8], float (&csu)[8],
                                                  uint32_t wga, uint32_t wgb,
                                                  uint32_t wua, uint32_t wub,
@@ -1845,7 +1933,7 @@ k_fused_gate_up_swiglu_fp8_tc_splitk_sm70(const __half* __restrict__ A,
                                           __half* __restrict__ out,
                                           int M_total, int m_base, int N, int K, float limit) {
   static_assert(SPLIT_K == 4 || SPLIT_K == 8, "SPLIT_K must be 4 or 8");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -2082,7 +2170,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4)
 k_linear_f16_tc_sm70(const __half* __restrict__ A, const __half* __restrict__ W,
                      const float* __restrict__ bias, void* __restrict__ C_void,
                      int M_total, int m_base, int N, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int gid = lane >> 2;
@@ -2232,7 +2320,7 @@ k_linear_f16_tc_splitk_sm70(const __half* __restrict__ A, const __half* __restri
                             const float* __restrict__ bias, void* __restrict__ C_void,
                             int M_total, int m_base, int N, int K) {
   static_assert(SPLIT_K == 4 || SPLIT_K == 8, "SPLIT_K must be 4 or 8");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -2579,7 +2667,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4)
 k_blockdiag_woa_tc_sm70(const __half* __restrict__ o, const __half* __restrict__ wo_a,
                         __half* __restrict__ out, int M_total, int m_base,
                         int n_groups, int o_lora_rank, int grp_in) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int gid = lane >> 2;
@@ -2710,7 +2798,7 @@ k_blockdiag_woa_tc_splitk_sm70(const __half* __restrict__ o, const __half* __res
                                __half* __restrict__ out, int M_total, int m_base,
                                int n_groups, int o_lora_rank, int grp_in) {
   static_assert(SPLIT_K == 4 || SPLIT_K == 8, "SPLIT_K must be 4 or 8");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -3287,7 +3375,7 @@ k_csa2_indexer_score_prefill_tc_sm70(const __half* __restrict__ q_idx, const __h
     }
     __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     const int gid = lane >> 2;
     const int tid4 = lane & 3;
     uint2 kr[8];
@@ -7546,6 +7634,23 @@ void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t
       }
       return;
     }
+    if (ds41_kern_is_ampere_plus() && (N & 15) == 0 && N >= 2048) {
+      const auto dinfo = vx::gpu::query_device_exec_info(-1, stream);
+      const bool use_mxfp8_unit =
+          (dinfo.cc >= 120) && dinfo.acc_f32_halved && vx::gpu::compiled_binary_has_sm120a_fp4(stream);
+      const int grd16 = (N + 63) / 64;
+      if (use_mxfp8_unit) {
+        if (M <= 8) {
+          k_linear_fp8_tc_m16_sm120<4, 1, false><<<grd16, 128, 0, stream>>>(A, W_fp8, S_e8m0, C, M, 0, N, K);
+        } else {
+          for (int mb = 0; mb < M; mb += 16) {
+            if (M - mb <= 8) k_linear_fp8_tc_m16_sm120<4, 1, false><<<grd16, 128, 0, stream>>>(A, W_fp8, S_e8m0, C, M, mb, N, K);
+            else k_linear_fp8_tc_m16_sm120<4, 2, false><<<grd16, 128, 0, stream>>>(A, W_fp8, S_e8m0, C, M, mb, N, K);
+          }
+        }
+        return;
+      }
+    }
     if (N >= 4096) {
       const int grd = (N + 31) / 32;
       if (M <= 8) {
@@ -7628,8 +7733,20 @@ void launch_linear_fp8_to_f32_sm70(const __half* A, const uint8_t* W_fp8, const 
       return;
     }
     if (ds41_kern_is_ampere_plus() && (N & 15) == 0 && N >= 2048) {
+      const auto dinfo = vx::gpu::query_device_exec_info(-1, stream);
+      const bool use_mxfp8_unit =
+          (dinfo.cc >= 120) && dinfo.acc_f32_halved && vx::gpu::compiled_binary_has_sm120a_fp4(stream);
       const int grd16 = (N + 63) / 64;
-      if (M <= 8) {
+      if (use_mxfp8_unit) {
+        if (M <= 8) {
+          k_linear_fp8_tc_m16_sm120<4, 1, true><<<grd16, 128, 0, stream>>>(A, W_fp8, S_e8m0, C, M, 0, N, K);
+        } else {
+          for (int mb = 0; mb < M; mb += 16) {
+            if (M - mb <= 8) k_linear_fp8_tc_m16_sm120<4, 1, true><<<grd16, 128, 0, stream>>>(A, W_fp8, S_e8m0, C, M, mb, N, K);
+            else k_linear_fp8_tc_m16_sm120<4, 2, true><<<grd16, 128, 0, stream>>>(A, W_fp8, S_e8m0, C, M, mb, N, K);
+          }
+        }
+      } else if (M <= 8) {
         k_linear_fp8_tc_m16_sm80<4, 1, true><<<grd16, 128, 0, stream>>>(A, W_fp8, S_e8m0, C, M, 0, N, K);
       } else {
         for (int mb = 0; mb < M; mb += 16) {
@@ -11985,7 +12102,7 @@ k_csa2_indexer_score_tree_tc_sm70(const __half* __restrict__ q_idx, const __half
     return (j >= 0 && j < eff_n_new && ((eff_vis_mask & (1u << j)) != 0));
   };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = tid >> 5;
   const int lane = tid & 31;
   const int gid = lane >> 2;

@@ -21,6 +21,7 @@
 
 #include "core/ggml_types.h"
 #include "hy4/hy4_kernels.cuh"
+#include "plan/super_chunk_policy.h"
 #include "quant/dequant.h"
 #include "quant/vtq.h"
 
@@ -482,18 +483,53 @@ bool Hy4Engine::load(const gguf::ModelFiles& mf,
   }
   if (cfg.prefill_chunk <= 0) {
     size_t min_free_b = SIZE_MAX;
+    size_t min_tot_b = SIZE_MAX;
+    int min_sm = 64;
+    int cc_maj = 8, cc_min = 0;
+    bool integrated = false;
     for (int r = 0; r < W; ++r) {
       cudaSetDevice(ranks_[r]->device);
       size_t fb = 0, tb = 0;
-      if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < min_free_b) min_free_b = fb;
+      if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+        if (fb < min_free_b) min_free_b = fb;
+        if (tb < min_tot_b) min_tot_b = tb;
+      }
+      cudaDeviceProp rp{};
+      if (cudaGetDeviceProperties(&rp, ranks_[r]->device) == cudaSuccess) {
+        if (r == 0 || rp.multiProcessorCount < min_sm) min_sm = rp.multiProcessorCount;
+        if (r == 0) {
+          cc_maj = rp.major;
+          cc_min = rp.minor;
+          integrated = (rp.integrated != 0);
+        }
+      }
     }
-    const double min_free_gb = (min_free_b == SIZE_MAX) ? 0.0 : (static_cast<double>(min_free_b) / (1024.0 * 1024.0 * 1024.0));
-    const double th4k = (W == 1) ? 68.0 : 42.0;
-    const double th2k = (W == 1) ? 64.0 : 38.0;
-    if (min_free_gb >= th4k) max_batch_ = 4096;
-    else if (min_free_gb >= th2k) max_batch_ = 2048;
-    else max_batch_ = 1024;
-    std::fprintf(stderr, "[hy4] Auto prefill_chunk=%d (min_free=%.1f GiB across %d GPU(s))\n", max_batch_, min_free_gb, W);
+    const uint64_t eff_free = (min_free_b == SIZE_MAX) ? 0ULL : static_cast<uint64_t>(min_free_b);
+    const uint64_t eff_tot = (min_tot_b == SIZE_MAX) ? 0ULL : static_cast<uint64_t>(min_tot_b);
+    const double min_free_gb = static_cast<double>(eff_free) / (1024.0 * 1024.0 * 1024.0);
+    // Reserve model/KV headroom before sizing prefill activation workspace (~1.25 MiB/token across 4-stream iHC + MoE)
+    const uint64_t model_kv_reserve = (W == 1) ? (60ULL << 30) : (34ULL << 30);
+    vx::plan::SuperChunkPlanInput sc_in{};
+    sc_in.cc_major = cc_maj;
+    sc_in.cc_minor = cc_min;
+    sc_in.sm_count = min_sm;
+    sc_in.vram_total_bytes = eff_tot;
+    sc_in.vram_free_bytes = eff_free;
+    sc_in.integrated = integrated;
+    sc_in.weight_bpw = 4.2;
+    sc_in.n_experts = Hy4Constants::kNumExperts;
+    sc_in.top_k = Hy4Constants::kTopK;
+    sc_in.per_token_ws_bytes = 1280ULL * 1024ULL;
+    sc_in.vram_reserve_bytes = model_kv_reserve;
+    sc_in.free_vram_fraction = 0.65;
+    sc_in.min_chunk = 1024;
+    sc_in.max_chunk = std::min(max_ctx_, 4096);
+    sc_in.align = 512;
+    const auto sc_plan = vx::plan::plan_moe_super_chunk(sc_in);
+    max_batch_ = std::clamp(sc_plan.chunk, 1024, std::min(max_ctx_, 4096));
+    std::fprintf(stderr,
+                 "[hy4] SuperChunk-Auto prefill_chunk=%d (M_ridge=%d, target=%d, vram_cap=%d, min_free=%.1f GiB across %d GPU(s))\n",
+                 max_batch_, sc_plan.m_ridge, sc_plan.raw_target, sc_plan.c_vram_max, min_free_gb, W);
   }
   // Physical SWA ring holds the 512-token logical lookback window PLUS an entire
   // prefill/verify batch (up to max_batch_) without wraparound overwrite or CTA write races.

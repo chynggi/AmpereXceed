@@ -1,158 +1,353 @@
-# Changelog — AmpereXceed
+# Changelog
 
-All notable changes to **AmpereXceed** are documented in this file.
+All notable changes to **CUDAXceed** (the canonical all-architecture, all-model upstream hub of the Xceed ecosystem) are documented in this file.
+
+This changelog also tracks its 12 specialized derivative fork profiles (`VoltaXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `HopperXceed`, `BlackwellXceed`, and all six `*-Dense` standalone profiles).
 
 ---
 
-## [1.0.0] - 2026-12-26 — Major v1.0.0 GA Release (Synced from CUDAXceed v1.0.0 SSOT)
+## [1.1.0] - 2026-12-27 — Native FITQ 2.0, Hopper `sm_90a` (12-Fork Ecosystem), Silicon Atlas Waves 1–4 & H100 Roofline Convergence
+
+> Full 4-language release notes & benchmark tables:
+> **[RELEASE_NOTES_v1.1.0.md](docs/RELEASE_NOTES_v1.1.0.md)** ([한국어](docs/RELEASE_NOTES_v1.1.0.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.1.0.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.1.0.ja.md)) ·
+> **[BENCHMARKS.md](docs/BENCHMARKS.md)** ([한국어](docs/BENCHMARKS.ko.md) · [简体中文](docs/BENCHMARKS.zh-CN.md) · [日本語](docs/BENCHMARKS.ja.md))
 
 ### English
 
-- **Deterministic Sync from `CUDAXceed v1.0.0` SSOT**: Major `v1.0.0` release for **AmpereXceed** (Ampere `sm_80 / sm_86`, Full MoE/Hybrid + Universal Dense/VLM, `CX_ARCH_PACKS=ampere;portable`, binary `vx`).
-- **Architecture Convergence & Quantization**: Ships verified Official FITQ 1.0 (`128×128 IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF, full 4-language READMEs (`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
-- **Verified Quality Gate**: Upstream 6-arch Linux (`247/247` targets, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX` (`236/236` targets), `30/30` CTest, `178/178` 3-Lane E2E QA (`0 failed`), and Codex PR Review Gate v2.1 (`gpt-6.3-astra`, `P0=0 / P1=0`).
-- **Upcoming `v1.1` Roadmap**: Dedicated **`FITQ 2.0`** quantization format support is scheduled for the upcoming **`v1.1`** patch/minor release.
+**CUDAXceed v1.1.0** delivers dedicated **`FITQ 2.0`** quantization across Dense/MoE/AVX2, introduces the native **Hopper (`sm_90a`)** architecture pack with **`HopperXceed`** & **`HopperXceed-Dense`** (**12-fork** ecosystem), ships **40-GPU Silicon Atlas Waves 1–4** (including Blackwell `sm_100a`/`sm_103a` `tcgen05`/TMEM and 1D TMA Reduce-Add Split-K), adds **Phase 1 Roofline** accelerations and **7 RTX 3090 regression fixes**, and integrates **3 community PRs**.
+
+- **Dedicated `FITQ 2.0` Quantization Engine (`Container v2`, 15 Trellis Codes, Block-128 A8, Dense + MoE + AVX2)**:
+  - Added full `FITQ 2.0` codec (`fq0p5..fq6` + `plain8`), Container v2 reader, Dense/TP2/Vision/DFlash-2 and MoE (`qwen4exp`, `ds41`) runtimes, Muse `to=self` reasoning split, and conformance fixtures (`vx-fitq2-conformance-fixture`, `vx-fitq2-moe-fixture`).
+  - Roofline-converged across Volta `sm_70` (`0 B` spills across `296` Dense + `119` MoE kernels on `sm_70`/`sm_86`): 1× V100 `Muse-Glimmer-1.5-30B` `M=1` `20.81 → 51.80 tok/s` (`2.49×`, `72.5%` HBM2 roofline, GEMV `89.6%` HBM2), 2× V100 TP2 `31.11 → 74.39 tok/s` (`2.39×`), 1× V100 4K prefill `152.4 → 626.2 tok/s` (`4.11×`), 2× V100 TP2 4K `296.6 → 1,133.3 tok/s` (`3.82×`), `C=2` serve `55.90 / 75.60 tok/s` (`7.62× / 9.00×`), `C=4` `66.48` (`5.13×`), `C=8` `78.65` (`3.75×`), and 64-core EPYC 7452 8-way AVX2 offload (`65.1%` FFN) `0.42 → 9.60 tok/s` (`22.9×` E2E, CPU kernel `33.4×`).
+- **Native Hopper (`sm_90a`) Pack, 12-Fork Ecosystem & H100 Cycle 5 Roofline Convergence (`src/arch/hopper/`, `fork/profiles/hopperxceed*.cmake`)**:
+  - Added `HopperXceed` (`vx`) and lean `HopperXceed-Dense` (`hxd` + `vx`), expanding deterministic SSOT fan-out to **12 forks** (`6 MoE + 6 Dense`, `12/12` PASS in `tests/test_export_fork.py`) and bumping all 12 profiles + `src/core/version.h` + `CMakeLists.txt` to `1.1.0`.
+  - Implemented 3-WG `128×128` Ping-Pong monolithic WGMMA (`FP8`/`INT8`/`FP16`, `STL=0`, zero C7514), dynamic `dlopen` TMA 2D (zero `libcuda.so` link dep), 228 KiB SMEM FA3/MLA, native `W4A8-FP8` (`NVFP4`/`MXFP4` -> E4M3 WGMMA), `FP8 E4M3` KV attention, Grouped `MXFP4` MoE QGMMA (`kBN=128`, fused smooth-tanh clamped `ReLU^2` Down, `amax > 1e-30f` subnormal guard), PDL (`griddepcontrol`), 50 MiB L2 persistence (`VX_HOPPER_*`), and stream-bound strip scratch.
+  - Verified on physical 1× H100 80GB HBM3 SXM5 (`CUPTI dropped=0`, `STL=0`, `37/37` CTest `47.02 s`, `0 failure(s)` kchecks): `Muse-30B FITQ 2.0` 4K/16K/32K `9,883.1 / 8,960.1 / 8,095.9 tok/s` (`5.80×/5.35×/4.94×`), `M=1` `125.71`, `C=16` `677.23 / 764.40`; `Muse-30B NVFP4-SP` 4K `10,067.4` (`5.41×`), `M=1` `84.76` (`3.85×`), `C=16` `789.15 / 870.93`; `Qwen4-35B FITQ 3.4bpw` 4K `21,598.8` (`+20.0%`), lossless `DFlash2-B16` EN Struct `671.62` (`E[τ]=9.07`), EN `T=0.7` Code `640.66` (`9.77`), KO Struct `630.33` (`8.47`); `NemoChonk-Nano-95B MXFP4` 4K `9,933.2` (`5.03×`), `T=0.0` `200.64`.
+- **40-GPU Silicon Atlas Waves 1–4 (`src/arch/blackwell/bw_{tma_reduce,datacenter_policy,tcgen05_sm100}.*`, `vx-silicon-atlas-policy-fixture`, `vx-blackwell-wave4-policy-fixture`)**:
+  - Unified runtime silicon telemetry (`l2_bytes`, `optin_smem_bytes`, `<30 us` `acc_f32_halved` dynamic micro-probe, exact HBM/GDDR bandwidth, `B300 Ultra sm_103a`), hardware 1D TMA Reduce-Add Split-K (`sm_90a/100a/103a/120a`, fail-closed deterministic fallback), consumer `sm_120a` unit-scale UE8M0 (`0x7F7F7F7F`) `MXFP8` `2.00×` audit + FP6 `0.50×` boundary gating, and datacenter `sm_100a`/`sm_103a` `tcgen05`/TMEM (`227 KiB` SMEM, 2-WG `LDTM`, UTCCP scale-factor layout, CLC, `2× MUFU.EX2`, PTX ISA 8.7/8.8 guarded Ultra `K=96` FP4).
+- **Phase 1 Roofline, 7 RTX 3090 Fixes & 3 Community PRs**:
+  - Added native `Gemma4Moe` `sm_70`/`sm_120a` kernels, `SuperChunk-Auto`, CUDA 13 `cudaMemcpyBatchAsync` wrapper, build-time `cuobjdump` kernel stack ratchet (`vx-kernel-stack-ratchet`), lossless 2-bit draft head proxy (`head_proxy.cuh`), fused 32-slice `topk_sliced.cuh`, and offload/serve 5-pack (`vx-phase1-roofline-fixture`), plus 7 surgical RTX 3090 `v1.0.1` regression fixes (`A1–A4`, `B1–B3`) and `Morrowmake/fitq` / `sparkDash` / `VTQ` / `stb` attributions in `THIRD_PARTY_NOTICES.md`.
+  - Integrated **`@USSUERNAME`** (`CUDAXceed#16`: Volta `sm_70` Q4_K batched serving parity, TC MMQ/DFlash acceleration, Muse RoPE & top-p partition), **`@whguswka`** (`CUDAXceed#17`: Mistral 5 long-context MoE & DSA split/compaction + MXFP4 super-chunk/TC MoE kernels), and **`@SINANJJ-tech`** (`VoltaXceed#76`: faster `VTQ_T4` CPU experts, safer loading & 512K single-V100 quality).
 
 ### 한국어
 
-- **`CUDAXceed v1.0.0` SSOT 결정론적 동기화**: **AmpereXceed**(Ampere `sm_80 / sm_86`, 풀 MoE/하이브리드 + 범용 Dense/VLM, `CX_ARCH_PACKS=ampere;portable`, 바이너리 `vx`) 정식 `v1.0.0` 메이저 릴리즈입니다.
-- **아키텍처 수렴 및 양자화**: 검증된 Official FITQ 1.0 (`128×128 IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF, 4개국어 README(`README.md`, `README.ko.md`, `README.zh-CN.md`, `README.ja.md`), MIT `LICENSE` 및 `THIRD_PARTY_NOTICES.md`를 완비했습니다.
-- **검증 게이트 통과**: 업스트림 Linux 6-아키텍처(`247/247` 타깃, `-DVX_WERROR=ON`) + Windows MSVC `/W4 /WX`(`236/236` 타깃), `30/30` CTest, `178/178` 3-Lane E2E QA(`0 failed`), Codex PR 리뷰 게이트 v2.1(`gpt-6.3-astra`, `P0=0 / P1=0`)을 통과했습니다.
-- **차기 `v1.1` 로드맵**: 전용 **`FITQ 2.0`** 양자화 포맷 지원은 차기 **`v1.1`** 패치/마이너 릴리즈에 반영될 예정입니다.
+**CUDAXceed v1.1.0**은 Dense/MoE/AVX2 전역의 전용 **`FITQ 2.0`** 양자화를 정식 탑재하고, 네이티브 **Hopper (`sm_90a`)** 아키텍처 팩과 **`HopperXceed`** · **`HopperXceed-Dense`**(**12-포크** 생태계)를 도입하며, **40-GPU Silicon Atlas Wave 1–4**(Blackwell `sm_100a`/`sm_103a` `tcgen05`/TMEM 및 1D TMA Reduce-Add Split-K 포함), **Phase 1 루프라인** 가속, **RTX 3090 회귀 7건 수정**, **커뮤니티 PR 3건**을 통합한 마이너 릴리즈입니다.
+
+- **전용 `FITQ 2.0` 양자화 엔진 (`Container v2`, 15-code 트렐리스, Block-128 A8, Dense + MoE + AVX2)**:
+  - 완전한 `FITQ 2.0` 코덱(`fq0p5..fq6` + `plain8`), Container v2 리더, Dense/TP2/비전/DFlash-2 및 MoE(`qwen4exp`, `ds41`) 런타임, Muse `to=self` 추론 분리, 적합성 픽스처(`vx-fitq2-conformance-fixture`, `vx-fitq2-moe-fixture`)를 추가했습니다.
+  - Volta `sm_70` 물리 루프라인 수렴(`sm_70`/`sm_86` `296` Dense + `119` MoE 커널 `0 B` 스필): 1× V100 `Muse-Glimmer-1.5-30B` `M=1` `20.81 → 51.80 tok/s`(`2.49×`, HBM2 루프라인 `72.5%`, GEMV `89.6%` HBM2), 2× V100 TP2 `31.11 → 74.39 tok/s`(`2.39×`), 1× V100 4K 프리필 `152.4 → 626.2 tok/s`(`4.11×`), 2× V100 TP2 4K `296.6 → 1,133.3 tok/s`(`3.82×`), `C=2` 서빙 `55.90 / 75.60 tok/s`(`7.62× / 9.00×`), `C=4` `66.48`(`5.13×`), `C=8` `78.65`(`3.75×`), 64코어 EPYC 7452 8-way AVX2 오프로드(`65.1%` FFN) `0.42 → 9.60 tok/s`(E2E `22.9×`, CPU 커널 `33.4×`).
+- **네이티브 Hopper (`sm_90a`) 팩, 12-포크 생태계 및 H100 Cycle 5 루프라인 수렴 (`src/arch/hopper/`, `fork/profiles/hopperxceed*.cmake`)**:
+  - `HopperXceed`(`vx`)와 경량 `HopperXceed-Dense`(`hxd` + `vx`)를 추가해 결정론적 SSOT 팬아웃을 **12개 포크**(`6 MoE + 6 Dense`, `tests/test_export_fork.py` `12/12` 통과)로 확장하고 12개 프로필·`src/core/version.h`·`CMakeLists.txt`를 `1.1.0`으로 상향했습니다.
+  - 3-WG `128×128` 핑퐁 모놀리식 WGMMA(`FP8`/`INT8`/`FP16`, `STL=0`, C7514 0건), 동적 `dlopen` TMA 2D(`libcuda.so` 링크 의존성 제로), 228 KiB SMEM FA3/MLA, 네이티브 `W4A8-FP8`(`NVFP4`/`MXFP4` -> E4M3 WGMMA), `FP8 E4M3` KV 어텐션, 그룹 `MXFP4` MoE QGMMA(`kBN=128`, 융합 스무스-tanh 클램프 `ReLU^2` Down, `amax > 1e-30f` 서브노멀 가드), PDL(`griddepcontrol`), 50 MiB L2 영속성(`VX_HOPPER_*`), 스트림 바인딩 스트립 스크래치를 구현했습니다.
+  - 실물 1× H100 80GB HBM3 SXM5 검증(`CUPTI dropped=0`, `STL=0`, `37/37` CTest `47.02 s`, kcheck `0 failure(s)`): `Muse-30B FITQ 2.0` 4K/16K/32K `9,883.1 / 8,960.1 / 8,095.9 tok/s`(`5.80×/5.35×/4.94×`), `M=1` `125.71`, `C=16` `677.23 / 764.40`; `Muse-30B NVFP4-SP` 4K `10,067.4`(`5.41×`), `M=1` `84.76`(`3.85×`), `C=16` `789.15 / 870.93`; `Qwen4-35B FITQ 3.4bpw` 4K `21,598.8`(`+20.0%`), 무손실 `DFlash2-B16` EN Struct `671.62`(`E[τ]=9.07`), EN `T=0.7` Code `640.66`(`9.77`), KO Struct `630.33`(`8.47`); `NemoChonk-Nano-95B MXFP4` 4K `9,933.2`(`5.03×`), `T=0.0` `200.64`.
+- **40-GPU Silicon Atlas Wave 1–4 (`src/arch/blackwell/bw_{tma_reduce,datacenter_policy,tcgen05_sm100}.*`, `vx-silicon-atlas-policy-fixture`, `vx-blackwell-wave4-policy-fixture`)**:
+  - 통합 런타임 실리콘 텔레메트리(`l2_bytes`, `optin_smem_bytes`, `<30 us` `acc_f32_halved` 동적 마이크로 프로브, 정밀 HBM/GDDR 대역폭, `B300 Ultra sm_103a`), 하드웨어 1D TMA Reduce-Add Split-K(`sm_90a/100a/103a/120a`, fail-closed 결정론 폴백), 소비자 `sm_120a` 단위 스케일 UE8M0(`0x7F7F7F7F`) `MXFP8` `2.00×` 감사 및 FP6 `0.50×` 경계 게이팅, 데이터센터 `sm_100a`/`sm_103a` `tcgen05`/TMEM(`227 KiB` SMEM, 2-WG `LDTM`, UTCCP 스케일 팩터 레이아웃, CLC, `2× MUFU.EX2`, PTX ISA 8.7/8.8 가드 Ultra `K=96` FP4)을 구현했습니다.
+- **Phase 1 루프라인, RTX 3090 회귀 7건 수정 및 커뮤니티 PR 3건**:
+  - 네이티브 `Gemma4Moe` `sm_70`/`sm_120a` 커널, `SuperChunk-Auto`, CUDA 13 `cudaMemcpyBatchAsync` 래퍼, 빌드 타임 `cuobjdump` 커널 스택 래칫(`vx-kernel-stack-ratchet`), 무손실 2-bit 드래프트 헤드 프록시(`head_proxy.cuh`), 융합 32-슬라이스 `topk_sliced.cuh`, 오프로드/서빙 5-팩(`vx-phase1-roofline-fixture`), RTX 3090 `v1.0.1` 회귀 7건(`A1–A4`, `B1–B3`) 정밀 수정, `THIRD_PARTY_NOTICES.md`의 `Morrowmake/fitq` / `sparkDash` / `VTQ` / `stb` 고지를 반영했습니다.
+  - **`@USSUERNAME`**(`CUDAXceed#16`: Volta `sm_70` Q4_K 배치 서빙 정합성, TC MMQ/DFlash 가속, Muse RoPE 및 top-p 파티션), **`@whguswka`**(`CUDAXceed#17`: Mistral 5 장문 MoE 및 DSA 분할/압축 + MXFP4 슈퍼청크/TC MoE 커널), **`@SINANJJ-tech`**(`VoltaXceed#76`: 고속 `VTQ_T4` CPU 엑스퍼트, 안전 로딩 및 단일 V100 512K 품질 향상)를 통합했습니다.
 
 ### 简体中文
 
-- **与 `CUDAXceed v1.0.0` SSOT 确定性同步**：**AmpereXceed**（Ampere `sm_80 / sm_86`，完整 MoE/混合架构 + 通用 Dense/VLM，`CX_ARCH_PACKS=ampere;portable`，二进制 `vx`）正式 `v1.0.0` 大版本发布。
-- **架构收敛与量化支持**：交付经实测验证的 Official FITQ 1.0 (`128×128 IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF、4 语种完整 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE` 与 `THIRD_PARTY_NOTICES.md`。
-- **完整质量门禁验证**：通过上游 Linux 6 架构（`247/247` 目标，`-DVX_WERROR=ON`）与 Windows MSVC `/W4 /WX`（`236/236` 目标）、`30/30` CTest、`178/178` 3-Lane 端到端 QA（`0 failed`）及 Codex PR 审查门禁 v2.1（`gpt-6.3-astra`，`P0=0 / P1=0`）。
-- **后续 `v1.1` 路线图**：专用 **`FITQ 2.0`** 量化格式支持已排期在即将发布的 **`v1.1`** 补丁/次版本中落地。
+**CUDAXceed v1.1.0** 正式在 Dense/MoE/AVX2 全路径交付专用 **`FITQ 2.0`** 量化引擎，推出原生 **Hopper（`sm_90a`）** 架构包与 **`HopperXceed`** / **`HopperXceed-Dense`**（**12 分支**生态），落地 **40-GPU Silicon Atlas Wave 1–4**（含 Blackwell `sm_100a`/`sm_103a` `tcgen05`/TMEM 与 1D TMA Reduce-Add Split-K），纳入 **Phase 1 屋顶线**加速与 **7 项 RTX 3090 回归修复**，并合入 **3 个社区 PR**。
+
+- **专用 `FITQ 2.0` 量化引擎（`Container v2`、15 格状编码、Block-128 A8、Dense + MoE + AVX2）**：
+  - 新增完整 `FITQ 2.0` 编解码器（`fq0p5..fq6` + `plain8`）、Container v2 读取器、Dense/TP2/视觉/DFlash-2 与 MoE（`qwen4exp`、`ds41`）运行时、Muse `to=self` 推理拆分及一致性测试夹具（`vx-fitq2-conformance-fixture`、`vx-fitq2-moe-fixture`）。
+  - 在 Volta `sm_70` 完成物理屋顶线收敛（`sm_70`/`sm_86` `296` Dense + `119` MoE 内核 `0 B` 溢出）：1× V100 `Muse-Glimmer-1.5-30B` `M=1` `20.81 → 51.80 tok/s`（`2.49×`，HBM2 屋顶线 `72.5%`，GEMV `89.6%` HBM2）、2× V100 TP2 `31.11 → 74.39 tok/s`（`2.39×`）、1× V100 4K 预填充 `152.4 → 626.2 tok/s`（`4.11×`）、2× V100 TP2 4K `296.6 → 1,133.3 tok/s`（`3.82×`）、`C=2` 服务 `55.90 / 75.60 tok/s`（`7.62× / 9.00×`）、`C=4` `66.48`（`5.13×`）、`C=8` `78.65`（`3.75×`）及 64 核 EPYC 7452 8 路 AVX2 卸载（`65.1%` FFN）`0.42 → 9.60 tok/s`（端到端 `22.9×`，CPU 内核 `33.4×`）。
+- **原生 Hopper（`sm_90a`）包、12 分支生态与 H100 Cycle 5 屋顶线收敛（`src/arch/hopper/`、`fork/profiles/hopperxceed*.cmake`）**：
+  - 新增 `HopperXceed`（`vx`）与精简 `HopperXceed-Dense`（`hxd` + `vx`），将确定性 SSOT 导出扩展至 **12 个分支**（`6 MoE + 6 Dense`，`tests/test_export_fork.py` `12/12` 通过），并将全部 12 份配置、`src/core/version.h` 与 `CMakeLists.txt` 升级至 `1.1.0`。
+  - 实现 3-WG `128×128` 乒乓单体 WGMMA（`FP8`/`INT8`/`FP16`，`STL=0`，零 C7514）、动态 `dlopen` TMA 2D（零 `libcuda.so` 链接依赖）、228 KiB SMEM FA3/MLA、原生 `W4A8-FP8`（`NVFP4`/`MXFP4` -> E4M3 WGMMA）、`FP8 E4M3` KV 注意力、分组 `MXFP4` MoE QGMMA（`kBN=128`，融合平滑 tanh 截断 `ReLU^2` Down，`amax > 1e-30f` 次正规数保护）、PDL（`griddepcontrol`）、50 MiB L2 驻留（`VX_HOPPER_*`）与流绑定条带暂存。
+  - 在真机 1× H100 80GB HBM3 SXM5 完成验证（`CUPTI dropped=0`、`STL=0`、`37/37` CTest `47.02 s`、kcheck `0 failure(s)`）：`Muse-30B FITQ 2.0` 4K/16K/32K `9,883.1 / 8,960.1 / 8,095.9 tok/s`（`5.80×/5.35×/4.94×`），`M=1` `125.71`，`C=16` `677.23 / 764.40`；`Muse-30B NVFP4-SP` 4K `10,067.4`（`5.41×`），`M=1` `84.76`（`3.85×`），`C=16` `789.15 / 870.93`；`Qwen4-35B FITQ 3.4bpw` 4K `21,598.8`（`+20.0%`），无损 `DFlash2-B16` EN Struct `671.62`（`E[τ]=9.07`）、EN `T=0.7` Code `640.66`（`9.77`）、KO Struct `630.33`（`8.47`）；`NemoChonk-Nano-95B MXFP4` 4K `9,933.2`（`5.03×`），`T=0.0` `200.64`。
+- **40-GPU Silicon Atlas Wave 1–4（`src/arch/blackwell/bw_{tma_reduce,datacenter_policy,tcgen05_sm100}.*`、`vx-silicon-atlas-policy-fixture`、`vx-blackwell-wave4-policy-fixture`）**：
+  - 统一运行时硅片遥测（`l2_bytes`、`optin_smem_bytes`、`<30 us` `acc_f32_halved` 动态微探针、精确 HBM/GDDR 带宽、`B300 Ultra sm_103a`）、硬件 1D TMA Reduce-Add Split-K（`sm_90a/100a/103a/120a`，fail-closed 确定性回退）、消费级 `sm_120a` 单位缩放 UE8M0（`0x7F7F7F7F`）`MXFP8` `2.00×` 审计与 FP6 `0.50×` 边界门控，以及数据中心 `sm_100a`/`sm_103a` `tcgen05`/TMEM（`227 KiB` SMEM、2-WG `LDTM`、UTCCP 缩放因子布局、CLC、`2× MUFU.EX2`、受 PTX ISA 8.7/8.8 保护的 Ultra `K=96` FP4）。
+- **Phase 1 屋顶线、7 项 RTX 3090 修复与 3 个社区 PR**：
+  - 新增原生 `Gemma4Moe` `sm_70`/`sm_120a` 内核、`SuperChunk-Auto`、CUDA 13 `cudaMemcpyBatchAsync` 封装、构建期 `cuobjdump` 内核栈棘轮（`vx-kernel-stack-ratchet`）、无损 2-bit 草稿头代理（`head_proxy.cuh`）、融合 32 切片 `topk_sliced.cuh` 与卸载/服务五件套（`vx-phase1-roofline-fixture`），完成 7 项 RTX 3090 `v1.0.1` 回归修复（`A1–A4`、`B1–B3`），并在 `THIRD_PARTY_NOTICES.md` 补充 `Morrowmake/fitq` / `sparkDash` / `VTQ` / `stb` 归属声明。
+  - 合入 **`@USSUERNAME`**（`CUDAXceed#16`：Volta `sm_70` Q4_K 批处理服务一致性、TC MMQ/DFlash 加速、Muse RoPE 与 top-p 分区）、**`@whguswka`**（`CUDAXceed#17`：Mistral 5 长上下文 MoE 与 DSA 拆分/压缩 + MXFP4 超级分块/TC MoE 内核）与 **`@SINANJJ-tech`**（`VoltaXceed#76`：更快的 `VTQ_T4` CPU 专家、更安全的加载与单卡 V100 512K 质量提升）。
 
 ### 日本語
 
-- **`CUDAXceed v1.0.0` SSOT との決定論的同期**：**AmpereXceed**（Ampere `sm_80 / sm_86`、フル MoE/ハイブリッド + 汎用 Dense/VLM、`CX_ARCH_PACKS=ampere;portable`、バイナリ `vx`）の正式 `v1.0.0` メジャーリリースです。
-- **アーキテクチャ収束と量子化対応**：検証済みの Official FITQ 1.0 (`128×128 IMMA`, INT4 TC), FITQ-128, VTQ 1.0, 30+ GGUF、4 言語完全 README（`README.md`、`README.ko.md`、`README.zh-CN.md`、`README.ja.md`）、MIT `LICENSE`、および `THIRD_PARTY_NOTICES.md` を同梱します。
-- **品質ゲート検証完了**：アップストリーム Linux 6 アーキテクチャ（`247/247` ターゲット、`-DVX_WERROR=ON`）および Windows MSVC `/W4 /WX`（`236/236` ターゲット）、`30/30` CTest、`178/178` 3-Lane E2E QA（`0 failed`）、Codex PR レビューゲート v2.1（`gpt-6.3-astra`、`P0=0 / P1=0`）を通過しました。
-- **次期 `v1.1` ロードマップ**：専用 **`FITQ 2.0`** 量子化フォーマットサポートは次期 **`v1.1`** パッチ/マイナーリリースで導入予定です。
+**CUDAXceed v1.1.0** は、Dense/MoE/AVX2 全域向けの専用 **`FITQ 2.0`** 量子化エンジンを正式搭載し、ネイティブ **Hopper（`sm_90a`）** アーキテクチャパックと **`HopperXceed`** / **`HopperXceed-Dense`**（**12 フォーク**エコシステム）を導入するとともに、**40-GPU Silicon Atlas Wave 1–4**（Blackwell `sm_100a`/`sm_103a` `tcgen05`/TMEM および 1D TMA Reduce-Add Split-K を含む）、**Phase 1 ルーフライン**高速化、**RTX 3090 リグレッション 7 件修正**、**コミュニティ PR 3 件**を統合したマイナーリリースです。
+
+- **専用 `FITQ 2.0` 量子化エンジン（`Container v2`、15 トレリスコード、Block-128 A8、Dense + MoE + AVX2）**：
+  - 完全な `FITQ 2.0` コーデック（`fq0p5..fq6` + `plain8`）、Container v2 リーダー、Dense/TP2/Vision/DFlash-2・MoE（`qwen4exp`、`ds41`）ランタイム、Muse `to=self` 推論分離、および適合性フィクスチャ（`vx-fitq2-conformance-fixture`、`vx-fitq2-moe-fixture`）を追加。
+  - Volta `sm_70` 物理ルーフライン収束（`sm_70`/`sm_86` `296` Dense + `119` MoE カーネル `0 B` スピル）：1× V100 `Muse-Glimmer-1.5-30B` `M=1` `20.81 → 51.80 tok/s`（`2.49×`、HBM2 ルーフライン `72.5%`、GEMV `89.6%` HBM2）、2× V100 TP2 `31.11 → 74.39 tok/s`（`2.39×`）、1× V100 4K プリフィル `152.4 → 626.2 tok/s`（`4.11×`）、2× V100 TP2 4K `296.6 → 1,133.3 tok/s`（`3.82×`）、`C=2` サービング `55.90 / 75.60 tok/s`（`7.62× / 9.00×`）、`C=4` `66.48`（`5.13×`）、`C=8` `78.65`（`3.75×`）、64 コア EPYC 7452 8-way AVX2 オフロード（`65.1%` FFN）`0.42 → 9.60 tok/s`（E2E `22.9×`、CPU カーネル `33.4×`）。
+- **ネイティブ Hopper（`sm_90a`）パック・12 フォーク構成・H100 Cycle 5 ルーフライン収束（`src/arch/hopper/`、`fork/profiles/hopperxceed*.cmake`）**：
+  - `HopperXceed`（`vx`）と軽量 `HopperXceed-Dense`（`hxd` + `vx`）を追加し、決定論的 SSOT ファンアウトを **12 フォーク**（`6 MoE + 6 Dense`、`tests/test_export_fork.py` `12/12` 合格）へ拡張、全 12 プロファイル・`src/core/version.h`・`CMakeLists.txt` を `1.1.0` に更新。
+  - 3-WG `128×128` ピンポン単一 WGMMA（`FP8`/`INT8`/`FP16`、`STL=0`、C7514 ゼロ）、動的 `dlopen` TMA 2D（`libcuda.so` リンク依存ゼロ）、228 KiB SMEM FA3/MLA、ネイティブ `W4A8-FP8`（`NVFP4`/`MXFP4` -> E4M3 WGMMA）、`FP8 E4M3` KV アテンション、グループ化 `MXFP4` MoE QGMMA（`kBN=128`、融合スムーズ tanh クランプ `ReLU^2` Down、`amax > 1e-30f` 非正規化数ガード）、PDL（`griddepcontrol`）、50 MiB L2 常駐（`VX_HOPPER_*`）、およびストリーム結合ストリップスクラッチを実装。
+  - 実機 1× H100 80GB HBM3 SXM5 検証済み（`CUPTI dropped=0`、`STL=0`、`37/37` CTest `47.02 s`、kcheck `0 failure(s)`）：`Muse-30B FITQ 2.0` 4K/16K/32K `9,883.1 / 8,960.1 / 8,095.9 tok/s`（`5.80×/5.35×/4.94×`）、`M=1` `125.71`、`C=16` `677.23 / 764.40`；`Muse-30B NVFP4-SP` 4K `10,067.4`（`5.41×`）、`M=1` `84.76`（`3.85×`）、`C=16` `789.15 / 870.93`；`Qwen4-35B FITQ 3.4bpw` 4K `21,598.8`（`+20.0%`）、ロスレス `DFlash2-B16` EN Struct `671.62`（`E[τ]=9.07`）、EN `T=0.7` Code `640.66`（`9.77`）、KO Struct `630.33`（`8.47`）；`NemoChonk-Nano-95B MXFP4` 4K `9,933.2`（`5.03×`）、`T=0.0` `200.64`。
+- **40-GPU Silicon Atlas Wave 1–4（`src/arch/blackwell/bw_{tma_reduce,datacenter_policy,tcgen05_sm100}.*`、`vx-silicon-atlas-policy-fixture`、`vx-blackwell-wave4-policy-fixture`）**：
+  - 統合ランタイムシリコンテレメトリ（`l2_bytes`、`optin_smem_bytes`、`<30 us` `acc_f32_halved` 動的マイクロプローブ、正確な HBM/GDDR 帯域、`B300 Ultra sm_103a`）、ハードウェア 1D TMA Reduce-Add Split-K（`sm_90a/100a/103a/120a`、fail-closed 決定論フォールバック）、コンシューマ `sm_120a` 単位スケール UE8M0（`0x7F7F7F7F`）`MXFP8` `2.00×` 監査 + FP6 `0.50×` 境界ゲート、およびデータセンター `sm_100a`/`sm_103a` `tcgen05`/TMEM（`227 KiB` SMEM、2-WG `LDTM`、UTCCP スケールファクタ配置、CLC、`2× MUFU.EX2`、PTX ISA 8.7/8.8 ガード付き Ultra `K=96` FP4）を実装。
+- **Phase 1 ルーフライン・RTX 3090 7 件修正・コミュニティ PR 3 件**：
+  - ネイティブ `Gemma4Moe` `sm_70`/`sm_120a` カーネル、`SuperChunk-Auto`、CUDA 13 `cudaMemcpyBatchAsync` ラッパー、ビルド時 `cuobjdump` カーネルスタックラチェット（`vx-kernel-stack-ratchet`）、ロスレス 2-bit ドラフトヘッドプロキシ（`head_proxy.cuh`）、融合 32 スライス `topk_sliced.cuh`、オフロード／サービング 5 パック（`vx-phase1-roofline-fixture`）、RTX 3090 `v1.0.1` リグレッション 7 件修正（`A1–A4`、`B1–B3`）、および `THIRD_PARTY_NOTICES.md` の `Morrowmake/fitq` / `sparkDash` / `VTQ` / `stb` 帰属表記を追加。
+  - **`@USSUERNAME`**（`CUDAXceed#16`：Volta `sm_70` Q4_K バッチサービング整合性、TC MMQ/DFlash 高速化、Muse RoPE・top-p パーティション）、**`@whguswka`**（`CUDAXceed#17`：Mistral 5 長文 MoE・DSA 分割／圧縮 + MXFP4 スーパーチャンク／TC MoE カーネル）、**`@SINANJJ-tech`**（`VoltaXceed#76`：高速 `VTQ_T4` CPU エキスパート、安全ロードおよび単一 V100 512K 品質改善）を統合。
 
 ---
 
-## [0.7.3] - 2026-12-23
+## [1.0.1] - 2026-12-26 — All-In-One 7-Arch Linux CUDA Tarball, Community GGUF Kernels & Agentic Serving Hardening
 
-### English — Mistral 5 Ampere `sm_86` Waves 1–6: Flash-422B & Nano-95B Kernels, AVX-VNNI, Prompt-Seeded LRU + `MissBurstBudget`, Zero-Copy Mapped GPU↔CPU Handoff & WDDM Offload Tuning (PR #52, PR #53)
+> Full 4-language release notes:
+> **[RELEASE_NOTES_v1.0.1.md](docs/RELEASE_NOTES_v1.0.1.md)** ([한국어](docs/RELEASE_NOTES_v1.0.1.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.0.1.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.0.1.ja.md))
 
-- **Mistral 5 Waves 1–5 Ampere `sm_86` Kernel & Offload Overhaul (PR #52)**:
-  - **Flash-422B & Nano-95B Kernels**: Generalized `K <= 8192` FWHT, `Q_l = 32` MQA 256-thread tiling, zero-spill `concat2`/`rot`, Gram-16L GDP prefill, Double-FP16 TC MQA decode, FITQ 1.0 `cp.async` pipelining, `plain8` `cp.async` 32× coalesced SMEM epilogue, branchless SIMD `t5` decode, and `match_any` DSA Top-K.
-  - **Offload & System Efficiency**: Popularity-per-byte VRAM+RAM expert packing, `AVX-512VL+VNNI` 256-bit CPU hybrid kernels, Shortcut-MoE overlap (`VX_M5_OVERLAP_SC`), 32K single-sweep Layer-First super-chunk prefill (`VX_M5_SUPER_CHUNK`), `PrefetchVirtualMemory` + token-embedding LRU, Linux high-RAM pinning guard (`VX_M5_PIN_PCT`), `drop_cache`, and `K32V16` prefill FP32-K fidelity preservation.
-- **Mistral 5 Wave 6 Hybrid Offload, Zero-Copy Mapped Handoff & WDDM Tuning (PR #53)**:
-  - **Intel VEX `AVX-VNNI` + Single-Source `.inl` Deduplication** (`src/mistral5/mistral5_fitq1_cpu.{h,cpp}`, `*_tile.inl`, `*_vnni.inl`): Runtime-dispatched `_mm256_dpbusd_avx_epi32` (`CpuIsa::AvxVnni`) alongside `AVX-512VL+VNNI` and `AVX2`, sharing one 7-code 16×16 tile decoder and VNNI GEMM microkernel source.
-  - **Zero-Extra-DMA Prompt-Seeded VRAM LRU + Per-Layer `MissBurstBudget`** (`src/mistral5/mistral5_engine.cu`): Unified `W == 1` / `W > 1` decode/verify LRU planner (`plan_lru_decode_misses`) with `MissBurstState` promotion throttling and shared regular + super-chunk prefill VRAM seeding (`plan_prefill_lru_seed`).
-  - **Zero-Copy Mapped Pinned GPU↔CPU Handoff + Coherent Reduce + WDDM Offload Tuning** (`src/mistral5/mistral5_kernels.{cuh,cu}`, `src/mistral5/mistral5_engine.cu`):
-    - Zero-spill (`0 B` stack / `0 B` spill) `m5_publish_router_mapped_kernel` & `m5_publish_z_a8_mapped_kernel` (`st.global.wt.u32`) and coherent `ld.global.cv` direct host reduction in `m5_moe_reduce_cells_kernel` / `m5_add_inplace_kernel<true>`.
-    - Unified `publish_router_handoff` / `publish_z_a8_handoff` helpers with `RankCtx::z_d2h_pending` cross-stream event serialization (`copy_stream` → `stream`).
-    - Added `flush_wddm_stream` (`#ifdef _WIN32` `cudaStreamQuery`) after `prelaunch_shortcut_moe` and before CPU hybrid joins, and auto-disabled 1-layer MTP CUDA graphs on Windows WDDM offload (`prop.tccDriver == 0 && !all_resident`) to avoid WDDM VRAM paging (preserving Linux, TCC, 100%-resident WDDM, and explicit `VX_M5_GRAPH=1`).
-- **Benchmarks & Verification (RTX 3060 12GB WDDM, `NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw`, 8.9% VRAM)**:
-  - `sparkDash/code_c1`: warm GOLD **`13.54 → 24.14–32.83 tok/s`** (`1.78×–2.42×`), cold `rep 0` **`4.41 → 10.49–16.71 tok/s`** (`2.38×–3.79×`), cold TTFT **`5,735 → 3,268–3,510 ms`**, min TTFT **`830 → 577–599 ms`**.
-  - `sparkDash/structured_c1`: warm GOLD **`35.08 → 42.06–48.02 tok/s`** (`105.8–116.2 ms/win`), cold `rep 0` **`9.65 → 18.28–22.08 tok/s`**, cold TTFT **`3,953 → 1,845–2,252 ms`**.
-  - `sparkDash/prose_c1`: warm GOLD **`19.94 tok/s`** (`78.6 ms/win`, min TTFT `549 ms`); `vx-prefill` 4K (`en_4k.tok --ctx 4608`): **`1,010.8 tok/s`** Best-of-3 (`0` failures).
-  - Builds & Tests: Windows MSVC 17.14 + CUDA 13.5 `sm_86` (`-DVX_WERROR=ON`) 0 warnings/errors, Linux x86_64 Host CI PASS, `CTest` **14/14 PASS**, `vx gpu-kcheck --synthetic` **0 failures** (incl. Test 12 cross-stream 8-iter spin & 5-iter coherent reduce), Codex PR Review Gate (`gpt-6.3-astra`, `max`) **`# READY TO MERGE` (P0=0, P1=0)** on both PR #52 and PR #53.
+### English
 
-### 한국어 — Mistral 5 Ampere `sm_86` Waves 1–6: Flash-422B & Nano-95B 커널, AVX-VNNI, 프롬프트 시드 LRU + `MissBurstBudget`, 제로카피 Mapped GPU↔CPU 핸드오프 & WDDM 오프로드 튜닝 (PR #52, PR #53)
+**CUDAXceed v1.0.1** is a coordinated ecosystem patch release across `CUDAXceed` and all **10 specialized derivative repositories** (`VoltaXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed`, and all five lean `*-Dense` forks).
 
-- **Mistral 5 Waves 1–5 Ampere `sm_86` 커널·오프로드 대개편 (PR #52)**:
-  - **Flash-422B & Nano-95B 커널**: `K <= 8192` FWHT 일반화, `Q_l = 32` MQA 256-스레드 타일링, 0-스필 `concat2`/`rot`, Gram-16L GDP 프리필, Double-FP16 TC MQA 디코드, FITQ 1.0 `cp.async` 파이프라이닝, `plain8` `cp.async` 32× 병합 SMEM 에필로그, 분기 없는 SIMD `t5` 디코드, `match_any` DSA Top-K 적용.
-  - **오프로드 · 시스템 효율**: 바이트당 인기도(pop/byte) 기반 VRAM+RAM 패킹, `AVX-512VL+VNNI` 256-bit CPU 하이브리드 커널, Shortcut-MoE 중첩(`VX_M5_OVERLAP_SC`), 32K 1-스윕 Layer-First 슈퍼청크 프리필(`VX_M5_SUPER_CHUNK`), `PrefetchVirtualMemory` + 토큰 임베딩 LRU, Linux 대용량 RAM 핀 상한 가드(`VX_M5_PIN_PCT`), `drop_cache`, `K32V16` 프리필 FP32-K 정밀도 보존.
-- **Mistral 5 Wave 6 하이브리드 오프로드, 제로카피 Mapped 핸드오프 & WDDM 튜닝 (PR #53)**:
-  - **Intel VEX `AVX-VNNI` + 단일 소스 `.inl` 중복 제거** (`src/mistral5/mistral5_fitq1_cpu.{h,cpp}`, `*_tile.inl`, `*_vnni.inl`): `AVX-512VL+VNNI`·`AVX2`와 함께 런타임 분기 `_mm256_dpbusd_avx_epi32`(`CpuIsa::AvxVnni`)를 추가하고 7종 16×16 타일 디코더와 VNNI GEMM 마이크로커널을 단일 소스로 통합.
-  - **추가 DMA 없는 프롬프트 시드 VRAM LRU + 레이어별 `MissBurstBudget`** (`src/mistral5/mistral5_engine.cu`): `MissBurstState` 버스트 승격 제한을 포함한 `W == 1` / `W > 1` 공용 디코드/검증 LRU 플래너(`plan_lru_decode_misses`) 및 일반·슈퍼청크 프리필 공용 VRAM 시더(`plan_prefill_lru_seed`) 구현.
-  - **제로카피 Mapped Pinned GPU↔CPU 핸드오프 + Coherent Reduce + WDDM 오프로드 튜닝** (`src/mistral5/mistral5_kernels.{cuh,cu}`, `src/mistral5/mistral5_engine.cu`):
-    - 스필 `0 B` (`0 B` 스택 / `0 B` 스필) `m5_publish_router_mapped_kernel`·`m5_publish_z_a8_mapped_kernel`(`st.global.wt.u32`) 및 `m5_moe_reduce_cells_kernel`·`m5_add_inplace_kernel<true>`의 `ld.global.cv` 일관성 직접 호스트 리덕션 추가.
-    - 공용 `publish_router_handoff` / `publish_z_a8_handoff` 헬퍼와 `RankCtx::z_d2h_pending` 크로스-스트림 이벤트 직렬화(`copy_stream` → `stream`) 구현.
-    - `prelaunch_shortcut_moe` 직후와 CPU 하이브리드 합류 직전에 `flush_wddm_stream`(`#ifdef _WIN32` `cudaStreamQuery`)을 추가하고, Windows WDDM 오프로드(`prop.tccDriver == 0 && !all_resident`)에서 WDDM VRAM 페이징을 유발하는 1레이어 MTP CUDA 그래프를 기본 비활성화(Linux·TCC·100% 상주 WDDM·명시적 `VX_M5_GRAPH=1`은 유지).
-- **실측 벤치마크 및 검증 (RTX 3060 12GB WDDM, `NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw`, VRAM 8.9%)**:
-  - `sparkDash/code_c1`: 웜 GOLD **`13.54 → 24.14–32.83 tok/s`**(`1.78×–2.42×`), 콜드 `rep 0` **`4.41 → 10.49–16.71 tok/s`**(`2.38×–3.79×`), 콜드 TTFT **`5,735 → 3,268–3,510 ms`**, 최소 TTFT **`830 → 577–599 ms`**.
-  - `sparkDash/structured_c1`: 웜 GOLD **`35.08 → 42.06–48.02 tok/s`**(`105.8–116.2 ms/win`), 콜드 `rep 0` **`9.65 → 18.28–22.08 tok/s`**, 콜드 TTFT **`3,953 → 1,845–2,252 ms`**.
-  - `sparkDash/prose_c1`: 웜 GOLD **`19.94 tok/s`**(`78.6 ms/win`, 최소 TTFT `549 ms`); `vx-prefill` 4K (`en_4k.tok --ctx 4608`): **`1,010.8 tok/s`** Best-of-3(오류 `0`건).
-  - 빌드 및 테스트: Windows MSVC 17.14 + CUDA 13.5 `sm_86`(`-DVX_WERROR=ON`) 경고/오류 0건, Linux x86_64 Host CI PASS, `CTest` **14/14 PASS**, `vx gpu-kcheck --synthetic` **0 failures**(Test 12 크로스-스트림 8회 스핀·5회 일관성 리덕션 포함), PR #52·PR #53 모두 Codex PR Review Gate(`gpt-6.3-astra`, `max`) **`# READY TO MERGE` (P0=0, P1=0)** 통과.
+- **Single All-In-One 7-Arch Portable Linux CUDA Tarball (`499.99 MiB << 2 GiB`) & Release DX**:
+  - **Multicall `vx` + Fatbin Compression (`VX_MULTICALL=ON` on Unix, `VX_CUDA_FATBIN_COMPRESS=ON`, `src/cli/multicall.h`, `CMakeLists.txt`, `scripts/export_fork.py`)**: Consolidated `vx-serve`, `vx-spec`, `vx-tier`, and `vx-prefill` into one `bin/vx` (`545.55 MiB` across 7 SMs) with 2-byte relative symlinks `-> vx` and `--compress-mode=size` (CUDA `>= 12.9`; `-Xfatbin=-compress-all` on older CUDA), eliminating 5× fatbin duplication (Windows keeps standalone `.exe` targets with `VX_MULTICALL=OFF` while compiling `VX_MULTICALL_EMBED=1` under MSVC `/W4 /WX`, compressed `vx.exe` = `101.03 MiB`; `CX_MODEL_SCOPE=dense` forks unaffected).
+  - **All-In-One Linux Packaging & 4-Shard Parallel CI (`.github/workflows/release.yml`, `scripts/ci_cuda_shard.py`, `scripts/install.sh`)**: Replaced Linux 4-pack split with ONE 7-arch tarball `cudaxceed-<tag>-linux-x86_64-cuda12.9.tar.gz` (`sm_70, sm_75, sm_80, sm_86, sm_89, sm_90a, sm_120a`, `499.99 MiB`, `glibc <= 2.35`, static `libstdc++`) for out-of-the-box heterogeneous multi-GPU setups, built via deterministic 4-shard `.cu.o` compilation (`0` CUDA rebuilds) feeding a single link/CTest/package job; Windows CI retains the 4-pack + host `.zip` matrix (`--compress-mode=size`, `<2 GiB` each); `scripts/install.sh` preserves symlinks via `readlink` + `ln -snf` with `--`-guarded `grep` across all 11 repos.
+  - **CLI, `vx pull` & Auto-Discovery**: Added centralized `src/core/version.h` (`1.0.1`) and bumped all 10 `fork/profiles/*.cmake`; unified 4/5/6-digit split GGUF regex + fail-closed `1..N` checks in `scripts/vx_pull.py` & `bundle_hub.cpp`; canonicalized CLI aliases before `--config` merge (`src/serve/cli.cpp`); normalized `--kv`/`--kv-mode` (`int4`, `i4`, `kv_fp16`, `kv_int8`, `kv_q4`, `f32`, `k32`) before Dense delegation; added shared `prepare_cli_drafter()` / `init_dflash_drafter_or_fallback()` checking `is_dflash_safetensors_dir()` before GGUF open across `run`/`serve`/`chat`/`bench-serve`; included the 4-language 147-checkpoint HF catalog (`a6e40e4`) and single-V100 `Mistral 5` long-context offload speedup (`34196a9`).
+- **Server, Coding Agents & WebUI Hardening (incl. 9/9 Codex R1 Verified P1 Closures)**:
+  - Hardened OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), and Ollama (`/api/chat`, `/api/generate`) with `context_length_exceeded` error codes, strict Qwen4 Jinja `reasoning_effort` normalization (`"none" -> "off"`, `"medium" -> "high"`, `enable_thinking` conflict resolution), fail-closed non-loopback auth (`--api-key` / `VX_API_KEY` or explicit `--allow-unauthenticated`), clean `SIGINT`/`SIGTERM` shutdown (`rc=0`) with active Keep-Alive sockets, and UTF-8 safe truncation (`0 \ufffd`).
+  - Decoupled all 5 Dense SSE paths onto per-request `BoundedStreamQueue` (`kSendTimeoutMs = 30000` in `src/dense/server/openai_server.{h,cpp}`), fixed Gemma 4 `continue_final == true` `Gemma4OutputStreamParser` content-state init, clamped per-slot DFlash `step_adv` in `batch_scheduler.{h,cpp}` to prevent false `503 kv_pool_exhausted`, and published `kv_total_pages`/`kv_free_pages` on the scheduler thread into mutex-protected `SchedStats` for lock-safe `Api::health()` (`tests/serve_protocol_fixture.cpp`: `3,262` checks).
+- **Community GGUF Kernels, Loader, Windows & Multi-GPU Stability**:
+  - Vectorized fast GEMVs for `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `IQ4_NL`, and `Q4_0` (`0 B` spills across all 6 archs; `196/196` Fast-GEMV + `30/30` Suite 7a PASS); Gemma 3 scalar `attention.sliding_window_pattern`; multi-shard GGUF diagnostics; `can_use_gguf_tp()` + PP fallback; `probe_live_pair_link()` heterogeneous BAR1 P2P safety; Windows `fopen_utf8` + VT100 Unicode + `VirtualUnlock` + WDDM 2s TDR queue flush + `ram_probe()` host RAM preflight for DS4.1/HY4/Dense.
+- **Integrated Community PRs (7 Merged PRs from 4 Contributors)**:
+  - **`@bsc00111130-droid`** (`CUDAXceed#13`, `8f21922` / `a08f9c2`), **`@ALLOC20`** (`VoltaXceed-Dense#13`, `e440905b`, resolving `#12`), **`@SINANJJ-tech`** (`CUDAXceed#12`, `d5f5515`), and **`@USSUERNAME`** (`CUDAXceed#10` `b357f1b` / `65e5faf`, `#11` `29f0705` / `e2fc31a`, `#14` `b6b773d`, & `#15` `b55c3cd`).
+- **Verified Dual-Platform Matrix & Roadmap**:
+  - Linux host-only (`157/157` targets, `31/31` CTest) + 7-arch CUDA 12.9 (`242/242` targets, `31/31` CTest, `499.99 MiB` tarball, `0` spills on `sm_70` FlashSpec/AllReduce, live V100 `0 failure(s)`, dual-V100 TP=2 `Qwen3-8B` PIX `78.31` / NV2 `114.24 tok/s`, dual-V100 NV2 + DFlash-2 + Vision-27L `64.47 tok/s` `E[τ]=2.14`, V100 MoE `reasoning_effort` HTTP 200 + `SIGINT` `rc=0`, Dense soak `11/11` PASS) and Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9 (`242/242` steps, `vx.exe` `101.03 MiB`, `30/30` CTest, live RTX 3060 `0 failure(s)`, Korean UTF-8 `fopen_utf8` PASS, non-loopback fail-closed PASS, PowerShell AST `0` errors). Codex PR Review Gate v2.1 (`gpt-6.3-astra`, 3 bounded rounds: R1 `9/9` P1, R2 `4/4` P1, R3 clean session `1` P0 + `7` P1 + `2` P2 closed) + final dual-platform build/CTest & line-by-line Self-Audit **`P0=0 / P1=0`**. Dedicated **`FITQ 2.0`** remains scheduled for **`v1.1`**.
+
+### 한국어
+
+**CUDAXceed v1.0.1**은 `CUDAXceed`와 **10개 특화 파생 저장소 전체**(`VoltaXceed`, `TuringXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed` 및 5개 경량 `*-Dense` 포크)를 함께 갱신하는 첫 생태계 통합 패치 릴리즈입니다.
+
+- **단일 올인원 7-아키텍처 포터블 Linux CUDA 타볼 (`499.99 MiB << 2 GiB`) 및 릴리즈 DX**:
+  - **멀티콜 `vx` + Fatbin 압축 (`VX_MULTICALL=ON` Unix, `VX_CUDA_FATBIN_COMPRESS=ON`, `src/cli/multicall.h`, `CMakeLists.txt`, `scripts/export_fork.py`)**: `vx-serve`, `vx-spec`, `vx-tier`, `vx-prefill`을 단일 `bin/vx`(7-SM `545.55 MiB`) + 2바이트 상대 심볼릭 링크 `-> vx`로 통합하고 `--compress-mode=size`(CUDA `>= 12.9`, 구버전 `-Xfatbin=-compress-all`)를 적용해 5× fatbin 중복을 제거했습니다(Windows는 독립 `.exe` `VX_MULTICALL=OFF` 유지 및 MSVC `/W4 /WX` 아래 `VX_MULTICALL_EMBED=1` 컴파일, 압축 `vx.exe` `101.03 MiB`; `CX_MODEL_SCOPE=dense` 포크 무영향).
+  - **올인원 Linux 패키징 및 4-샤드 병렬 CI (`.github/workflows/release.yml`, `scripts/ci_cuda_shard.py`, `scripts/install.sh`)**: Linux 4-팩 분할을 단일 7-아키텍처 타볼 `cudaxceed-<tag>-linux-x86_64-cuda12.9.tar.gz`(`sm_70, sm_75, sm_80, sm_86, sm_89, sm_90a, sm_120a`, `499.99 MiB`, `glibc <= 2.35`, 정적 `libstdc++`)로 대체해 이종 멀티-GPU 구성을 즉시 지원하며, 결정론적 4-샤드 `.cu.o` 병렬 컴파일(CUDA 재빌드 `0`회)로 단일 링크/CTest/패키징 잡을 구동합니다. Windows CI는 4-팩 + 호스트 `.zip` 매트릭스(`--compress-mode=size`, 각 `<2 GiB`)를 유지하고, `scripts/install.sh`는 `readlink` + `ln -snf` 심볼릭 링크 보존 및 전 11개 저장소 `--` 가드 `grep`을 적용했습니다.
+  - **CLI, `vx pull` 및 자동 탐색**: 통합 `src/core/version.h`(`1.0.1`)와 10개 `fork/profiles/*.cmake` 상향; `scripts/vx_pull.py` · `bundle_hub.cpp`의 4/5/6자리 분할 GGUF 정규식 통합 + fail-closed `1..N` 검증; `--config` 병합 전 CLI 별칭 정규화(`src/serve/cli.cpp`); Dense 위임 전 `--kv`/`--kv-mode`(`int4`, `i4`, `kv_fp16`, `kv_int8`, `kv_q4`, `f32`, `k32`) 정규화; `run`/`serve`/`chat`/`bench-serve` 전반에서 GGUF 오픈 전 `is_dflash_safetensors_dir()`를 확인하는 공용 `prepare_cli_drafter()` / `init_dflash_drafter_or_fallback()`; 4개국어 147종 HF 카탈로그(`a6e40e4`) 및 단일 V100 `Mistral 5` 장문 오프로드 가속(`34196a9`)을 반영했습니다.
+- **서버, 코딩 에이전트 및 WebUI 하드닝 (Codex R1 검증된 P1 9/9건 종결 포함)**:
+  - OpenAI(`/v1/chat/completions`, `/v1/responses`), Anthropic(`/v1/messages`), Ollama(`/api/chat`, `/api/generate`)의 `context_length_exceeded` 오류 코드, 엄격 Qwen4 Jinja `reasoning_effort` 정규화(`"none" -> "off"`, `"medium" -> "high"`, `enable_thinking` 충돌 해소), 비루프백 fail-closed 인증(`--api-key` / `VX_API_KEY` 또는 명시적 `--allow-unauthenticated`), 활성 Keep-Alive 소켓에서의 정상 `SIGINT`/`SIGTERM` 종료(`rc=0`), UTF-8 안전 절단(`0 \ufffd`)을 완료했습니다.
+  - Dense SSE 5개 경로 전체를 요청별 `BoundedStreamQueue`(`src/dense/server/openai_server.{h,cpp}`, `kSendTimeoutMs = 30000`)로 분리했고, Gemma 4 `continue_final == true` `Gemma4OutputStreamParser` 본문 상태 시작 수정, `batch_scheduler.{h,cpp}` 슬롯별 DFlash `step_adv` 클램프(허위 `503 kv_pool_exhausted` 방지), 스케줄러 스레드에서 뮤텍스 보호 `SchedStats`로 `kv_total_pages`/`kv_free_pages`를 게시하는 락-안전 `Api::health()`를 적용했습니다(`tests/serve_protocol_fixture.cpp`: `3,262`건).
+- **커뮤니티 GGUF 커널, 로더, Windows 및 멀티-GPU 안정성**:
+  - `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_XS`, `IQ4_NL`, `Q4_0` 벡터화 고속 GEMV(전 6개 아키텍처 `0 B` 스필; `196/196` Fast-GEMV + `30/30` Suite 7a 통과), Gemma 3 스칼라 `attention.sliding_window_pattern`, 멀티 샤드 GGUF 진단, `can_use_gguf_tp()` + PP 폴백, `probe_live_pair_link()` 이종 BAR1 P2P 안전성, Windows `fopen_utf8` + VT100 유니코드 + `VirtualUnlock` + WDDM 2초 TDR 큐 플러시 + DS4.1/HY4/Dense `ram_probe()` 호스트 RAM 사전 점검을 반영했습니다.
+- **병합된 커뮤니티 PR (기여자 4명, 7건 병합)**:
+  - **`@bsc00111130-droid`**(`CUDAXceed#13`, `8f21922` / `a08f9c2`), **`@ALLOC20`**(`VoltaXceed-Dense#13`, `e440905b`, `#12` 해결), **`@SINANJJ-tech`**(`CUDAXceed#12`, `d5f5515`), **`@USSUERNAME`**(`CUDAXceed#10` `b357f1b` / `65e5faf`, `#11` `29f0705` / `e2fc31a`, `#14` `b6b773d`, `#15` `b55c3cd`).
+- **듀얼 플랫폼 검증 매트릭스 및 로드맵**:
+  - Linux 호스트 전용(`157/157` 타깃, `31/31` CTest) + 7-아키텍처 CUDA 12.9(`242/242` 타깃, `31/31` CTest, `499.99 MiB` 타볼, `sm_70` FlashSpec/AllReduce `0 B` 스필, 실장비 V100 `0 failure(s)`, 듀얼 V100 TP=2 `Qwen3-8B` PIX `78.31` / NV2 `114.24 tok/s`, 듀얼 V100 NV2 + DFlash-2 + Vision-27L `64.47 tok/s` `E[τ]=2.14`, V100 MoE `reasoning_effort` HTTP 200 + `SIGINT` `rc=0`, Dense 소크 `11/11` PASS) 및 Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9(`242/242` 스텝, `vx.exe` `101.03 MiB`, `30/30` CTest, 실장비 RTX 3060 `0 failure(s)`, 한글 UTF-8 `fopen_utf8` PASS, 비루프백 fail-closed PASS, PowerShell AST `0` 오류)를 검증했습니다. Codex PR 리뷰 게이트 v2.1 (`gpt-6.3-astra`, 3라운드 상한: R1 `9/9` P1, R2 `4/4` P1, R3 클린 세션 `1` P0 + `7` P1 + `2` P2 종결) + 최종 듀얼 플랫폼 빌드/CTest 및 라인별 자가검수 **`P0=0 / P1=0`**. 전용 **`FITQ 2.0`**은 예정대로 **`v1.1`**에 반영됩니다.
+
+### 简体中文
+
+**CUDAXceed v1.0.1** 是覆盖 `CUDAXceed` 与全部 **10 个特化派生仓库**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed` 以及 5 个精简 `*-Dense` 分支）的首个生态协同补丁版本。
+
+- **单一全架构 7-SM 便携式 Linux CUDA 发行包（`499.99 MiB << 2 GiB`）与发行体验**：
+  - **多入口 `vx` + Fatbin 压缩（Unix `VX_MULTICALL=ON`、`VX_CUDA_FATBIN_COMPRESS=ON`、`src/cli/multicall.h`、`CMakeLists.txt`、`scripts/export_fork.py`）**：将 `vx-serve`、`vx-spec`、`vx-tier`、`vx-prefill` 整合进单一 `bin/vx`（7-SM `545.55 MiB`）与 2 字节相对符号链接 `-> vx`，并启用 `--compress-mode=size`（CUDA `>= 12.9`，旧版 `-Xfatbin=-compress-all`），消除 5× fatbin 重复体积（Windows 保留独立 `.exe` `VX_MULTICALL=OFF` 并在 MSVC `/W4 /WX` 下编译 `VX_MULTICALL_EMBED=1`，压缩 `vx.exe` `101.03 MiB`；`CX_MODEL_SCOPE=dense` 分支不受影响）。
+  - **Linux 全架构单包与 4 分片并行 CI（`.github/workflows/release.yml`、`scripts/ci_cuda_shard.py`、`scripts/install.sh`）**：以单一 7-SM 发行包 `cudaxceed-<tag>-linux-x86_64-cuda12.9.tar.gz`（`sm_70, sm_75, sm_80, sm_86, sm_89, sm_90a, sm_120a`，`499.99 MiB`，`glibc <= 2.35`，静态 `libstdc++`）取代 Linux 四分包，开箱支持异构多 GPU，并通过确定性 4 分片 `.cu.o` 编译（`0` 次 CUDA 重建）汇聚至单一链接/CTest/打包作业；Windows CI 延续四分包 + 纯主机 `.zip` 矩阵（`--compress-mode=size`，每包 `<2 GiB`）；`scripts/install.sh` 通过 `readlink` + `ln -snf` 保留符号链接并为全部 11 个仓库的 `grep` 增加 `--` 保护。
+  - **CLI、`vx pull` 与自动发现**：引入统一 `src/core/version.h`（`1.0.1`）并升级全部 10 个 `fork/profiles/*.cmake`；在 `scripts/vx_pull.py` 与 `bundle_hub.cpp` 中统一 4/5/6 位分片 GGUF 位数匹配正则 + fail-closed `1..N` 完整性校验；在 `--config` 合并前规范化 CLI 别名（`src/serve/cli.cpp`）；在 Dense 委派前归一化 `--kv`/`--kv-mode`（`int4`、`i4`、`kv_fp16`、`kv_int8`、`kv_q4`、`f32`、`k32`）；在 `run`/`serve`/`chat`/`bench-serve` 中复用 `prepare_cli_drafter()` / `init_dflash_drafter_or_fallback()` 先行检查 `is_dflash_safetensors_dir()`；纳入四语 147 检查点 HF 目录（`a6e40e4`）与单卡 V100 `Mistral 5` 长上下文卸载提速（`34196a9`）。
+- **服务器、编程智能体与 WebUI 加固（含 Codex R1 9/9 已核实 P1 闭环）**：
+  - 加固 OpenAI（`/v1/chat/completions`、`/v1/responses`）、Anthropic（`/v1/messages`）与 Ollama（`/api/chat`、`/api/generate`）并返回 `context_length_exceeded` 错误码，实现严格 Qwen4 Jinja `reasoning_effort` 归一化（`"none" -> "off"`、`"medium" -> "high"`、`enable_thinking` 冲突消除）、非回环 fail-closed 鉴权（`--api-key` / `VX_API_KEY` 或显式 `--allow-unauthenticated`）、活跃 Keep-Alive 连接下 `SIGINT`/`SIGTERM` 干净退出（`rc=0`）以及 UTF-8 安全截断（`0 \ufffd`）。
+  - 将全部 5 条 Dense SSE 路径解耦至每请求 `BoundedStreamQueue`（`src/dense/server/openai_server.{h,cpp}`，`kSendTimeoutMs = 30000`），修复 Gemma 4 `continue_final == true` 时 `Gemma4OutputStreamParser` 正文状态初始化，在 `batch_scheduler.{h,cpp}` 中对每槽位 DFlash `step_adv` 做上界夹紧防止误报 `503 kv_pool_exhausted`，并在调度线程向互斥保护 `SchedStats` 发布 `kv_total_pages`/`kv_free_pages` 实现锁安全 `Api::health()`（`tests/serve_protocol_fixture.cpp`：`3,262` 项校验）。
+- **社区 GGUF 内核、加载器、Windows 与多 GPU 稳定性**：
+  - 为 `Q4_K`、`Q5_K`、`Q6_K`、`Q8_0`、`IQ4_XS`、`IQ4_NL`、`Q4_0` 实现向量化高速 GEMV（全 6 代架构 `0 B` 溢出；`196/196` Fast-GEMV + `30/30` Suite 7a 通过）、Gemma 3 标量 `attention.sliding_window_pattern`、多分片 GGUF 诊断、`can_use_gguf_tp()` + PP 回退、`probe_live_pair_link()` 异构 BAR1 P2P 安全、Windows `fopen_utf8` + VT100 Unicode + `VirtualUnlock` + WDDM 2 秒 TDR 队列刷新 + DS4.1/HY4/Dense `ram_probe()` 主机内存预检。
+- **已合入的社区 PR（4 位贡献者，7 个 PR）**：
+  - **`@bsc00111130-droid`**（`CUDAXceed#13`，`8f21922` / `a08f9c2`）、**`@ALLOC20`**（`VoltaXceed-Dense#13`，`e440905b`，解决 `#12`）、**`@SINANJJ-tech`**（`CUDAXceed#12`，`d5f5515`）与 **`@USSUERNAME`**（`CUDAXceed#10` `b357f1b` / `65e5faf`、`#11` `29f0705` / `e2fc31a`、`#14` `b6b773d` 与 `#15` `b55c3cd`）。
+- **双平台验证矩阵与路线图**：
+  - 通过 Linux 纯主机（`157/157` 目标，`31/31` CTest）+ 7-SM CUDA 12.9（`242/242` 目标，`31/31` CTest，`499.99 MiB` 发行包，`sm_70` FlashSpec/AllReduce `0 B` 溢出，真机 V100 `0 failure(s)`，双 V100 TP=2 `Qwen3-8B` PIX `78.31` / NV2 `114.24 tok/s`，双 V100 NV2 + DFlash-2 + Vision-27L `64.47 tok/s` `E[τ]=2.14`，V100 MoE `reasoning_effort` HTTP 200 + `SIGINT` `rc=0`，Dense 压测 `11/11` PASS）及 Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9（`242/242` 步骤，`vx.exe` `101.03 MiB`，`30/30` CTest，真机 RTX 3060 `0 failure(s)`，韩文 UTF-8 `fopen_utf8` PASS，非回环 fail-closed PASS，PowerShell AST `0` 错误）。Codex PR 审查门禁 v2.1（`gpt-6.3-astra`，3 轮上限：R1 `9/9` P1、R2 `4/4` P1、R3 全新会话 `1` P0 + `7` P1 + `2` P2 闭环）+ 最终双平台构建/CTest 与逐行自审 **`P0=0 / P1=0`**。专用 **`FITQ 2.0`** 仍按计划排期在 **`v1.1`** 推出。
+
+### 日本語
+
+**CUDAXceed v1.0.1** は、`CUDAXceed` および全 **10 特化派生リポジトリ**（`VoltaXceed`、`TuringXceed`、`AmpereXceed`、`AdaXceed`、`BlackwellXceed` および軽量 `*-Dense` フォーク 5 種）を同時に更新する初のエコシステムパッチリリースです。
+
+- **単一オールインワン 7 アーキテクチャ Linux CUDA tarball（`499.99 MiB << 2 GiB`）& リリース DX**：
+  - **マルチコール `vx` + Fatbin 圧縮（Unix `VX_MULTICALL=ON`、`VX_CUDA_FATBIN_COMPRESS=ON`、`src/cli/multicall.h`、`CMakeLists.txt`、`scripts/export_fork.py`）**：`vx-serve`、`vx-spec`、`vx-tier`、`vx-prefill` を単一 `bin/vx`（7 SM `545.55 MiB`）+ 2 バイト相対シンボリックリンク `-> vx` へ統合し、`--compress-mode=size`（CUDA `>= 12.9`、旧版 `-Xfatbin=-compress-all`）で 5× fatbin 重複を排除（Windows は独立 `.exe` `VX_MULTICALL=OFF` を維持しつつ MSVC `/W4 /WX` 下で `VX_MULTICALL_EMBED=1` をコンパイル、圧縮 `vx.exe` `101.03 MiB`；`CX_MODEL_SCOPE=dense` フォーク無影響）。
+  - **オールインワン Linux パッケージング & 4 シャード並列 CI（`.github/workflows/release.yml`、`scripts/ci_cuda_shard.py`、`scripts/install.sh`）**：Linux 4 パック分割を単一 7 アーキテクチャ tarball `cudaxceed-<tag>-linux-x86_64-cuda12.9.tar.gz`（`sm_70, sm_75, sm_80, sm_86, sm_89, sm_90a, sm_120a`、`499.99 MiB`、`glibc <= 2.35`、静的 `libstdc++`）へ統合し異種マルチ GPU を標準サポート、決定論的 4 シャード `.cu.o` 並列ビルド（CUDA 再ビルド `0` 回）から単一リンク／CTest／パッケージングジョブへ集約；Windows CI は 4 パック + ホスト `.zip` マトリクス（`--compress-mode=size`、各 `<2 GiB`）を維持；`scripts/install.sh` は `readlink` + `ln -snf` によるシンボリックリンク保持と全 11 リポジトリでの `--` ガード付き `grep` を適用。
+  - **CLI・`vx pull`・自動検出**：一元 `src/core/version.h`（`1.0.1`）と全 10 件の `fork/profiles/*.cmake` 更新；`scripts/vx_pull.py`・`bundle_hub.cpp` で桁幅一致 4/5/6 桁分割 GGUF 正規表現 + fail-closed `1..N` 完全性検証を統一；`--config` マージ前の CLI エイリアス正規化（`src/serve/cli.cpp`）；Dense 委譲前の `--kv`/`--kv-mode`（`int4`、`i4`、`kv_fp16`、`kv_int8`、`kv_q4`、`f32`、`k32`）正規化；`run`/`serve`/`chat`/`bench-serve` 全域で GGUF オープン前に `is_dflash_safetensors_dir()` を判定する共通 `prepare_cli_drafter()` / `init_dflash_drafter_or_fallback()`；4 言語 147 チェックポイント HF カタログ（`a6e40e4`）と単一 V100 `Mistral 5` 長文オフロード高速化（`34196a9`）を収録。
+- **サーバー・コーディングエージェント・WebUI 堅牢化（Codex R1 検証済み P1 9/9 件クローズ含む）**：
+  - OpenAI（`/v1/chat/completions`、`/v1/responses`）、Anthropic（`/v1/messages`）、Ollama（`/api/chat`、`/api/generate`）での `context_length_exceeded` エラーコード、厳格 Qwen4 Jinja `reasoning_effort` 正規化（`"none" -> "off"`、`"medium" -> "high"`、`enable_thinking` 競合解消）、非ループバック fail-closed 認証（`--api-key` / `VX_API_KEY` または明示的 `--allow-unauthenticated`）、アクティブ Keep-Alive ソケット維持下の正常 `SIGINT`/`SIGTERM` 終了（`rc=0`）、UTF-8 安全切り詰め（`0 \ufffd`）を完了。
+  - Dense の全 5 SSE 経路をリクエスト別 `BoundedStreamQueue`（`src/dense/server/openai_server.{h,cpp}`、`kSendTimeoutMs = 30000`）へ分離、Gemma 4 `continue_final == true` の `Gemma4OutputStreamParser` 本文状態初期化修正、`batch_scheduler.{h,cpp}` のスロット別 DFlash `step_adv` クランプ（誤った `503 kv_pool_exhausted` 防止）、スケジューラスレッドからミューテックス保護 `SchedStats` へ `kv_total_pages`/`kv_free_pages` を公開するロック安全 `Api::health()` を実装（`tests/serve_protocol_fixture.cpp`：`3,262` 件検証）。
+- **コミュニティ GGUF カーネル・ローダー・Windows・マルチ GPU 安定性**：
+  - `Q4_K`、`Q5_K`、`Q6_K`、`Q8_0`、`IQ4_XS`、`IQ4_NL`、`Q4_0` ベクトル化高速 GEMV（全 6 アーキテクチャ `0 B` スピル；`196/196` Fast-GEMV + `30/30` Suite 7a 合格）、Gemma 3 スカラー `attention.sliding_window_pattern`、マルチシャード GGUF 診断、`can_use_gguf_tp()` + PP フォールバック、`probe_live_pair_link()` 異種 BAR1 P2P 安全性、Windows `fopen_utf8` + VT100 Unicode + `VirtualUnlock` + WDDM 2 秒 TDR キューフラッシュ + DS4.1/HY4/Dense `ram_probe()` ホスト RAM 事前チェックを実装。
+- **統合されたコミュニティ PR（4 名のコントリビュータによる 7 件の PR）**：
+  - **`@bsc00111130-droid`**（`CUDAXceed#13`、`8f21922` / `a08f9c2`）、**`@ALLOC20`**（`VoltaXceed-Dense#13`、`e440905b`、`#12` 解決）、**`@SINANJJ-tech`**（`CUDAXceed#12`、`d5f5515`）、および **`@USSUERNAME`**（`CUDAXceed#10` `b357f1b` / `65e5faf`、`#11` `29f0705` / `e2fc31a`、`#14` `b6b773d`、`#15` `b55c3cd`）。
+- **デュアルプラットフォーム検証マトリクス & ロードマップ**：
+  - Linux ホスト単体（`157/157` ターゲット、`31/31` CTest）+ 7 アーキテクチャ CUDA 12.9（`242/242` ターゲット、`31/31` CTest、`499.99 MiB` tarball、`sm_70` FlashSpec/AllReduce `0 B` スピル、実機 V100 `0 failure(s)`、デュアル V100 TP=2 `Qwen3-8B` PIX `78.31` / NV2 `114.24 tok/s`、デュアル V100 NV2 + DFlash-2 + Vision-27L `64.47 tok/s` `E[τ]=2.14`、V100 MoE `reasoning_effort` HTTP 200 + `SIGINT` `rc=0`、Dense ソーク `11/11` PASS）および Windows MSVC 19.44 `/W4 /WX` + CUDA 12.9（`242/242` ステップ、`vx.exe` `101.03 MiB`、`30/30` CTest、実機 RTX 3060 `0 failure(s)`、韓国語 UTF-8 `fopen_utf8` PASS、非ループバック fail-closed PASS、PowerShell AST `0` エラー）を検証済み。Codex PR レビューゲート v2.1（`gpt-6.3-astra`、上限 3 ラウンド：R1 `9/9` P1、R2 `4/4` P1、R3 クリーンセッション `1` P0 + `7` P1 + `2` P2 クローズ）+ 最終デュアルプラットフォームビルド/CTest および行単位セルフ監査 **`P0=0 / P1=0`**。専用 **`FITQ 2.0`** は予定通り **`v1.1`** で導入されます。
 
 ---
 
-## [0.7.2] - 2026-12-22
+## [1.0.0] - 2026-12-26 — Unified Multi-Architecture GA Release (5 Native Arch Packs · 10 Fork Ecosystem · 12-Rig Verified)
 
-### Native Mistral 5 / NemoChonk Pixtral Vision, Vision Memory/Disk Savings (`Int8Row`/`Q4_0`/Lazy/Stripper) & REAP / Pruned MoE Support (PR #49)
+> Full 4-language release notes & benchmark tables:
+> **[RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md)** ([한국어](docs/RELEASE_NOTES_v1.0.0.ko.md) · [简体中文](docs/RELEASE_NOTES_v1.0.0.zh-CN.md) · [日本語](docs/RELEASE_NOTES_v1.0.0.ja.md)) ·
+> **[BENCHMARKS.md](docs/BENCHMARKS.md)** ([한국어](docs/BENCHMARKS.ko.md) · [简体中文](docs/BENCHMARKS.zh-CN.md) · [日本語](docs/BENCHMARKS.ja.md))
 
-- **Native Mistral 5 / NemoChonk Pixtral Vision** (`src/vision/*`, `src/mistral5/*`, `src/serve/*`):
-  - Implemented the 30-layer Pixtral Vision Encoder (`VisionArch::Mistral5`, CPU + 1-layer CUDA streaming with `0 B` persistent VRAM).
-  - Added exact adjacent-pair `(2*i, 2*i+1)` 2D axial RoPE, `Mistral3PatchMerger`, and `vision_language_adapter`.
-  - Supports both embedded FITQ 1.0 `.fitq` vision tensors and standalone Pixtral/Mistral 3 GGUF `mmproj`.
-  - Added Tekken `[IMG]` / `[IMG_BREAK]` / `[IMG_END]` row-broken multimodal tokenization (`VisionSpan::embed_offset`) and strict `--vision-max-tokens` grid budget enforcement.
-  - Added pre-flight `validate_mmproj_compatibility` and unified `is_mmproj_compat_fatal` guards across `/v1/models/swap` and Qwen 4 / Gemma 4 / Mistral 5 backends.
-  - Added immutable ref-counted `VisionWeights` snapshots so concurrent `sleep()` / `unload_weights()` never races with in-flight image encoding.
-  - Added FITQ companion `verify_used_source_file()` integrity checks in `parse_vision_config()`.
+### English
 
-- **Vision RAM / VRAM / Disk Savings** (`scripts/fitq_strip_vision.py`, `src/vision/*`, `src/plan/vram_plan_cli.h`):
-  - Added lazy on-demand FITQ vision loading (`VX_VISION_LAZY=1` default → `0 B` RAM/VRAM on text-only serving) and `unload_weights()` on `sleep()`.
-  - Added compact `--vision-quant int8` (`-52%` RAM, default on FITQ) / `q4` (`-72%` RAM) / `fp16` (enforced in `--mode exact|lossless`).
-  - Added unified `--no-vision` / `VX_MMPROJ=off` across all 3 engines.
-  - Added `scripts/fitq_strip_vision.py` to losslessly strip `role=="vision"` tensors from FITQ 1.0 containers (`~1.56 GiB` saved on Nano-95B / `~1.70 GB` on Flash-422B).
-  - Enforces full per-tensor SHA-256 verification and transactional two-phase companion commit with backup-preserving rollback.
-  - Adds exclusive output-dir locking and stale runtime companion guards.
+**CUDAXceed v1.0.0** unifies all 5 native NVIDIA architecture packs (`volta`, `turing`, `ampere`, `ada`, `blackwell`) plus `portable` (`sm_61` compat) into one canonical SSOT hub, expands deterministic SSOT fan-out to **10 specialized derivative repositories** (adding **`TuringXceed`** and **`TuringXceed-Dense`**), converges **`Hy4.1-flash` (`hy4`)** and every Frontier MoE + Universal Dense/VLM engine, and closes all physical-roofline, QA, and PR review gates.
 
-- **REAP & Dead-Neuron Pruned MoE Support** (`src/model/mistral5.cpp`, `src/mistral5/mistral5_engine.{h,cu}`):
-  - Generalized Mistral 5 MoE expert counts (`E in [1..512]` with independent `mtp_E`) and per-layer 128-aligned heterogeneous `exp_ff` (`1792..7168`).
-  - Enables lossless dead-neuron width-pruned models (e.g., `NemoChonk-Flash-422B` pruned `435.47B → 372.01B`).
+- **New Turing (`sm_75`) Native Pack & 10-Fork SSOT Fan-Out (`src/arch/turing/`, `fork/profiles/turingxceed*.cmake`, `scripts/export_fork.py`)**:
+  - Added full `TuringXceed` (`vx`) and lean standalone `TuringXceed-Dense` (`txd` + `vx`, zero MoE TUs) profiles with `TuringQ TQ4` (`IMMA.8832` bit-sliced `W4A4` `190.3 T` GEMM / `156.5 T` E2E, `cos >= 0.999978`, `0 B` spill) and `<=64 KiB` static SMEM cap.
+  - Updated `scripts/export_fork.py` and `tests/test_export_fork.py` (`vx-export-fork-selftest`) to deterministically export and verify all **10** forks (`Volta/Turing/Ampere/Ada/Blackwell` × `MoE` & `-Dense`), bundle `LICENSE` + `THIRD_PARTY_NOTICES.md` + `src/model/engram_adapter.cpp`, and preserve 4-language READMEs on `--sync-existing`.
+- **Unified MoE / Hybrid Core (`hy4`, `qwen4exp`, `mistral5`, `gemma4`, `ds41`) & Production Serving Suite (`src/serve/`)**:
+  - **`Hy4.1-flash` (`src/hy4/`)**: Native `220B` Hybrid Gated-MLA + LatentMoE + 0-VRAM RAM Engram + `DFly2.1` speculative decoding across all 5 architectures (6× V100-SXM2-16GB: `1,741.8 / 1,585.3 / 1,488.6 tok/s` prefill, `85.47` RAW, `130.46 / 180.91 tok/s` `DFly2.1`; 2× A100-SXM4-80GB: `3,980.1 / 3,791.1 / 3,636.6 tok/s` prefill, `94.59` RAW, `137.55 / 217.53 tok/s` `DFly2.1 v2`).
+  - **`DeepSeek-V4.1` (`src/ds41/`), `Mistral 5` (`src/mistral5/`), `Qwen4` (`src/qwen4/`), `Gemma 4` (`src/gemma4/`, `src/vision/`)**: Unified Volta `VTQ 1.0` + Wave 6C.2 + RemotePP/RemoteAux, Turing `TuringQ TQ4`, Ampere `FITQ 1.0` + AVX-VNNI (`NemoChonk-Flash-422B` on 2× A100-SXM4-80GB: `4,124.2` prefill, `176.18 / 254.28` MTP, `C=16` `1,194.81` / overlap `1,282.02 tok/s`), Ada `Ada-Dual-8`, Blackwell `NVFP4`/`MXFP4` (`2× RTX 5090` Flash-422B `36.46 tok/s` MTP, `swap=0`), SigLIP/Pixtral Q4/Int8 vision, Hyper-Absorption Waves 1A–2 (`ExecTopologyDesc`, strict PTX release/acquire LL8/LL16, `scripts/audit_ptxas_spills.py` zero-spill gate), and multi-protocol OpenAI/Anthropic/Responses/Ollama serving with atomic Router Mode, `logprobs`, `/v1/embeddings`, LoRA hot-load, SSRF-safe `remote_image`, and verified `benchmarks/prompts/SHA256SUMS.txt`.
+- **Unified Dense / VLM Core (`src/dense/` — All 5 Architectures Converged)**:
+  - Converged Volta `TP=2/4` Extreme Collectives & `DeviceArena`, Turing `TuringQ TQ4` (`Gemma-4-12B` `218.13 / 358.35 tok/s` `DFlash2`), Ampere `FITQ 1.0` INT4 TC + 3-Way Hybrid + WDDM commit guard, Ada `AdaPair-S8` + full-rate `FP8 E4M3/128` + `D=512` FlashPrefill (`RTX 4090` `Gemma-4-12B` `603.87 / 916.40 tok/s`), Blackwell `NVFP4` (`RTX 5090` `Gemma-4-31B` `496.00 / 870.27 tok/s`, `C=16` `3,849.86 / 4,133.64 tok/s`), DGX Spark `sm_121a`, Hyper-W3 policy unification, and canonical fail-closed WebUI (`~97.8 KB`).
+- **Verified Benchmarks, 3-Lane E2E QA & Codex PR Review Gate (`P0=0 / P1=0`)**:
+  - Verified across **12 physical full-TDP rigs / 13 master summary profiles** (`sparkDash` + `sparkDash-KO`, `CUPTI dropped=0`, `<2%` physical-roofline convergence).
+  - Linux 6-arch (`70;75;80;86;89;120a`, GCC 13.3, `-DVX_WERROR=ON`) **247/247** targets & Windows MSVC 19.44 `/W4 /WX` **236/236** targets, **30/30 CTest**, **178/178** 3-Lane Real-World E2E QA (`0 failed`), and Codex PR Review Gate v2.1 (`gpt-6.3-astra`, 3 rounds + final 5 P1 closures → **`P0=0 / P1=0`**).
+- **Community Acknowledgements**: Thanks to `@moamoa-code` (`AmpereXceed-Dense#3/#4` FITQ 1.0 `kCodeT6` Split-K tuning & opt-in GPU packed→scaled-plain8 unpack), `@roger-` (`VoltaXceed-Dense#8` Split-K Flash-Decoding gated by `VXD_DECODE_SPLIT`), `@canyn-8` (`BlackwellXceed-Dense#4` RTX 5070 Ti 16 GB Win16G benchmarks & reproduction guide), and `@USSUERNAME` (`VoltaXceed#63` sparse VTQ MoE prefill skip-cuBLAS optimization & `VoltaXceed#58` token logprobs).
+- **Upcoming `v1.1` Roadmap**: Dedicated **`FITQ 2.0`** quantization format support is scheduled for the upcoming **`v1.1`** patch/minor release across `CUDAXceed` and all 10 architecture forks.
+
+### 한국어
+
+**CUDAXceed v1.0.0**은 5개 네이티브 NVIDIA 아키텍처 팩(`volta`, `turing`, `ampere`, `ada`, `blackwell`)과 `portable`(`sm_61` 호환)을 단일 캐노니컬 SSOT 허브로 통합하고, **`TuringXceed` · `TuringXceed-Dense`**를 추가해 결정론적 팬아웃 체계를 **10개 특화 파생 저장소**로 확장했으며, **`Hy4.1-flash` (`hy4`)**와 전 MoE + Universal Dense/VLM 엔진의 물리 루프라인 수렴·E2E QA·PR 리뷰 게이트를 완료한 정식 GA 릴리즈입니다.
+
+- **신규 Turing(`sm_75`) 네이티브 팩 & 10-포크 SSOT 팬아웃 (`src/arch/turing/`, `fork/profiles/turingxceed*.cmake`, `scripts/export_fork.py`)**:
+  - `TuringQ TQ4`(`IMMA.8832` 비트 슬라이스 `W4A4` `190.3 T` GEMM / `156.5 T` E2E, `cos >= 0.999978`, `0 B` 스필) 및 `<=64 KiB` 정적 SMEM 상한을 갖춘 `TuringXceed`(`vx`)와 경량 독립형 `TuringXceed-Dense`(`txd` + `vx`, MoE TU 없음)를 추가했습니다.
+  - `scripts/export_fork.py` 및 `tests/test_export_fork.py`(`vx-export-fork-selftest`)를 전 **10**개 포크(`Volta/Turing/Ampere/Ada/Blackwell` × `MoE` & `-Dense`) 대상으로 확장하고, `LICENSE` + `THIRD_PARTY_NOTICES.md` + `src/model/engram_adapter.cpp` 동기화 및 `--sync-existing` 시 4개국어 README 보존을 보장했습니다.
+- **통합 MoE / 하이브리드 코어 (`hy4`, `qwen4exp`, `mistral5`, `gemma4`, `ds41`) & 프로덕션 서빙 스위트 (`src/serve/`)**:
+  - **`Hy4.1-flash` (`src/hy4/`)**: 전 5개 아키텍처에서 네이티브 `220B` Hybrid Gated-MLA + LatentMoE + 0-VRAM RAM Engram + `DFly2.1` 추측 디코딩을 지원합니다(6× V100-SXM2-16GB: 프리필 `1,741.8 / 1,585.3 / 1,488.6 tok/s`, RAW `85.47`, `DFly2.1` `130.46 / 180.91 tok/s`; 2× A100-SXM4-80GB: 프리필 `3,980.1 / 3,791.1 / 3,636.6 tok/s`, RAW `94.59`, `DFly2.1 v2` `137.55 / 217.53 tok/s`).
+  - **`DeepSeek-V4.1` (`src/ds41/`), `Mistral 5` (`src/mistral5/`), `Qwen4` (`src/qwen4/`), `Gemma 4` (`src/gemma4/`, `src/vision/`)**: Volta `VTQ 1.0` + Wave 6C.2 + RemotePP/RemoteAux, Turing `TuringQ TQ4`, Ampere `FITQ 1.0` + AVX-VNNI(2× A100-SXM4-80GB `NemoChonk-Flash-422B` 프리필 `4,124.2`, MTP `176.18 / 254.28`, `C=16` `1,194.81` / 오버랩 `1,282.02 tok/s`), Ada `Ada-Dual-8`, Blackwell `NVFP4`/`MXFP4`(`2× RTX 5090` Flash-422B MTP `36.46 tok/s`, `swap=0`), SigLIP/Pixtral Q4/Int8 비전, Hyper-Absorption Waves 1A–2(`ExecTopologyDesc`, 엄격 PTX release/acquire LL8/LL16, `scripts/audit_ptxas_spills.py` 제로-스필 게이트), 그리고 OpenAI/Anthropic/Responses/Ollama 멀티 프로토콜 서빙(원자 Router Mode, `logprobs`, `/v1/embeddings`, LoRA 핫로드, SSRF 방지 `remote_image`, 검증된 `benchmarks/prompts/SHA256SUMS.txt`)을 통합했습니다.
+- **통합 Dense / VLM 코어 (`src/dense/` — 전 5개 아키텍처 통합 완료)**:
+  - Volta `TP=2/4` Extreme Collectives & `DeviceArena`, Turing `TuringQ TQ4`(`Gemma-4-12B` `DFlash2` `218.13 / 358.35 tok/s`), Ampere `FITQ 1.0` INT4 TC + 3-Way Hybrid + WDDM 커밋 가드, Ada `AdaPair-S8` + 풀레이트 `FP8 E4M3/128` + `D=512` FlashPrefill(`RTX 4090` `Gemma-4-12B` `603.87 / 916.40 tok/s`), Blackwell `NVFP4`(`RTX 5090` `Gemma-4-31B` `496.00 / 870.27 tok/s`, `C=16` `3,849.86 / 4,133.64 tok/s`), DGX Spark `sm_121a`, Hyper-W3 정책 통합 및 fail-closed 캐노니컬 WebUI(`~97.8 KB`)를 완성했습니다.
+- **실측 벤치마크, 3-Lane E2E QA & Codex PR 리뷰 게이트 (`P0=0 / P1=0`)**:
+  - **12대 정격 TDP 실장비 / 13개 마스터 요약 프로필**(`sparkDash` + `sparkDash-KO`, `CUPTI dropped=0`, `<2%` 물리 루프라인 수렴) 실측을 완료했습니다.
+  - Linux 6-아키텍처(`70;75;80;86;89;120a`, GCC 13.3, `-DVX_WERROR=ON`) **247/247** 타겟 및 Windows MSVC 19.44 `/W4 /WX` **236/236** 타겟, **30/30 CTest**, **178/178** 3-Lane 실사용 E2E QA(`0 failed`), Codex PR 리뷰 게이트 v2.1(`gpt-6.3-astra`, 3라운드 + 최종 P1 5건 종결 → **`P0=0 / P1=0`**)를 모두 통과했습니다.
+- **커뮤니티 기여자 감사**: `@moamoa-code`(`AmpereXceed-Dense#3/#4` FITQ 1.0 `kCodeT6` Split-K 튜닝 및 옵트인 GPU packed→scaled-plain8 언팩), `@roger-`(`VoltaXceed-Dense#8` `VXD_DECODE_SPLIT` 기반 Split-K Flash-Decoding), `@canyn-8`(`BlackwellXceed-Dense#4` RTX 5070 Ti 16 GB Win16G 벤치마크 및 재현 가이드), `@USSUERNAME`(`VoltaXceed#63` 희소 VTQ MoE 프리필 skip-cuBLAS 최적화 및 `VoltaXceed#58` 토큰 logprobs) 기여에 감사드립니다.
+- **차기 `v1.1` 로드맵**: 전용 **`FITQ 2.0`** 양자화 포맷 지원은 차기 **`v1.1`** 패치/마이너 릴리즈에서 `CUDAXceed` 및 10개 아키텍처 포크 전체에 반영될 예정입니다.
+
+### 简体中文
+
+**CUDAXceed v1.0.0** 将全部 5 个原生 NVIDIA 架构包（`volta`、`turing`、`ampere`、`ada`、`blackwell`）与 `portable`（`sm_61` 兼容）整合进单一规范 SSOT 主干，新增 **`TuringXceed`** 与 **`TuringXceed-Dense`** 将确定性扇出体系扩展至 **10 个特化派生仓库**，并完成 **`Hy4.1-flash`（`hy4`）** 及全系列 MoE + 通用 Dense/VLM 引擎的物理屋顶线收敛、端到端 QA 与 PR 审查门禁。
+
+- **新增 Turing（`sm_75`）原生包与 10 分支 SSOT 扇出（`src/arch/turing/`、`fork/profiles/turingxceed*.cmake`、`scripts/export_fork.py`）**：
+  - 新增具备 `TuringQ TQ4`（`IMMA.8832` 位切片 `W4A4` `190.3 T` GEMM / `156.5 T` 端到端，`cos >= 0.999978`，`0 B` 溢出）与 `<=64 KiB` 静态 SMEM 上限的 `TuringXceed`（`vx`）及精简独立 `TuringXceed-Dense`（`txd` + `vx`，无 MoE 编译单元）。
+  - 扩展 `scripts/export_fork.py` 与 `tests/test_export_fork.py`（`vx-export-fork-selftest`）以确定性导出并校验全部 **10** 个分支（`Volta/Turing/Ampere/Ada/Blackwell` × `MoE` & `-Dense`），打包 `LICENSE` + `THIRD_PARTY_NOTICES.md` + `src/model/engram_adapter.cpp`，并在 `--sync-existing` 时保留 4 语种 README。
+- **统一 MoE / 混合架构核心（`hy4`、`qwen4exp`、`mistral5`、`gemma4`、`ds41`）与生产服务套件（`src/serve/`）**：
+  - **`Hy4.1-flash`（`src/hy4/`）**：全 5 代架构原生支持 `220B` 混合门控 MLA + LatentMoE + 零显存 RAM Engram + `DFly2.1` 推测解码（6× V100-SXM2-16GB：预填充 `1,741.8 / 1,585.3 / 1,488.6 tok/s`，RAW `85.47`，`DFly2.1` `130.46 / 180.91 tok/s`；2× A100-SXM4-80GB：预填充 `3,980.1 / 3,791.1 / 3,636.6 tok/s`，RAW `94.59`，`DFly2.1 v2` `137.55 / 217.53 tok/s`）。
+  - **`DeepSeek-V4.1`（`src/ds41/`）、`Mistral 5`（`src/mistral5/`）、`Qwen4`（`src/qwen4/`）、`Gemma 4`（`src/gemma4/`、`src/vision/`）**：统一 Volta `VTQ 1.0` + Wave 6C.2 + RemotePP/RemoteAux、Turing `TuringQ TQ4`、Ampere `FITQ 1.0` + AVX-VNNI（2× A100-SXM4-80GB `NemoChonk-Flash-422B` 预填充 `4,124.2`、MTP `176.18 / 254.28`、`C=16` `1,194.81` / 重叠 `1,282.02 tok/s`）、Ada `Ada-Dual-8`、Blackwell `NVFP4`/`MXFP4`（`2× RTX 5090` Flash-422B MTP `36.46 tok/s`，`swap=0`）、SigLIP/Pixtral Q4/Int8 视觉、Hyper-Absorption Waves 1A–2（`ExecTopologyDesc`、严格 PTX release/acquire LL8/LL16、`scripts/audit_ptxas_spills.py` 零溢出门禁），以及支持原子 Router Mode、`logprobs`、`/v1/embeddings`、LoRA 热加载、SSRF 防护 `remote_image` 与已验证 `benchmarks/prompts/SHA256SUMS.txt` 的 OpenAI/Anthropic/Responses/Ollama 多协议服务。
+- **统一 Dense / VLM 核心（`src/dense/` — 全部 5 代架构收敛完毕）**：
+  - 融合 Volta `TP=2/4` Extreme Collectives 与 `DeviceArena`、Turing `TuringQ TQ4`（`Gemma-4-12B` `DFlash2` `218.13 / 358.35 tok/s`）、Ampere `FITQ 1.0` INT4 TC + 3-Way 混合 + WDDM 提交保护、Ada `AdaPair-S8` + 全速 `FP8 E4M3/128` + `D=512` FlashPrefill（`RTX 4090` `Gemma-4-12B` `603.87 / 916.40 tok/s`）、Blackwell `NVFP4`（`RTX 5090` `Gemma-4-31B` `496.00 / 870.27 tok/s`，`C=16` `3,849.86 / 4,133.64 tok/s`）、DGX Spark `sm_121a`、Hyper-W3 策略统一及 fail-closed 规范 WebUI（`~97.8 KB`）。
+- **实测基准、3-Lane 端到端 QA 与 Codex PR 审查门禁（`P0=0 / P1=0`）**：
+  - 完成 **12 套满 TDP 物理平台 / 13 份主汇总实测档案**（`sparkDash` + `sparkDash-KO`，`CUPTI dropped=0`，`<2%` 物理屋顶线收敛）。
+  - 通过 Linux 6 架构（`70;75;80;86;89;120a`，GCC 13.3，`-DVX_WERROR=ON`）**247/247** 目标与 Windows MSVC 19.44 `/W4 /WX` **236/236** 目标、**30/30 CTest**、**178/178** 3-Lane 真实场景端到端 QA（`0 failed`），以及 Codex PR 审查门禁 v2.1（`gpt-6.3-astra`，3 轮 + 最终 5 项 P1 闭环 → **`P0=0 / P1=0`**）。
+- **社区贡献者致谢**：感谢 `@moamoa-code`（`AmpereXceed-Dense#3/#4` FITQ 1.0 `kCodeT6` Split-K 调优与可选 GPU packed→scaled-plain8 解包）、`@roger-`（`VoltaXceed-Dense#8` 由 `VXD_DECODE_SPLIT` 门控的 Split-K Flash-Decoding）、`@canyn-8`（`BlackwellXceed-Dense#4` RTX 5070 Ti 16 GB Win16G 基准测试与复现指南）以及 `@USSUERNAME`（`VoltaXceed#63` 稀疏 VTQ MoE 预填充跳过 cuBLAS 优化与 `VoltaXceed#58` Token logprobs）。
+- **后续 `v1.1` 路线图**：专用 **`FITQ 2.0`** 量化格式支持已排期在即将发布的 **`v1.1`** 补丁/次版本中覆盖 `CUDAXceed` 与全部 10 个架构分支。
+
+### 日本語
+
+**CUDAXceed v1.0.0** は、5 つのネイティブ NVIDIA アーキテクチャパック（`volta`、`turing`、`ampere`、`ada`、`blackwell`）と `portable`（`sm_61` 互換）を単一の標準 SSOT ハブへ統合し、**`TuringXceed`**・**`TuringXceed-Dense`** を加えて決定論的ファンアウトを **10 特化派生リポジトリ**へ拡張、**`Hy4.1-flash`（`hy4`）** および全 MoE + 汎用 Dense/VLM エンジンの物理ルーフライン収束・E2E QA・PR レビューゲートを完了した正式 GA リリースです。
+
+- **新規 Turing（`sm_75`）ネイティブパック & 10 フォーク SSOT ファンアウト（`src/arch/turing/`、`fork/profiles/turingxceed*.cmake`、`scripts/export_fork.py`）**：
+  - `TuringQ TQ4`（`IMMA.8832` ビットスライス `W4A4` `190.3 T` GEMM / `156.5 T` E2E、`cos >= 0.999978`、`0 B` スピル）および `<=64 KiB` 静的 SMEM 上限を備えた `TuringXceed`（`vx`）と軽量スタンドアロン `TuringXceed-Dense`（`txd` + `vx`、MoE TU なし）を追加しました。
+  - `scripts/export_fork.py` と `tests/test_export_fork.py`（`vx-export-fork-selftest`）を全 **10** フォーク（`Volta/Turing/Ampere/Ada/Blackwell` × `MoE` & `-Dense`）へ拡張し、`LICENSE`・`THIRD_PARTY_NOTICES.md`・`src/model/engram_adapter.cpp` の同期と `--sync-existing` 時の 4 言語 README 保持を保証しました。
+- **統合 MoE / ハイブリッドコア（`hy4`、`qwen4exp`、`mistral5`、`gemma4`、`ds41`）& 本番サービングスイート（`src/serve/`）**：
+  - **`Hy4.1-flash`（`src/hy4/`）**：全 5 アーキテクチャでネイティブ `220B` ハイブリッド Gated-MLA + LatentMoE + 0-VRAM RAM Engram + `DFly2.1` 投機デコーディングに対応（6× V100-SXM2-16GB：プリフィル `1,741.8 / 1,585.3 / 1,488.6 tok/s`、RAW `85.47`、`DFly2.1` `130.46 / 180.91 tok/s`；2× A100-SXM4-80GB：プリフィル `3,980.1 / 3,791.1 / 3,636.6 tok/s`、RAW `94.59`、`DFly2.1 v2` `137.55 / 217.53 tok/s`）。
+  - **`DeepSeek-V4.1`（`src/ds41/`）、`Mistral 5`（`src/mistral5/`）、`Qwen4`（`src/qwen4/`）、`Gemma 4`（`src/gemma4/`、`src/vision/`）**：Volta `VTQ 1.0` + Wave 6C.2 + RemotePP/RemoteAux、Turing `TuringQ TQ4`、Ampere `FITQ 1.0` + AVX-VNNI（2× A100-SXM4-80GB `NemoChonk-Flash-422B` プリフィル `4,124.2`、MTP `176.18 / 254.28`、`C=16` `1,194.81` / オーバーラップ `1,282.02 tok/s`）、Ada `Ada-Dual-8`、Blackwell `NVFP4`/`MXFP4`（`2× RTX 5090` Flash-422B MTP `36.46 tok/s`、`swap=0`）、SigLIP/Pixtral Q4/Int8 Vision、Hyper-Absorption Waves 1A–2（`ExecTopologyDesc`、厳密 PTX release/acquire LL8/LL16、`scripts/audit_ptxas_spills.py` ゼロスピルゲート）、およびアトミック Router Mode・`logprobs`・`/v1/embeddings`・LoRA ホットロード・SSRF 対策 `remote_image`・検証済み `benchmarks/prompts/SHA256SUMS.txt` を備えた OpenAI/Anthropic/Responses/Ollama マルチプロトコルサービングを統合しました。
+- **統合 Dense / VLM コア（`src/dense/` — 全 5 アーキテクチャ収束完了）**：
+  - Volta `TP=2/4` Extreme Collectives & `DeviceArena`、Turing `TuringQ TQ4`（`Gemma-4-12B` `DFlash2` `218.13 / 358.35 tok/s`）、Ampere `FITQ 1.0` INT4 TC + 3-Way ハイブリッド + WDDM コミットガード、Ada `AdaPair-S8` + フルレート `FP8 E4M3/128` + `D=512` FlashPrefill（`RTX 4090` `Gemma-4-12B` `603.87 / 916.40 tok/s`）、Blackwell `NVFP4`（`RTX 5090` `Gemma-4-31B` `496.00 / 870.27 tok/s`、`C=16` `3,849.86 / 4,133.64 tok/s`）、DGX Spark `sm_121a`、Hyper-W3 ポリシー統合、および fail-closed 標準 WebUI（`~97.8 KB`）を収束しました。
+- **検証済みベンチマーク・3-Lane E2E QA・Codex PR レビューゲート（`P0=0 / P1=0`）**：
+  - **12 物理フル TDP リグ / 13 マスターサマリープロファイル**（`sparkDash` + `sparkDash-KO`、`CUPTI dropped=0`、`<2%` 物理ルーフライン収束）で実測検証を完了しました。
+  - Linux 6 アーキテクチャ（`70;75;80;86;89;120a`、GCC 13.3、`-DVX_WERROR=ON`）**247/247** ターゲットおよび Windows MSVC 19.44 `/W4 /WX` **236/236** ターゲット、**30/30 CTest**、**178/178** 3-Lane 実運用 E2E QA（`0 failed`）、Codex PR レビューゲート v2.1（`gpt-6.3-astra`、3 ラウンド + 最終 5 件の P1 解消 → **`P0=0 / P1=0`**）を通過しました。
+- **コミュニティコントリビューターへの感謝**：`@moamoa-code`（`AmpereXceed-Dense#3/#4` FITQ 1.0 `kCodeT6` Split-K 最適化およびオプトイン GPU packed→scaled-plain8 アンパック）、`@roger-`（`VoltaXceed-Dense#8` `VXD_DECODE_SPLIT` 制御の Split-K Flash-Decoding）、`@canyn-8`（`BlackwellXceed-Dense#4` RTX 5070 Ti 16 GB Win16G 実測ベンチマークおよび再現ガイド）、`@USSUERNAME`（`VoltaXceed#63` スパース VTQ MoE プリフィルの cuBLAS スキップ最適化および `VoltaXceed#58` トークン logprobs）の各貢献に感謝いたします。
+- **次期 `v1.1` ロードマップ**：専用 **`FITQ 2.0`** 量子化フォーマットサポートは、次期 **`v1.1`** パッチ/マイナーリリースにて `CUDAXceed` および全 10 アーキテクチャフォークへ導入予定です。
+
+---
+
+## [0.8.0] - 2026-12-23 — AdaXceed (`sm_89` `Ada-Dual-8`), `head_dim=512` FlashPrefill & GPU Dense SpecInfer
+
+### Ada Lovelace (`sm_89`) Native Pack (`Ada-Dual-8` — Zero Card-Name Hardcoding)
+
+- **Telemetry-Driven Adaptive Policy & Fork Profiles** (`src/arch/ada/{ada_policy.h,ada_l2_policy.cuh,arch_pack.cmake,arch_registry_hook.cpp}`, `fork/profiles/adaxceed*.cmake`, `tests/ada_policy_fixture.cpp`):
+  - Added full `ada` architecture pack (`-DCX_FORK_PROFILE=adaxceed` & `-DCX_FORK_PROFILE=adaxceed-dense` emitting `vx` + `adx`), promoted `sm_89` in `src/arch/execution_tier.h`, `src/arch/rank_route.h`, and `vx arch-matrix`, and added Ada consumer/workstation presets to `src/dense/plan/dense_planner.cpp`.
+  - All Ada dispatch policies derive strictly from live per-device CUDA telemetry (`sm_count`, `l2_bytes`, `max_persisting_l2_bytes`, `optin_smem_bytes`, WDDM/TCC mode, and a live 30 us 4-warp `FP8 f32/f16` MMA cycle-ratio probe distinguishing GeForce `F16Block128` `2x` full-rate from datacenter `F32Direct`).
+- **`AdaPair-S8` Direct-IMMA & Coalesced `VTQ -> E4M3/128` FP8 Prefill** (`src/arch/ada/adapair_s8_imma_sm89.cuh`):
+  - Zero-SMEM, zero-shuffle, zero-`xsum` symmetric `s8` direct-IMMA across all 6 `VTQ 1.0` tiers (`64..69`), `M=1` 2-super-tile/warp (`64 rows/CTA`) + adaptive Split-K (`Muse-30B` Pure AR `50.15 -> 61.91 tok/s`, `+23.4%`).
+  - Bank-conflict-free SMEM-staged coalesced `VTQ -> E4M3/128` constant-scale fusion with telemetry-driven crossover `plan_vtq_fp8_min_m` (`Muse-30B` 4K/16K/32K `3,722.5 / 3,957.2 / 3,834.7 tok/s`, `+35.8%..+39.4%` vs OFF, while keeping `C=1..16` Pure Decode at `710.5 / 969.4 / 1,150.7 / 1,463.9 tok/s`, `16/16` parity).
+- **Full-Rate `FP8 E4M3/128` QMMA & Hardware `NVFP4` Dequant** (`src/arch/ada/{ada_fp8_gemm_sm89.cuh,ada_nvfp4_e4m3_sm89.cuh}`, `src/gpu/arch_policy.cuh`, `src/dense/kern/arch_policy.cuh`, `src/arch/blackwell/gpu_nvfp4_sm120.cuh`):
+  - 3-stage `cp.async` `128x128x64` FP8 GEMM (`F16Block128` / `F32Direct`), L2-resident `NVFP4`/`MXFP8` strip bridge, adaptive `128 MiB` prefill scratch, and 1-cycle `PRMT + cvt.rn.f16x2.e4m3x2` bit-exact `E2M1` dequantization.
+  - Wired `AdaL2PersistGuard` into `src/prefill/tpep_pf_ops.cu` MoE prefill and `src/dense/` linear paths.
+
+### Cross-Architecture Dense Acceleration & Hardening
+
+- **`head_dim == 512` Tensor Core FlashAttention-2 Prefill** (`src/dense/kern/gpu_dense_ops.cuh`):
+  - Added `k_flash_prefill_m16n8k16_d512_sm80` (`80.5 KiB` dynamic SMEM, `2x4` Q-half/D-quad warp tiling, `binaryVersion >= 80` guard, lock-free atomic capability cache), cutting Gemma-4 Global attention from `258.9 ms -> 26.58 ms` (`9.74x`) and driving RTX 4090 `Gemma-4-12B` `4K/16K/32K` prefill to **`6,518.6 / 6,374.0 / 5,566.1 tok/s`** (`1.77x / 2.79x / 3.80x` vs v1 Legacy).
+- **Zero-D2H GPU Dense SpecInfer Sampler & Masked Greedy Argmax** (`src/dense/kern/gpu_dense_ops.cuh`, `src/dense/spec/{dflash_drafter.{h,cu},speculative.cpp}`, `src/dense/engine/{engine_backend.h,hybrid_engine.{h,cu},fitq1_engine_backend.cu}`):
+  - Eliminated per-round `33.6 MB` D2H logits copy + CPU softmax on `DFlash v1` `T=0.7` (`Gemma-4 T=0.7` **`2.82x..4.59x`** speedup: Code `656.1`, Free JSON `509.2`, Grammar JSON `488.8 tok/s`) and added zero-D2H masked greedy argmax (`Grammar-Guided T=0.0` `400.5 -> 535.2 tok/s`, `+33.6%`).
+- **Upstream Bug Fixes**:
+  - Fixed 128-SM `will_fuse_inv_rot` mismatch in `src/dense/kern/gpu_fitq1.cu`, 8-NUMA EPYC `stripe_nodes_` clamp in `src/dense/kern/cpu_fitq_avx2.cpp`, and `scale2` propagation across Dense `GgufEngineBackend` & `DFlashDrafter`.
+- **Verification**:
+  - Windows MSVC `/WX` host build + **20/20 CTest PASS** (incl. `vx-ada-policy-fixture`, `vx-no-global-cuda-static`), `axd-kcheck` **`0 failure(s)`** on RTX 4060 Ti 16GB & RTX 4090 24GB (incl. `AdaPair-S8` 6 tiers, `NVFP4->E4M3`, `VTQ->E4M3`, `SpecInfer Sampler`, `Masked Greedy Argmax`, `FlashPrefill D=512`), and full standardized `sparkDash` + `sparkDash-KO` physical benchmarks archived in `profiles/ada/README.md`.
+
+---
+
+## [0.7.0] - 2026-12-22 — Unified All-Architecture Hub & Heterogeneous Multi-GPU Execution
+
+### Heterogeneous Multi-GPU Support (Intra-Architecture & Cross-Architecture)
+
+- **Per-GPU Independent Optimal Routing & Zero Global Static Caches** (`src/gpu/device_ctx.cuh`, `src/arch/rank_route.h`, `tests/test_no_global_cuda_static.py`):
+  - Replaced all single-GPU mutable `static` CUDA attribute and CC/SM caches with lock-free per-device `DeviceExecInfo`, `PerDeviceOnce`, and `PerDeviceIntCache`.
+  - Covers `src/dense/kern/gpu_dense_ops.cuh`, `src/dense/kern/gpu_fitq_sm86.cuh`, and `src/arch/blackwell/gpu_mxfp8_gemm_sm120.cuh`, enforced in CI by `vx-no-global-cuda-static`.
+  - Added `vx::arch::resolve_rank_route()` and `ClusterRouteSummary` for mixed rigs (`RTX 5090 + RTX 3090`, `A100 + V100`, `RTX 3090 + RTX 3060`).
+  - Each GPU independently selects its own compiled arch pack, MMA route, `cp.async` depth, and opt-in SMEM cap without lowest-common-denominator downgrades.
+  - Surfaced via **`vx arch-matrix --live`** and engine startup reports.
+
+- **Unified Cross-Arch & IOMMU-Safe Interconnect Policy** (`src/multi/peer_link_policy.h`):
+  - Unified P2P/host-ring link selection across `multi_engine.cpp`, `gemma4_engine.cu`, `mistral5_engine.cu`, and `hybrid_engine.cu`.
+  - Restricts raw BAR1 P2P to verified same-arch native-atomic NVLink pairs and routes cross-arch/PCIe pairs through `MappedHostZeroSync` with safe IEEE `FP16`/`FP32` wire types.
+
+- **Universal Dense Heterogeneous Planner & Multi-GPU Pipeline Hardening**:
+  - *Files*: `src/dense/plan/dense_planner.{h,cpp}`, `src/dense/engine/{hybrid_engine,fitq1_engine_backend}.cu`, `src/dense/cli/axd_main.cpp`, `src/serve/dense_backend.cpp`.
+  - Fixed lumped multi-GPU VRAM accounting by tracking independent per-GPU budgets (`per_device_budgets`).
+  - Implemented 2-pass `VRAM × BW` DP layer partitioning with `--gpu-share` and dry-run `--card cardA,cardB` presets (`a100-80g`, `rtx4090-24g`, `rtx5070/5080/5090`).
+  - Migrated `PipelineEngineBackend` bounce transfers (`prefill_slot`, `evaluate_batch`, `extract_embedding`) to `cudaHostAllocPortable` pinned host buffers.
+  - Caught and fixed two pre-existing P0 multi-GPU Dense `decode_one()` crashes across both `hybrid_engine.cu` and `fitq1_engine_backend.cu`:
+    - Fixes `max_slots == 1` unallocated batch descriptors and `commit_batch_paths()` misrouting into `commit_tree_path()`.
+
+- **MoE Asymmetric EP & Basalt-Inspired `Primary + Peer` Expert Tier**:
+  - *Files*: `src/multi/asym_expert_map.h`, `src/multi/{multi_engine.h,split_plan.{h,cpp}}`, `src/gemma4/gemma4_engine.cu`, `src/mistral5/mistral5_engine.cu`.
+  - Added `AsymmetricExpertMap` with strict bijection validation, popularity-ordered hot-expert placement, and VRAM-capped water-filling across heterogeneous GPUs.
+    - Wired into `split_plan`, `gemma4_engine.cu`, and `mistral5_engine.cu`.
+  - Added `ParallelMode::Peer` (`--gpu-mode auto|pp|split|tp_ep|hybrid|peer`, `--gpu-share`, `VX_GPU_SHARE`).
+    - Auto-selects `Primary + Peer` on strongly asymmetric rigs (`RTX 5090 + RTX 3060`, `A100 + T4`).
+    - Keeps Dense+KV+Head+`DFlash2` on Primary and dedicates 100% of secondary GPU VRAM to warm experts.
 
 - **Verification**:
-  - Builds: Windows MSVC 17.14 + CUDA 13.5 `sm_86` (`-DVX_WERROR=ON`) 0 warnings/0 errors; Linux x86_64 WERROR CI PASS.
-  - Unit tests: `CTest` **14/14 PASS**; `fitq_strip_vision.py` **11/11 PASS**.
-  - Live RTX 3060: `vx gpu-kcheck --synthetic` **0 failures**; real `NemoChonk-Nano-95B-A7B-Preview-FITQ-4.0bpw` live Pixtral serving (`int8` / `q4` / `--no-vision`).
-  - Code review: Codex PR Review Gate (`gpt-6.3-astra`, `max`) **`# READY TO MERGE` (P0=0, P1=0)**.
+  - Added `vx-hetero-fixture` (Tier 1, 16+ intra/cross-arch topologies) and `vx-no-global-cuda-static` to CTest (**19/19 PASS** on both Host and CUDA).
+  - Verified Tier 2 single-GPU virtual heterogeneous asymmetric pipeline parity (`75:25 3L+1L, sm_86+vsm_70`, `pf_diff=0.00e+00`, `dec_diff=0.00e+00`, `emb_cos=1.0000000`).
+  - Verified live on RTX 3060 12GB (`vx dense kcheck` & `vx gpu-kcheck --synthetic` `0 failure(s)`).
 
----
+### Unified Hub-and-Spoke Core (`sm_61..sm_121a` × MoE/Hybrid + Universal Dense/VLM)
 
-## [0.7.1] - 2026-12-22
+- **Two-Axis Multi-Pack Build System & 6 Fork Profiles** (`cmake/arch_pack.cmake`, `CMakeLists.txt`, `fork/profiles/*.cmake`, `docs/ARCH_FORK_GUIDE.md`):
+  - Unified `CUDAXceed` as the canonical upstream hub compiling multiple hardware packs (`volta`, `ampere`, `blackwell`, `portable`) into a single fat binary.
+    - Uses runtime SM dispatch (`src/arch/arch_registry_dispatch.cpp`) and automatically filters `sm_70` cleanly on CUDA 13.x+ toolkits.
+  - Added `CX_MODEL_SCOPE=all|moe|dense` and 6 zero-conflict fork profiles:
+    - `-DCX_FORK_PROFILE=voltaxceed|amperexceed|blackwellxceed|voltaxceed-dense|amperexceed-dense|blackwellxceed-dense`.
+  - Lightweight `*-dense` profiles exclude all MoE TUs and emit `vx` alongside `vxd`/`axd`/`bxd` compatibility aliases.
+  - Added the canonical Architecture × Model Support Matrix (`src/arch/execution_tier.h`, **`vx arch-matrix`** / `--json`).
+    - Guarantees an always-runnable 2-tier contract (`⭐ Native Specialized` vs `✅ Portable Compat`).
 
-### Production Completeness & Hardening: Gemma 4 SigLIP Vision & Q4 FWHT, Mistral 5 Universal Quants, Embeddings, Multi-Choice (`n=1..16`), HTTP Keep-Alive & Runtime LoRA Hot-Load (PR #48)
+- **Volta `sm_70` Pack & Native `VTQ 1.0`** (`src/arch/volta/`, `src/quant/vtq.h`, `src/kern/vtq_*.cuh`, `profiles/volta/`):
+  - Integrated Volta `sm_70` `HMMA.884` kernel pack (`70-real` per-TU compilation under CUDA 12.8/12.9).
+  - Added full `VTQ 1.0` (`VTQ_T2..T5`, GGML types `64..69`) quantization & dequantization codecs across host, prefill, and decode paths.
 
-- **Gemma 4 Engine, DFlash & SigLIP Vision** (`src/gemma4/*`, `src/vision/*`):
-  - Added 256-pt normalized FWHT (`g4_fwht256_inplace`) for `Q4` (K+V) and `K8V4` (V), plus `(K % Fmt<T>::BE)` alignment guards.
-  - Added bidirectional SWA multi-image attention spans (`vision_spans` / `img_bidir_end_opt`), dynamic-SMEM router Top-K (`n_exp <= 8192`), and persistent `tmp_up_scratch`.
-  - Added multi-slot DFlash batching + `snapshot_slot()`/`restore_slot()`, `KvTier::Ram` (`--kv-ram` / `VX_KV_RAM`), GPU P2P AllReduce, `embed()`, `sleep()`/`wake()`, and mid-prefill `cancel_fn`.
-  - Implemented the 27-layer Gemma 4 SigLIP Vision Encoder (CPU + CUDA).
-  - Added SSRF-safe remote `http(s)://` image fetching (`RemoteImagePolicy`, `is_ssrf_blocked_ip`, DNS pre-resolution, and hop-by-hop redirect validation).
+- **Cross-OS & Cross-SM `DeepSeek-V4.1` (`ds41`) CED MoE + Engram + DSpark** (`src/ds41/*`, `src/serve/ds41_backend.{h,cpp}`, `assets/deepseek_v41_*.bin`):
+  - Integrated `DeepSeek-V4.1-Flash` (`ds41`) supporting 0-conversion raw HuggingFace SafeTensors, VTQ GGUF v3, and `.vxds` shards.
+  - Supports Engram memory tables, DSpark speculative decoding, and `vx ds41-aux-worker` RDMA/TCP auxiliary pool.
+  - Ported cleanly across Linux & Windows with warp-shuffle FP32 FMA fallbacks for non-`sm_70` GPUs (`Portable Compat` on Ampere/Blackwell, `Native Specialized` on Volta `sm_70`).
 
-- **Mistral 5, Qwen 4 & Speculative Decoding**:
-  - *Files*: `src/mistral5/*`, `src/gpu/*`, `src/prefill/pf_engine.cuh`, `src/spec/*`, `src/core/kv_mode.h`.
-  - Added Mistral 5 universal GGML quant dispatch, `KvTier::Ram`, `embed()`, `sleep()`/`wake()`, and `plain_idx` prefill chunking.
-  - Fixed main DFlash2 partial-batch handling, `dsampler.h` guard, `pf_engine.cuh` chunk edge, and `SpecEngine::step_certain(..., out_hidden)` for `GpuBackend::embed()`.
-  - Unified tri-state `--kv-ram[=auto|on|off]` / `VX_KV_RAM` parsing into a 4-state `KvRamPolicy` across Qwen 4, Mistral 5, and Gemma 4.
-  - Preserves multi-request KV pool capacity under `--kv-ram`.
+- **Universal Dense / VLM Engine + Blackwell `sm_120a`/`sm_121a` `NVFP4`**:
+  - *Files*: `src/dense/*`, `src/arch/blackwell/`, `src/serve/dense_backend.{h,cpp}`, `src/quant/nvfp4_bxd.h`.
+  - Unified the `axd`/`bxd`/`vxd` Universal Dense & VLM engine directly behind `vx` (`vx serve`, `vx inspect`, `vx plan` auto-routing + `vx dense <subcmd>`).
+  - Models: `Muse-Glimmer-1.5-30B`, `Gemma 2/3/4 Dense`, `Llama 3/3.3`, `Qwen 2.5/3`, `Phi-3/4`, `EXAONE`, `Mistral`, `Command-R`.
+  - Quants: Official `FITQ 1.0` (isolated under `vx::dense_fitq1`), `FITQ-128`, `VTQ 1.0`, and 5th-gen Blackwell `NVFP4` (`kind::mxf4nvf4`).
+  - Runtime: 3-Way Hybrid Offload, 32-slot Continuous Batching, Dynamic Paged Radix KV + 4-bit `NVFP4+FWHT-32` KV, and Batched `DFlash-2`.
+  - Features: Multimodal Vision (`27L`/`50L`), Runtime LoRA, and `/v1/embeddings`.
 
-- **OpenAI / HTTP Server, Scheduler & Runtime LoRA** (`src/serve/*`):
-  - Added `POST /v1/embeddings` (float + base64 + Matryoshka `dimensions` + 501 fallback), `GET /slots`, `GET /props`, and enhanced `POST /tokenize` (`add_special`, `with_pieces`).
-  - Added Prometheus TTFT/ITL histograms and `vx_model_info` in `GET /metrics`.
-  - Added `n = 1..16` multi-choice generation on `/v1/chat/completions` & `/v1/completions` and multi-item `prompt` arrays on `/v1/completions` (streaming & non-streaming).
-  - Added runtime LoRA hot-load/hot-unload (`POST /v1/lora` `action: load|unload`, `vx ctl lora load|unload`) with path-policy containment and scheduler quiesce barrier.
-  - Runtime LoRA supports sleeping-GPU wake-verify/resleep and fault-aware multi-replica rollback.
-  - Added lazy `strict:true` under `tool_choice=auto` for Qwen 4 & Gemma 4, composite `tools` + `response_format` union GBNF, and nested `object`/`array` Qwen parameter schemas.
-  - Fixed Gemma 4 `g4str` `'<'` handling, `ApiSink` stop-sequence logprobs tail trimming, and `/v1/completions` `echo: true` prompt logprobs offsets.
-  - Added HTTP Keep-Alive timeouts/max-count, 200 ms streaming disconnect detection, and 2 reserved admin threads + HTTP 503 `server_busy` overload guard.
-  - Added mid-prefill cancel callback, starvation-free HoL skip, and first-arrival prefill chunking.
-
-- **CLI & Tokenizer Ergonomics** (`src/cli/*`, `src/serve/tokenizer.*`, `src/serve/ollama.cpp`):
-  - Added fallback pre-tokenizers (`qwen2`, `default`, empty) and shared fallback chat templates when GGUF omits `tokenizer.chat_template`.
-  - Added `vx chat` Ctrl-C turn interrupt & multi-line (`/ml`, trailing `\`), `vx run`/`vx prefill` `.json` prompt loading, `vx bench` `_c16.json` auto-concurrency, and synced `/api/version` to `0.7.1`.
+- **Deep Cross-Engine Self-Audit Hardening**:
+  - Reserved internal Dense engine slot `0` exclusively for `extract_embedding()` (`user_slot -> eng_slot = user_slot + 1`).
+    - Prevents concurrent `/v1/embeddings` requests from evicting User Slot `0` active chat KV (verified live on RTX 3060 in `tests/vision_fixture.cpp`).
+  - Enabled Dynamic Paged Radix KV (`paged_kv_pool_tokens`, `ensure_paged_room()` → HTTP 503) in `DenseBackend` and hardened `is_dense_gguf()` against MoE `.fitq` containers.
+  - Wired Dense Gemma 4 fallback chat template and ensured bidirectional `vxcuda <-> vxdense_cuda` linkage for single-pass Linux `GNU ld`.
 
 - **Verification**:
-  - Builds: Windows MSVC 17.14.45 + CUDA 13.5 (`sm_86`, `-DVX_WERROR=ON`) 65/65 targets 0 warnings/0 errors; Linux x86_64 Host CI PASS.
-  - Unit tests: `CTest` **14/14 PASS** (`PASS 62` + `test_v080_codex_r1_regressions`).
-  - Live RTX 3060: `vx gpu-kcheck --synthetic` (`0 failure(s)` across Qwen 4, Mistral 5 & Gemma 4).
-  - Code review: Codex PR Review Gate (`gpt-6.3-astra`, `max`, 3 rounds) **`# READY TO MERGE` (P0=0, P1=0)**.
+  - Builds: Windows MSVC 2022 + CUDA 13.5 (`75-real;86-real;120a-real`, `-DVX_WERROR=ON`) **19/19** targets zero-warning build.
+  - Tests & kcheck: Host & CUDA **17/17 CTests PASS**, `vx gpu-kcheck --synthetic` **`0 failure(s)`**, `vx dense kcheck` **`0 failure(s)`**.
+  - Fork profiles: all **6 fork profiles** (`voltaxceed`, `amperexceed`, `blackwellxceed`, `*-dense`) configured & verified cleanly.
 
 ---
 
-## [0.7.0] - 2026-12-21
+### Base Milestone (`v0.7.0` Ampere Foundation — 2026-12-21)
 
-### Native Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, Ubuntu 22.04 Portable Releases & Docker, 8–12 GB Consumer OOB Defaults, & Fast 1×-RAM Startup (`VX_RQ_CACHE` / `VX_MMAP_OFFLOAD`) (PR #47)
+#### Native Ampere `Gemma 4 26B-A4B` MoE + `DFlash B=16`, Ubuntu 22.04 Portable Releases & Docker, 8–12 GB Consumer OOB Defaults, & Fast 1×-RAM Startup (`VX_RQ_CACHE` / `VX_MMAP_OFFLOAD`) (PR #47)
 
 - **Track A — Packaging, Portability & Docker**:
   - *Files*: `.github/workflows/release.yml`, `Dockerfile`, `.dockerignore`, `scripts/package_windows_release.ps1`.
@@ -198,9 +393,6 @@ All notable changes to **AmpereXceed** are documented in this file.
   - Documented Open WebUI `--lang-guard` and Gemma 4 / Mistral 5 `--reasoning-budget-tokens`.
 
 ---
-
-<details>
-<summary><strong>Archived Releases: v0.5.0 – v0.6.1 (Mistral 5 / FITQ 1.0, EN-DFlash2, R=64 Scaling &amp; M1–M6)</strong></summary>
 
 ## [0.6.1] - 2026-12-21
 
@@ -295,6 +487,9 @@ All notable changes to **AmpereXceed** are documented in this file.
     - GPU kcheck: `vx gpu-kcheck --synthetic` (`0 failure(s)`), plus real 95B `gpu-kcheck` on `1×/2× RTX 3090` & `1× RTX 3060` (`DEFAULT` & `REPRODUCIBLE`, **8/8 PASS**, `bit_diffs=0`, `kl=0.0000e+00`).
 
 ---
+
+<details>
+<summary><strong>Archived Releases: v0.5.0 – v0.5.2 (EN-DFlash2, Adaptive Relax, R=64 Scaling &amp; M1–M6)</strong></summary>
 
 ## [0.5.2] - 2026-12-19
 

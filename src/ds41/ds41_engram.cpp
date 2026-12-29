@@ -34,6 +34,7 @@
 #define VXDS_HAS_IO_URING 0
 #endif
 
+#include "fitq/fitq2_file.h"
 #include "platform/ram_probe.h"
 #include "quant/nl3.h"
 #include "quant/nvfp4.h"
@@ -656,6 +657,9 @@ EngramHostRuntime::EngramHostRuntime(EngramHostRuntime&& o) noexcept
     weight_file_off[li] = o.weight_file_off[li];
     scale_file_off[li] = o.scale_file_off[li];
     num_embeddings[li] = o.num_embeddings[li];
+    use_fitq2[li] = o.use_fitq2[li];
+    fitq2_tbl[li] = o.fitq2_tbl[li];
+    o.use_fitq2[li] = false;
     o.direct_weight_fd[li] = -1;
     o.direct_scale_fd[li] = -1;
   }
@@ -686,6 +690,9 @@ EngramHostRuntime& EngramHostRuntime::operator=(EngramHostRuntime&& o) noexcept 
       weight_file_off[li] = o.weight_file_off[li];
       scale_file_off[li] = o.scale_file_off[li];
       num_embeddings[li] = o.num_embeddings[li];
+      use_fitq2[li] = o.use_fitq2[li];
+      fitq2_tbl[li] = o.fitq2_tbl[li];
+      o.use_fitq2[li] = false;
       o.direct_weight_fd[li] = -1;
       o.direct_scale_fd[li] = -1;
     }
@@ -738,7 +745,35 @@ bool EngramHostRuntime::init_from_shard(const VxdsShard& shard, int max_seq_len,
   std::memcpy(multipliers, t_mults->ptr, sizeof(multipliers));
 
   bool all_fds_valid = true;
+  if (shard.is_fitq2() && shard.fitq2() != nullptr) {
+    const auto& f2 = *shard.fitq2();
+    for (int li = 0; li < kNumLayers; ++li) {
+      const int layer_id = Config::kEngramLayerIds[li];
+      const std::string wname = "layers." + std::to_string(layer_id) + ".engram.embed.weight";
+      const auto* rec = f2.find(wname);
+      if (!rec) {
+        if (err) *err = "FITQ 2.0 engram shard missing " + wname;
+        return false;
+      }
+      fitq2_tbl[li] = vx::fitq2::cpu::CpuTableView::from_record(f2, *rec);
+      use_fitq2[li] = true;
+      weight_fp8[li] = nullptr;
+      scale_e8m0[li] = nullptr;
+      weight_fd[li] = -1;
+      scale_fd[li] = -1;
+      num_embeddings[li] = fitq2_tbl[li].rows;
+    }
+    use_pread_mode = false;
+    use_io_uring = false;
+    use_direct_io = false;
+    const int n_slots = std::max(1, max_slots);
+    const size_t init_cap = static_cast<size_t>(std::max(max_seq_len, 4096));
+    slot_caches.assign(static_cast<size_t>(n_slots), std::vector<int32_t>(init_cap, kDeadToken));
+    return true;
+  }
   for (int li = 0; li < kNumLayers; ++li) {
+    use_fitq2[li] = false;
+    fitq2_tbl[li] = {};
     const int layer_id = Config::kEngramLayerIds[li];
     const std::string wname = "layers." + std::to_string(layer_id) + ".engram.embed.weight";
     const std::string sname = "layers." + std::to_string(layer_id) + ".engram.embed.scale";
@@ -977,9 +1012,22 @@ void EngramHostRuntime::commit_tokens_slot(int slot_id, const int32_t* accepted_
 void EngramHostRuntime::gather_dequant_f32(int li, const int64_t* hashes_all_layers,
                                            int seqlen, float* out_f32) const {
   if (seqlen <= 0) return;
+  const int64_t max_rows = num_embeddings[li];
+  if (use_fitq2[li]) {
+    const auto isa = vx::offload::cpu::select_isa();
+    for (int t = 0; t < seqlen; ++t) {
+      const int64_t* hrow = hashes_all_layers + (static_cast<size_t>(t) * kNumLayers + static_cast<size_t>(li)) * kHashCols;
+      float* dst_tok = out_f32 + static_cast<size_t>(t) * kOutDim;
+      for (int c = 0; c < kHashCols; ++c) {
+        int64_t row_id = hrow[c];
+        if (row_id < 0 || row_id >= max_rows) row_id = 0;
+        vx::fitq2::cpu::table_lookup_row_f32(fitq2_tbl[li], row_id, dst_tok + static_cast<size_t>(c) * kHeadDim, isa);
+      }
+    }
+    return;
+  }
   const uint8_t* W = weight_fp8[li];
   const uint8_t* S = scale_e8m0[li];
-  const int64_t max_rows = num_embeddings[li];
 
 #if defined(__linux__)
   if (use_pread_mode && weight_fd[li] >= 0 && scale_fd[li] >= 0) {
@@ -1010,9 +1058,23 @@ void EngramHostRuntime::gather_dequant_f32(int li, const int64_t* hashes_all_lay
 void EngramHostRuntime::gather_dequant_f16_range(int li, const int64_t* hashes_all_layers,
                                                  int t_begin, int t_end, uint16_t* out_f16) const {
   if (t_begin >= t_end) return;
+  const int64_t max_rows = num_embeddings[li];
+  if (use_fitq2[li]) {
+    const auto isa = vx::offload::cpu::select_isa();
+    for (int t = t_begin; t < t_end; ++t) {
+      const int64_t* hrow =
+          hashes_all_layers + (static_cast<size_t>(t) * kNumLayers + static_cast<size_t>(li)) * kHashCols;
+      uint16_t* dst_tok = out_f16 + static_cast<size_t>(t) * kOutDim;
+      for (int c = 0; c < kHashCols; ++c) {
+        int64_t row_id = hrow[c];
+        if (row_id < 0 || row_id >= max_rows) row_id = 0;
+        vx::fitq2::cpu::table_lookup_row_f16(fitq2_tbl[li], row_id, dst_tok + static_cast<size_t>(c) * kHeadDim, isa);
+      }
+    }
+    return;
+  }
   const uint8_t* W = weight_fp8[li];
   const uint8_t* S = scale_e8m0[li];
-  const int64_t max_rows = num_embeddings[li];
 
   auto run_slice = [&](int tb, int te) {
 #if defined(__linux__)

@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <mutex>
 
+#include "gpu/arch_policy.cuh"
 #include "gpu/cublas_loader.h"
 #include "gpu/launch_bounds.cuh"
 #include "kern/ops.cuh"
@@ -51,21 +52,17 @@ __device__ __forceinline__ float apply_clamped_swiglu(float g, float u, float li
   return (g / (1.0f + __expf(-g))) * u * w;
 }
 
-// Native Volta sm_70 FP16 Tensor Core MMA (8x8x4, row x col -> f32) matching ds41_kernels.cu lane layout
+// Native Turing/Ampere/Ada/Blackwell (sm_75+) FP16 Tensor Core MMA (sm_80+: m16n8k16; sm_75: 2x m16n8k8)
 [[maybe_unused]] __device__ __forceinline__ void hmma16816_q8p(
     float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  vx::gpu::mma_m16n8k16_f32_f16(d[0], d[1], d[2], d[3], a0, a1, a2, a3, b0, b1);
 #else
   (void)d; (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
 #endif
 }
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
 [[maybe_unused]] __device__ __forceinline__ void hmma884_q8p(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
   asm volatile(
@@ -103,27 +100,23 @@ __device__ __forceinline__ float apply_clamped_swiglu(float g, float u, float li
 }
 #endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void mma_m16n8k16_f16_vtq(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  vx::gpu::mma_m16n8k16_f32_f16(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1);
 }
 
 __device__ __forceinline__ void mma_m16n8k32_s8_vtq(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+  vx::gpu::mma_m16n8k32_s32_s8(
+      d0, d1, d2, d3,
+      static_cast<int32_t>(a0), static_cast<int32_t>(a1),
+      static_cast<int32_t>(a2), static_cast<int32_t>(a3),
+      static_cast<int32_t>(b0), static_cast<int32_t>(b1));
 }
 #endif
 
@@ -187,12 +180,11 @@ static int ds41_vtq_cached_cc_packed() {
   return v;
 }
 
-static inline int ds41_vtq_cached_cc_major() {
-  return ds41_vtq_cached_cc_packed() / 10;
-}
-
 static inline bool ds41_vtq_is_ampere_plus() {
-  return ds41_vtq_cached_cc_major() >= 8;
+  const int cc = ds41_vtq_cached_cc_packed();
+  const int maj = cc / 10;
+  const int min = cc % 10;
+  return (maj > 7) || (maj == 7 && min >= 5);
 }
 
 template <int ROWS_PER_BLK, int SK_WARPS, bool OUT_F32>
@@ -385,7 +377,7 @@ __global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? 8 : 4)
 k_linear_q8p_tc_m16_sm80(const __half* __restrict__ A, const int8_t* __restrict__ W,
                          const __half* __restrict__ S, void* __restrict__ C_void,
                          int M_total, int m_base, int N, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int gid = lane >> 2;
@@ -474,7 +466,7 @@ __global__ void __launch_bounds__(WARPS * 32, (NP == 1) ? 8 : 4)
 k_linear_q8p_tc_sm70(const __half* __restrict__ A, const int8_t* __restrict__ W,
                      const __half* __restrict__ S, void* __restrict__ C_void,
                      int M_total, int m_base, int N, int K) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int gid = lane >> 2;
@@ -654,7 +646,7 @@ k_linear_q8p_tc_sm70(const __half* __restrict__ A, const int8_t* __restrict__ W,
 
 // Wave D.1: Zero-Atomic Intra-CTA Split-K Volta HMMA.884 Q8P Linear for small-N (N <= 1536, 2 <= M <= 8)
 // Eliminates 1-warp/CTA occupancy starvation on wkv (N=512, 8x warps/SM) and wq_a/idx_wqb (N<=1280, 4x warps/SM).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
 [[maybe_unused]] __device__ __forceinline__ void q8p_hmma_chunk_m8(float (&cs)[8], uint32_t wa, uint32_t wb,
                                                   const uint4* a16, int kb, int c, bool valid) {
   uint32_t a0, a1, a2, a3;
@@ -672,7 +664,7 @@ k_linear_q8p_tc_splitk_sm70(const __half* __restrict__ A, const int8_t* __restri
                             const __half* __restrict__ S, void* __restrict__ C_void,
                             int M_total, int m_base, int N, int K) {
   static_assert(SPLIT_K == 4 || SPLIT_K == 8, "SPLIT_K must be 4 or 8");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -1474,7 +1466,7 @@ k_blockdiag_woa_q8p_tc_sm70(const __half* __restrict__ o,
                             __half* __restrict__ out,
                             int M_total, int m_base,
                             int n_groups, int o_lora_rank, int grp_in) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int gid = lane >> 2;
@@ -1650,7 +1642,7 @@ k_blockdiag_woa_q8p_tc_splitk_sm70(const __half* __restrict__ o,
                                    int M_total, int m_base,
                                    int n_groups, int o_lora_rank, int grp_in) {
   static_assert(SPLIT_K == 4 || SPLIT_K == 8, "SPLIT_K must be 4 or 8");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -1963,7 +1955,7 @@ k_fused_gate_up_swiglu_q8p_tc_sm70(const __half* __restrict__ A,
                                    const int8_t* __restrict__ Wu, const __half* __restrict__ Su,
                                    __half* __restrict__ out,
                                    int M_total, int N, int K, float limit) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int wid = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int gid = lane >> 2;
@@ -2160,7 +2152,7 @@ k_fused_gate_up_swiglu_q8p_tc_sm70(const __half* __restrict__ A,
 }
 
 // Wave D.1: Zero-Atomic Intra-CTA Split-K Fused Gate+Up+SwiGLU Q8P HMMA.884 (sh_w1+sh_w3 N=576: 72 -> 576 warps = 8x!)
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 750
 [[maybe_unused]] __device__ __forceinline__ void q8p_hmma_pair_m8(float (&csg)[8], float (&csu)[8],
                                                  uint32_t wga, uint32_t wgb,
                                                  uint32_t wua, uint32_t wub,
@@ -2186,7 +2178,7 @@ k_fused_gate_up_swiglu_q8p_tc_splitk_sm70(const __half* __restrict__ A,
                                           __half* __restrict__ out,
                                           int M_total, int m_base, int N, int K, float limit) {
   static_assert(SPLIT_K == 4 || SPLIT_K == 8, "SPLIT_K must be 4 or 8");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   const int tid = static_cast<int>(threadIdx.x);
   const int wid = tid >> 5;
   const int lane = tid & 31;
@@ -3547,7 +3539,7 @@ __device__ __forceinline__ void run_vtq_expert_gu_tile(
           }
         }
       } else if constexpr (MAX_NC >= 8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
         // Native Ampere sm_80 624-TOPS INT8 IMMA (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32)!
         const int gid = lane >> 2;
         const int tid4 = lane & 3;
@@ -3959,7 +3951,7 @@ __device__ __forceinline__ void run_vtq_expert_down_tile(
           }
         }
       } else if constexpr (MAX_NC >= 8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
         // Native Ampere sm_80 624-TOPS INT8 IMMA (mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32)!
         const int gid = lane >> 2;
         const int tid4 = lane & 3;
@@ -4465,7 +4457,7 @@ k_moe_vtq_persist_m1_gu(const vx::kern::vtq_k::VtqAct128* __restrict__ x_vtq,
   if (n_small <= 0) return;
   const int wid = static_cast<int>(threadIdx.x) >> 5;
   const int lane = static_cast<int>(threadIdx.x) & 31;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   __shared__ float s_g[4][8];
   __shared__ float s_u[4][8];
   const int tiles_per_exp = inter_dim >> 3;
@@ -4651,7 +4643,7 @@ __device__ __forceinline__ void ds_vtq_f16_gu_pass(
   }
   __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   (void)q; (void)j; (void)ra;
   constexpr int NP16 = (NTILES + 1) >> 1;
   const int gid = lane >> 2;
@@ -4905,7 +4897,7 @@ __device__ __forceinline__ void ds_vtq_f16_down_pass(
     sh_tids[tid] = __ldg(tids + ec + tid);
   }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   (void)q; (void)j; (void)ra;
   constexpr int NP16 = (NTILES + 1) >> 1;
   const int gid = lane >> 2;

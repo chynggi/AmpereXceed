@@ -521,20 +521,38 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
     std::sort(cand.begin(), cand.end());  // ascending id: the summation order of every normalisation below
   }
   std::vector<double> e(cand.size());
+  std::vector<float> del(cand.size());
   double s = 0;
   for (size_t i = 0; i < cand.size(); ++i) {
-    const float del = dv(cand[i]);
-    s += (e[i] = (del < -745.2f) ? 0.0 : std::exp(static_cast<double>(del)));
+    del[i] = dv(cand[i]);
+    s += (e[i] = (del[i] < -745.2f) ? 0.0 : std::exp(static_cast<double>(del[i])));
   }
   std::vector<uint8_t> keep(cand.size(), 1);
   if (cfg.top_p < 1.f) {  // the shortest rank-order prefix with mass >= top_p
-    std::vector<size_t> ord(cand.size());
-    std::iota(ord.begin(), ord.end(), 0);
-    std::sort(ord.begin(), ord.end(), [&](size_t a, size_t b) { return by_rank(cand[a], cand[b]); });
     std::fill(keep.begin(), keep.end(), uint8_t{0});
     const double thr = static_cast<double>(cfg.top_p) * s;
     double cum = 0;
+    auto before = [&](uint32_t a, uint32_t b) {
+      return del[a] > del[b] || (del[a] == del[b] && a < b);
+    };
+    // Below the cut, each token has e < (1 - top_p) * s / M, where M is the
+    // candidate count, so together they have less than (1 - top_p) * s and the
+    // prefix ends above the cut; 0.01 is a margin for rounding.
+    const double tail = (1.0 - static_cast<double>(cfg.top_p)) * s;
+    const float cut = static_cast<float>(std::log(tail / static_cast<double>(cand.size()))) - 0.01f;
+    std::vector<uint32_t> ord(cand.size());
+    std::iota(ord.begin(), ord.end(), 0u);
+    const auto mid = std::partition(ord.begin(), ord.end(), [&](uint32_t i) { return del[i] >= cut; });
+    const auto begin = ord.begin();
+    const auto end = ord.end();
+    size_t sorted = 0;
     for (size_t j = 0; j < ord.size(); ++j) {
+      if (j == sorted) {
+        const auto last = (j == 0 && mid != begin) ? mid : end;
+        const auto first = (j == 0) ? begin : begin + static_cast<std::ptrdiff_t>(j);
+        std::sort(first, last, before);
+        sorted = static_cast<size_t>(last - begin);
+      }
       keep[ord[j]] = 1;
       cum += e[ord[j]];
       if (cum >= thr) break;

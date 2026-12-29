@@ -2,6 +2,7 @@
 #include "mistral5/vtq_mod/mistral5_engine_impl.cuh"
 
 #include "gpu/engine.h"
+#include "plan/super_chunk_policy.h"
 
 namespace vx::mistral5::vtq_mod {
 
@@ -872,6 +873,31 @@ void Mistral5Engine::Impl::init(bool allow_ep_aux) {
     if (pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
         cfg.prefill_chunk == 512 && est_nv_slack == 0ULL && min_nv_free >= (20ULL << 30)) {
       cfg.prefill_chunk = 2048;
+    }
+    // SuperChunk-Auto: when ample VRAM slack exists above weights (> 2 GiB) and user did not pass an
+    // explicit chunk override, scale prefill_chunk cleanly by hardware M_ridge * E / K_top within slack!
+    if (pc_env == 0 && !cfg.exact_mode && !pp_hybrid && !has_remote_aux_cfg &&
+        est_nv_slack >= (2ULL << 30) && n_nv_probe > 0) {
+      cudaDeviceProp p0{};
+      (void)cudaGetDeviceProperties(&p0, dev_order[static_cast<size_t>(nv_beg_probe)]);
+      vx::plan::SuperChunkPlanInput sc_in{};
+      sc_in.cc_major = p0.major;
+      sc_in.cc_minor = p0.minor;
+      sc_in.sm_count = p0.multiProcessorCount;
+      sc_in.vram_total_bytes = static_cast<uint64_t>(p0.totalGlobalMem);
+      sc_in.vram_free_bytes = est_nv_slack;
+      sc_in.integrated = (p0.integrated != 0);
+      sc_in.weight_bpw = 4.0;
+      sc_in.n_experts = std::max(1, hp.n_expert);
+      sc_in.top_k = std::max(1, hp.n_expert_used);
+      sc_in.per_token_ws_bytes = 256ULL * 1024ULL;
+      sc_in.vram_reserve_bytes = 1ULL << 30;
+      sc_in.free_vram_fraction = 0.25;
+      sc_in.min_chunk = std::max(1024, cfg.prefill_chunk);
+      sc_in.max_chunk = std::min(cfg.max_context, 4096);
+      sc_in.align = 512;
+      const int sc_chunk = vx::plan::plan_moe_super_chunk(sc_in).chunk;
+      if (sc_chunk > cfg.prefill_chunk) cfg.prefill_chunk = sc_chunk;
     }
     // Cycle 4B: Workload-aware multi-GPU S3 offload auto prefill_chunk policy.
     // For dedicated `vx-prefill` (prefill_only), auto-upgrade 512 -> 2048 (3.59x faster 4K/16K/32K prefill!).
@@ -3995,6 +4021,18 @@ void Mistral5Engine::Impl::copy_experts_raw_parallel(const gguf::ModelFiles& src
     const uint64_t d1 = m.gguf_dn_off[static_cast<size_t>(m.e0 + e_end)] - d_base;
     if (u1 > u0) std::memcpy(dst_up + u0, src_up + u0, static_cast<size_t>(u1 - u0));
     if (d1 > d0) std::memcpy(dst_down + d0, src_dn + d0, static_cast<size_t>(d1 - d0));
+#if defined(__linux__)
+    // The copy is in RAM now: unmap the file pages just read. They stay in the page cache, but the kernel can reclaim
+    // them at once instead of counting tens of GB as recently used by this process.
+    auto drop_src_pages = [](const uint8_t* p, uint64_t len) {
+      const uintptr_t pg = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+      const uintptr_t a0 = (reinterpret_cast<uintptr_t>(p) + pg - 1u) & ~(pg - 1u);
+      const uintptr_t a1 = (reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(len)) & ~(pg - 1u);
+      if (a1 > a0) (void)::madvise(reinterpret_cast<void*>(a0), static_cast<size_t>(a1 - a0), MADV_DONTNEED);
+    };
+    drop_src_pages(src_up + u0, u1 - u0);
+    drop_src_pages(src_dn + d0, d1 - d0);
+#endif
   };
   run_parallel_slices(nt, worker);
 }
@@ -4264,7 +4302,10 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
             !numa_band_en && (pkg_groups.size() >= 2 && m.E_l >= 2) &&
             (parse_m5_tristate_env("VX_M5_SOCKET_BAND", std::getenv("VX_M5_SOCKET_BAND")) != M5TriState::Off);
         if (!numa_band_en && !sock_band_en) {
-          tgt_nd = numa_nodes.empty() ? -1 : numa_nodes[static_cast<size_t>((m.E_l > 0) ? (m.e0 / m.E_l) : 0) % numa_nodes.size()];
+          // With one rank all offloaded experts belong to it: spread them over the nodes, one node may be too small for them.
+          tgt_nd = (numa_nodes.empty() || W == 1)
+                       ? -1
+                       : numa_nodes[static_cast<size_t>((m.E_l > 0) ? (m.e0 / m.E_l) : 0) % numa_nodes.size()];
           m.host_numa_node = static_cast<int8_t>(tgt_nd);
           const std::vector<int> bind_nds = (tgt_nd >= 0) ? std::vector<int>{tgt_nd} : numa_nodes;
           m.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_up_raw_bytes, bind_nds);
@@ -4593,7 +4634,10 @@ void Mistral5Engine::Impl::load_rank_experts(RankCtx& Rk, uint64_t& out_total_by
           !numa_band_en && (pkg_groups.size() >= 2 && m.E_l >= 2) &&
           (parse_m5_tristate_env("VX_M5_SOCKET_BAND", std::getenv("VX_M5_SOCKET_BAND")) != M5TriState::Off);
       if (!numa_band_en && !sock_band_en) {
-        tgt_nd = numa_nodes.empty() ? -1 : numa_nodes[static_cast<size_t>((m.E_l > 0) ? (m.e0 / m.E_l) : 0) % numa_nodes.size()];
+        // With one rank all offloaded experts belong to it: spread them over the nodes, one node may be too small for them.
+        tgt_nd = (numa_nodes.empty() || W == 1)
+                     ? -1
+                     : numa_nodes[static_cast<size_t>((m.E_l > 0) ? (m.e0 / m.E_l) : 0) % numa_nodes.size()];
         m.host_numa_node = static_cast<int8_t>(tgt_nd);
         const std::vector<int> bind_nds = (tgt_nd >= 0) ? std::vector<int>{tgt_nd} : numa_nodes;
         m.h_up_raw = M5CpuMoePool::alloc_numa_interleaved(m.h_up_raw_bytes, bind_nds);

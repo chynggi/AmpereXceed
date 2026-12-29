@@ -38,6 +38,7 @@
 
 #include "platform/platform.h"
 #include "exec/layer_drain.h"
+#include "offload/exchange_rotation.h"
 #include "tier/page_cache.h"
 #include "tier/pinned.h"
 #include "tier/ram_market.h"
@@ -230,6 +231,7 @@ struct TierStats {
   uint64_t windows = 0;
   // s3:excl: VRAM experts copied back into RAM (D2H of the VRAM slot) before they could become victims
   uint64_t writebacks = 0, writeback_bytes = 0, writeback_refused = 0;
+  uint64_t writeback_rotations = 0, writeback_bytes_saved = 0;
   // s3:ssd_pf: requests seen, reads issued, skipped (in RAM / reading already / stale), no free slot; used = a gate
   // request of the same window found the read landed or merged with it; wasted = landed, not asked for in its window
   uint64_t pf_posted = 0, pf_reads = 0, pf_bytes = 0, pf_skipped = 0, pf_noroom = 0, pf_used = 0, pf_wasted = 0;
@@ -454,6 +456,8 @@ class ExpertTier {
   uint8_t* slot_host(int cls, int slot) const;
   uint64_t slot_dev(int cls, int slot) const;
   uint8_t* l2_slot_host(int cls, int slot) const;
+  void init_slot_rotation_table_locked();
+  void ensure_wb_exchange_staging_locked();
   void l2_drop(size_t item);
   void l2_put(size_t item, const uint8_t* src);
   double ssd_gbs_unlocked() const;
@@ -524,6 +528,11 @@ class ExpertTier {
   std::deque<Part> parts_queue0_, parts_queue_bg_, parts_queue_pf_;
   // s3:excl write-backs in flight (item -> RAM slot Moving until writeback_end)
   std::unordered_map<size_t, int> wb_;
+  // EXCHANGE_ROTATION: O(1) pinned staging buffer <-> RAM slot pointer swap table
+  offload::ExchangeRotationTable wb_exchange_;
+  PinnedArena wb_exchange_arena_;
+  std::unordered_map<size_t, int> wb_staging_;
+  bool wb_exchange_ready_ = false;
   // s3:ssd_pf
   PinnedArena pf_arena_;
   PfRegion* pf_ = nullptr;

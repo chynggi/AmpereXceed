@@ -17,6 +17,9 @@
 #if defined(CX_ARCH_PACK_BLACKWELL)
 #include "blackwell/arch_pf_gemm_hook.cuh"
 #endif
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "hopper/arch_pf_gemm_hook.cuh"
+#endif
 #if defined(CX_ARCH_PACK_AMPERE)
 #include "ampere/arch_pf_gemm_hook.cuh"
 #endif
@@ -38,6 +41,11 @@ inline bool try_launch_pf_ggml(vx::kern::PfGemmArgs& a, dim3& grid, cudaStream_t
 #if defined(CX_ARCH_PACK_BLACKWELL)
   if (cc == 120 || cc == 121 || cc == 1200 || cc == 1210) {
     if (blackwell_pf::try_launch_pf_ggml<T, HILO, L4>(a, grid, s, cc)) return true;
+  }
+#endif
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (cc == 90 || cc == 900) {
+    if (hopper_pf::try_launch_pf_ggml<T, HILO, L4>(a, grid, s, cc)) return true;
   }
 #endif
 #if defined(CX_ARCH_PACK_AMPERE)

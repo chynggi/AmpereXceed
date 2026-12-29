@@ -38,11 +38,13 @@
 #include "arch/rank_route.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "offload/router_seed.h"
 #include "core/kv_mode.h"
 #include "fitq/fitq_file.h"
 #include "gemma4/gemma4_dflash.h"
 #include "gemma4/gemma4_kernels.cuh"
 #include "gguf/gguf.h"
+#include "plan/super_chunk_policy.h"
 #include "gpu/device_ctx.cuh"
 #include "mistral5/mistral5_fitq1.cuh"
 #include "multi/asym_expert_map.h"
@@ -866,6 +868,77 @@ struct Gemma4Engine::Impl {
     }
 
     ranks.resize(static_cast<size_t>(world));
+    // SuperChunk-Auto for Gemma 4 MoE: compute hardware M_ridge from device CC/SM/VRAM and auto-scale
+    // default prefill_chunk from 512 -> 1024..4096 within post-load free VRAM headroom (strictly honoring
+    // explicit --chunk overrides and exact/reproducible modes!).
+    if (!cfg.prefill_chunk_explicit && !det_mode && cfg.max_context > cfg.prefill_chunk) {
+      const char* sc_env = std::getenv("VX_SUPER_CHUNK_AUTO");
+      const bool sc_on = !(sc_env && std::strcmp(sc_env, "0") == 0);
+      if (sc_on) {
+        uint64_t min_free_b = UINT64_MAX;
+        uint64_t min_tot_b = UINT64_MAX;
+        int min_sm = 64;
+        int cc_maj = 8, cc_min = 0;
+        bool integrated = false;
+        for (int rk = 0; rk < world; ++rk) {
+          const int dev = cfg.devices[static_cast<size_t>(rk)];
+          size_t fb = 0, tb = 0;
+          cudaDeviceProp prop{};
+          if (cudaSetDevice(dev) == cudaSuccess) {
+            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+              min_free_b = std::min<uint64_t>(min_free_b, static_cast<uint64_t>(fb));
+              min_tot_b = std::min<uint64_t>(min_tot_b, static_cast<uint64_t>(tb));
+            }
+            if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+              if (rk == 0 || prop.multiProcessorCount < min_sm) min_sm = prop.multiProcessorCount;
+              if (rk == 0) {
+                cc_maj = prop.major;
+                cc_min = prop.minor;
+                integrated = (prop.integrated != 0);
+              }
+            }
+          } else {
+            (void)cudaGetLastError();
+          }
+        }
+        uint64_t model_tot_b = 0ULL;
+        if (!mf.is_fitq()) {
+          for (const auto* t : mf.tensors()) model_tot_b += t->nbytes;
+        }
+        const uint64_t per_rank_model_b = model_tot_b / static_cast<uint64_t>(std::max(1, world));
+        const uint64_t vram_cushion_b = static_cast<uint64_t>(std::max(0.5, cfg.vram_margin_gb + 1.0) * (1024.0 * 1024.0 * 1024.0));
+        const uint64_t post_load_free_b =
+            (min_free_b != UINT64_MAX && min_free_b > per_rank_model_b + vram_cushion_b)
+                ? (min_free_b - per_rank_model_b - vram_cushion_b)
+                : 0ULL;
+        if (post_load_free_b >= (512ULL << 20)) {
+          // Per-token Gemma4 activation scratch: ~64 KiB/tok (Q/K/V/attn/FFN/MoE h_act for K_top=8, exp_ff=704)
+          const uint64_t moe_hact_b =
+              static_cast<uint64_t>(std::max(1, hp.n_expert_used)) * static_cast<uint64_t>(std::max(256, hp.expert_ff)) * sizeof(float);
+          const uint64_t per_tok_ws = std::max<uint64_t>(65536ULL, moe_hact_b + static_cast<uint64_t>(hp.n_embd) * 32ULL);
+          vx::plan::SuperChunkPlanInput sc_in{};
+          sc_in.cc_major = cc_maj;
+          sc_in.cc_minor = cc_min;
+          sc_in.sm_count = min_sm;
+          sc_in.vram_total_bytes = (min_tot_b == UINT64_MAX) ? 0ULL : min_tot_b;
+          sc_in.vram_free_bytes = post_load_free_b;
+          sc_in.integrated = integrated;
+          sc_in.weight_bpw = 4.5;
+          sc_in.n_experts = std::max(1, hp.n_expert);
+          sc_in.top_k = std::max(1, hp.n_expert_used);
+          sc_in.per_token_ws_bytes = per_tok_ws;
+          sc_in.vram_reserve_bytes = 256ULL << 20;
+          sc_in.free_vram_fraction = 0.25;
+          sc_in.min_chunk = std::min(1024, cfg.max_context);
+          sc_in.max_chunk = std::min(cfg.max_context, 4096);
+          sc_in.align = 256;
+          const auto sc_plan = vx::plan::plan_moe_super_chunk(sc_in);
+          if (sc_plan.chunk > cfg.prefill_chunk) {
+            cfg.prefill_chunk = sc_plan.chunk;
+          }
+        }
+      }
+    }
     const int eff_vis_batch = (cfg.vision_max_tokens > 0) ? std::min(cfg.vision_max_tokens, cfg.max_context) : 0;
     const int max_batch = std::max({cfg.max_rows, cfg.prefill_chunk, kMaxVerifyChain, eff_vis_batch});
     const int n_vocab = hp.effective_vocab();
@@ -1499,8 +1572,40 @@ struct Gemma4Engine::Impl {
           lg.static_off_up = one_g;
           lg.static_off_down = one_g + one_u;
           lg.d_static_slab = alloc_dev_padded(static_cast<size_t>(n_res) * one_tot);
-          for (int le = 0; le < n_res; ++le) {
-            uint8_t* dst = lg.d_static_slab + static_cast<size_t>(le) * one_tot;
+          // Zero-calibration router-norm VRAM seeding: when only a subset of local experts fits in VRAM,
+          // prioritize experts with larger router weight norms (weighted by ffn_gate_inp.scale if present)
+          // instead of arbitrary expert-ID order `0..n_res-1`.
+          std::vector<int> pick_order(static_cast<size_t>(rc.E_l));
+          std::iota(pick_order.begin(), pick_order.end(), 0);
+          if (!lg.all_static_resident && !det_mode && !mf.is_fitq() && vx::offload::router_seed_env_on()) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            if (const auto* rt = find_opt_t(p + "ffn_gate_inp")) {
+              std::vector<float> r_scale;
+              if (const auto* rs = mf.tensor(p + "ffn_gate_inp.scale")) {
+                r_scale.resize(static_cast<size_t>(hp.n_embd), 1.0f);
+                if (rs->type == static_cast<uint32_t>(GgmlType::F32)) {
+                  std::memcpy(r_scale.data(), mf.tensor_data(*rs), static_cast<size_t>(hp.n_embd) * sizeof(float));
+                } else if (quant::dequant_supported(rs->type)) {
+                  quant::dequant_row(rs->type, mf.tensor_data(*rs), r_scale.data(), static_cast<int64_t>(hp.n_embd));
+                }
+              }
+              const int64_t r_rb = static_cast<int64_t>(rt->nbytes / static_cast<size_t>(std::max(1, hp.n_expert)));
+              std::vector<double> full_scores(static_cast<size_t>(hp.n_expert), 0.0);
+              if (vx::offload::score_layer_experts_from_gguf_router(
+                      mf.tensor_data(*rt), rt->type, r_rb, nullptr,
+                      r_scale.empty() ? nullptr : r_scale.data(), hp.n_expert, hp.n_embd, full_scores.data())) {
+                std::vector<double> local_scores(static_cast<size_t>(rc.E_l), 0.0);
+                for (int le = 0; le < rc.E_l; ++le) {
+                  const int ge = rc.e0 + le;
+                  if (ge >= 0 && ge < hp.n_expert) local_scores[static_cast<size_t>(le)] = full_scores[static_cast<size_t>(ge)];
+                }
+                pick_order = vx::offload::rank_experts_by_score(local_scores.data(), rc.E_l);
+              }
+            }
+          }
+          for (int slot_i = 0; slot_i < n_res; ++slot_i) {
+            const int le = pick_order[static_cast<size_t>(slot_i)];
+            uint8_t* dst = lg.d_static_slab + static_cast<size_t>(slot_i) * one_tot;
             lg.d_gate[static_cast<size_t>(le)] = dst;
             lg.d_up[static_cast<size_t>(le)] = dst + one_g;
             lg.d_down[static_cast<size_t>(le)] = dst + one_g + one_u;

@@ -4182,6 +4182,18 @@ int main() try {
               const std::string null_tc_out = null_tc_tpl.apply(null_tc_in, null_tc_opt);
               check(null_tc_out.find("assistant:hello world|") != std::string::npos);
               check(null_tc_out.find("\"tool_calls\": []") == std::string::npos);
+
+              // Jinja2 `is [not] sameas` rewrite (outside string literals) + global `| replace` filter
+              vx::serve::ChatTemplate mg_tpl(
+                  "{%- set d = true -%}{%- set f = false -%}{%- set n = none -%}"
+                  "{{ d is not sameas false }}|{{ f is sameas false }}|{{ d is sameas true }}|"
+                  "{{ n is sameas none }}|{{ d is not sameas none }}|"
+                  "{{ 'keep is not sameas false literal' }}|"
+                  "{{ '<video>hi<video>' | replace('<video>', '< video>') }}|"
+                  "{{ 'aaaa' | replace('a', 'b', 2) }}",
+                  "", "");
+              check(mg_tpl.render(msgs, nullptr, false, nullptr) ==
+                    "True|True|True|True|True|keep is not sameas false literal|< video>hi< video>|bbaa");
             }
 
             // 18c. HTTP/1.0 streaming responses omit Transfer-Encoding: chunked, force Connection: close, and send raw body

@@ -34,6 +34,7 @@
 #include "ds41/ds41_gpu_sampler.cuh"
 #include "ds41/ds41_kernels.cuh"
 #include "ds41/ds41_plan.h"
+#include "plan/super_chunk_policy.h"
 #include "quant/nl3.h"
 #include "quant/nvfp4.h"
 #include "spec/philox.h"
@@ -8151,12 +8152,40 @@ bool Ds41StagePipeline::init_impl(const PipelineConfig& cfg, std::string* err) {
   micro_prof_enabled_ = vxds_profile_enabled();
   micro_prof_.reset(micro_prof_enabled_);
   aux_ring_slot_ = 0;
-  // Wave G.2: Default super-chunk prefill size = 2048 on single-node offload; skip 408 MiB reserve in PP / partial-stage mode!
+  // Wave G.2 + SuperChunk-Auto: roofline-scaled super-chunk prefill size on single-node offload; skip in PP / partial-stage mode!
   const bool is_pp_or_partial =
       (cfg_.l_begin > 0 || cfg_.l_end < Config::kNumLayers || !cfg_.pp_peer.empty() ||
        (std::getenv("VXDS_PP_PEER") != nullptr && *std::getenv("VXDS_PP_PEER") != '\0') ||
        (std::getenv("VXDS_FORCE_PP") != nullptr && std::atoi(std::getenv("VXDS_FORCE_PP")) != 0));
-  pf_super_chunk_ = (cfg_.collect_imatrix || is_pp_or_partial) ? 0 : 2048;
+  if (cfg_.collect_imatrix || is_pp_or_partial) {
+    pf_super_chunk_ = 0;
+  } else {
+    cudaDeviceProp d0p{};
+    size_t fb0 = 0, tb0 = 0;
+    const int d0 = cfg_.gpu_ids.empty() ? 0 : cfg_.gpu_ids[0];
+    (void)cudaSetDevice(d0);
+    (void)cudaGetDeviceProperties(&d0p, d0);
+    (void)cudaMemGetInfo(&fb0, &tb0);
+    vx::plan::SuperChunkPlanInput sc_in{};
+    sc_in.cc_major = d0p.major;
+    sc_in.cc_minor = d0p.minor;
+    sc_in.sm_count = d0p.multiProcessorCount;
+    sc_in.vram_total_bytes = static_cast<uint64_t>(tb0);
+    sc_in.vram_free_bytes = static_cast<uint64_t>(fb0);
+    sc_in.integrated = (d0p.integrated != 0);
+    sc_in.weight_bpw = 4.5;
+    sc_in.n_experts = Config::kNumRoutedExperts;
+    sc_in.top_k = Config::kNumExpertsPerTok;
+    // DS4.1 super-chunk reserve is ~200 KiB/tok (408 MiB @ 2048); keep conservative VRAM cap on 16GB cards.
+    sc_in.per_token_ws_bytes = 204ULL * 1024ULL;
+    sc_in.vram_reserve_bytes = 2ULL << 30;
+    sc_in.free_vram_fraction = 0.08;
+    sc_in.min_chunk = std::max(1024, cfg_.max_chunk);
+    sc_in.max_chunk = std::min(cfg_.max_ctx, 4096);
+    sc_in.align = 512;
+    const auto sc_plan = vx::plan::plan_moe_super_chunk(sc_in);
+    pf_super_chunk_ = std::clamp(sc_plan.chunk, cfg_.max_chunk, 4096);
+  }
   if (!cfg_.collect_imatrix) {
     if (const char* env_sc = std::getenv("VXDS_PF_SUPER_CHUNK"); env_sc && *env_sc) {
       const int v = std::atoi(env_sc);

@@ -25,10 +25,12 @@ bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_
   const int def_gu = gu_is_iq4_q4k ? 2 : 1;
   const int gsel = ea ? K.early_gu : (K.gu_set ? K.gu : (use_av_q8 ? def_gu : (gu_is_iq4_q4k ? 2 : K.gu)));
   const uint64_t gu_mask = K.gu_types | K.gu_types_v4;
+  const bool gu_xq = xq_k::is_xq_blk128(gu_type) && ((d.H % 128) == 0);
   const bool gu_q8_dis = (base_gu == T_Q8_0) && !q8_on();
   const bool gu_nvfp4_dis = (base_gu == T_MXFP4 || base_gu == T_NVFP4) && !nvfp4_on(rows);
   const bool gu_iq4_dis = gu_is_iq4_q4k && !iq4_q4k_on(rows);
-  const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && ((gu_mask >> base_gu) & 1ull)) ? gsel : 0;
+  const bool gu_mask_ok = gu_xq || (base_gu >= 0 && base_gu < 64 && (((gu_mask >> base_gu) & 1ull) != 0ull));
+  const int gum = (!gu_q8_dis && !gu_nvfp4_dis && !gu_iq4_dis && gu_mask_ok) ? gsel : 0;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) dev = 0;
   int cc_maj = 7, cc_min = 0;
@@ -65,10 +67,11 @@ bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_
   bps_g3 = std::clamp(bps_g3, 1, max_bps);
   bps_imma = std::clamp(bps_imma, 1, max_bps);
   const bool gu_fitq = quant::fitq::is_fitq(gu_type) && ((d.H % 128) == 0);
-  const int64_t nx = gu_fitq ? 0 : (static_cast<int64_t>(rows) * d.H);
+  const bool gu_r128 = gu_fitq || gu_xq;
+  const int64_t nx = gu_r128 ? 0 : (static_cast<int64_t>(rows) * d.H);
   prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(
       hdr, cp, cells, d.n_used, sc.groups, x, nx, sc.xq, gum == 2 ? sc.xq2 : nullptr);
-  if (gu_fitq) {
+  if (gu_r128) {
     const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
     fitq_k::fitq_hc3_quant_x_kernel<<<qblks, 256, 0, s>>>(
         hdr, x, d.H, rows, reinterpret_cast<fitq_k::FitqAct128*>(sc.xq));
@@ -81,6 +84,11 @@ bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_
                         (im_mode == 2 || (im_mode == 3 && rows >= 4) || (im_mode == 1 && rows >= 8));
   const int bps = use_imma ? bps_imma : (is_g3 ? (gum == 2 ? std::min(bps_g3, bps2) : bps_g3) : (gum == 2 ? bps2 : bps1));
   const unsigned nb = static_cast<unsigned>(bps * sms);
+  if (gu_xq) {
+    xq_k::launch_xq_hc3_gulop(gu_type, nb, s, G->grp_ptr, G->grp_start, &G->n_groups, G->ent_tok,
+                              reinterpret_cast<const fitq_k::FitqAct128*>(sc.xq), lay.up_off, lay.gu_row,
+                              lay.n_ff, lay.n_embd, sc.gate, sc.up);
+  } else {
   switch (gu_type) {
 #define VX_HC3_GU_CASE(T) case T: launch_gulop<T>(gum, nb, s, G, sc, lay, K.guw, use_imma); break;
     VX_HC3_GU_CASE(12) VX_HC3_GU_CASE(16) VX_HC3_GU_CASE(17) VX_HC3_GU_CASE(18) VX_HC3_GU_CASE(21) VX_HC3_GU_CASE(22) VX_HC3_GU_CASE(23)
@@ -107,6 +115,7 @@ bool launch_gu_to_hbuf(int gu_type, const exec::WindowHeader* hdr, const uint64_
     VX_HC3_FQ_CASE(T_FITQ_T3P5) VX_HC3_FQ_CASE(T_FITQ_T4) VX_HC3_FQ_CASE(T_FITQ_T5)
 #undef VX_HC3_FQ_CASE
     default: fail("hc3: no gulop kernel for ggml type {}", gu_type);
+  }
   }
   const unsigned sw_blocks = static_cast<unsigned>((static_cast<int64_t>(cells) * d.ff + 255) / 256);
   swiglu_cells_kernel<<<sw_blocks, 256, 0, s>>>(sc.gate, sc.up, G->grp_start, &G->n_groups, G->ent_dst, d.ff, hbuf);

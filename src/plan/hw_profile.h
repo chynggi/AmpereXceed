@@ -196,13 +196,19 @@ inline double estimate_stage_cpu_lane_gbs(double measured_host_bw_gbs, int physi
 
 // Estimates device memory bandwidth (GB/s) from GPU architecture, capacity, and memory clock when active DMA
 // bandwidth probing was skipped (e.g., --no-gpu or --no-link).
+// When exact CUDA device attributes (`mem_bus_width_bits > 0 && mem_clock_khz > 0`) are available on discrete GPUs,
+// computes the exact theoretical peak bandwidth `2 * mem_clock_khz * (mem_bus_width_bits / 8) / 1e6` GB/s.
 inline double estimate_unprobed_hbm_gbs(int cc_major, int cc_minor, uint64_t vram_total,
-                                        int mem_clock_max_mhz = 0, bool integrated = false) {
+                                        int mem_clock_max_mhz = 0, bool integrated = false,
+                                        int mem_bus_width_bits = 0, int mem_clock_khz = 0) {
   const int cc = cc_major * 10 + cc_minor;
   if (integrated || cc == 121) {
     // DGX Spark GB10 (sm_121a, 128 GB LPDDR5X UMA): 227 GB/s measured unified memory bandwidth.
     if (cc == 121) return 227.0;
     return vram_total >= (32ULL << 30) ? 200.0 : 110.0;
+  }
+  if (mem_bus_width_bits > 0 && mem_clock_khz > 0) {
+    return 2.0 * static_cast<double>(mem_clock_khz) * (static_cast<double>(mem_bus_width_bits) / 8.0) / 1e6;
   }
   if (cc == 70) {  // Volta HBM2 (4096-bit)
     if (mem_clock_max_mhz > 0) {

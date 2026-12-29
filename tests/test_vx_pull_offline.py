@@ -208,17 +208,19 @@ def test_install_sh_asset_selection(repo_root: Path):
     assert 'if [ -L "$BIN_SRC_DIR/$bin_name" ]; then' in text, "install.sh must preserve multicall symlinks"
     assert 'ln -snf "$LINK_TARGET" "$INSTALL_DIR/$bin_name"' in text, "install.sh must recreate relative symlinks"
 
-    # All 10 forks (host + CUDA x86_64 + Blackwell ARM64 sm121a)
+    # All 12 forks (host + CUDA x86_64 + Blackwell ARM64 sm121a)
     forks = [
         ("voltaxceed", "sm70"),
         ("turingxceed", "sm75"),
         ("amperexceed", "sm80-sm86"),
         ("adaxceed", "sm89"),
+        ("hopperxceed", "sm90a"),
         ("blackwellxceed", "sm120a"),
         ("voltaxceed-dense", "sm70"),
         ("turingxceed-dense", "sm75"),
         ("amperexceed-dense", "sm80-sm86"),
         ("adaxceed-dense", "sm89"),
+        ("hopperxceed-dense", "sm90a"),
         ("blackwellxceed-dense", "sm120a"),
     ]
     for slug, arch in forks:

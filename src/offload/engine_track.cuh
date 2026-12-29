@@ -143,6 +143,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include "offload/router_seed.h"
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -2194,7 +2195,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     }
     const double est_unprobed_hbm = plan::estimate_unprobed_hbm_gbs(
         prop.major, prop.minor, total_vram, mem_clk_khz > 0 ? mem_clk_khz / 1000 : 0,
-        prop.integrated != 0);
+        prop.integrated != 0, prop.memoryBusWidth, mem_clk_khz);
     const double bw_hbm_peak = (mem_clk_khz > 0 && prop.memoryBusWidth > 0)
         ? (2.0 * static_cast<double>(mem_clk_khz) * (static_cast<double>(prop.memoryBusWidth) / 8.0) / 1e6)
         : (est_unprobed_hbm / 0.88);
@@ -3249,6 +3250,34 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
         s.cfg.sched.startup_trial = true;
       }
     }
+  }
+  s.cfg.peer_cache = e.cfg.peer_cache;
+  s.cfg.peer_rank = e.cfg.peer_rank;
+  if (e.cfg.popularity.empty() && !s.cfg.reproducible && offload::router_seed_env_on() &&
+      !e.L.empty() && e.D.n_expert > 0 && e.D.H > 0 &&
+      load_auto_popularity_cache(e, s.cfg.auto_pop_cache_path).empty()) {
+    const int nl_rs = static_cast<int>(e.L.size());
+    const int ne_rs = e.D.n_expert;
+    const int dm_rs = e.D.H;
+    std::vector<double> scores(static_cast<size_t>(nl_rs) * static_cast<size_t>(ne_rs), 0.0);
+    std::vector<uint8_t> h_router;
+    bool any_informative = false;
+    for (int l = 0; l < nl_rs; ++l) {
+      const auto& w = e.L[static_cast<size_t>(l)];
+      if (!w.router.d || w.router.row_bytes <= 0) continue;
+      const size_t nbytes = static_cast<size_t>(ne_rs) * static_cast<size_t>(w.router.row_bytes);
+      h_router.resize(nbytes);
+      if (cudaMemcpy(h_router.data(), w.router.d, nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
+        continue;
+      }
+      if (offload::score_layer_experts_from_gguf_router(
+              h_router.data(), w.router.type, w.router.row_bytes, nullptr, nullptr, ne_rs, dm_rs,
+              scores.data() + static_cast<size_t>(l) * static_cast<size_t>(ne_rs))) {
+        any_informative = true;
+      }
+    }
+    if (any_informative) s.cfg.router_seed_scores = std::move(scores);
   }
   s.stage = std::make_unique<offload::MoeStage>(s.cfg, std::move(lb), e.cfg.device);
   s.builtin_moe = o.count("builtin_moe") != 0;

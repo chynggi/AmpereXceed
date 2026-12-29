@@ -17,6 +17,7 @@
 #include "multi/exec_topology.h"
 #include "spec/ple_host_worker.h"
 #include "spec/topk_lse_policy.h"
+#include "tier/thp_policy.h"
 
 namespace {
 
@@ -712,6 +713,81 @@ void test_ss4_bounds_and_ll16_default_parity() {
   CHECK(direct_push_ring_disjoint(0x30000000u, dp_b, 0x10000000u, ll8_b));              // separated disjoint
 }
 
+void test_a1_thp_buddyinfo_and_a2_s7_late_ple() {
+  // A1: /proc/buddyinfo order >= 9 (2 MiB+) THP helper across all sysfs & VX_THP combinations.
+  {
+    using namespace vx::tier;
+    constexpr uint64_t k1GiB = 1ull << 30;
+    constexpr uint64_t k20GiB = 20ull << 30;
+    constexpr std::string_view kThpMadvise = "always [madvise] never";
+    constexpr std::string_view kThpAlways = "[always] madvise never";
+    constexpr std::string_view kThpNever = "always madvise [never]";
+    constexpr std::string_view kDefragMadvise = "always defer defer+madvise [madvise] never";
+    constexpr std::string_view kDefragAlways = "[always] defer defer+madvise madvise never";
+    constexpr std::string_view kDefragDefer = "always [defer] defer+madvise madvise never";
+    constexpr std::string_view kDefragDeferMadv = "always defer [defer+madvise] madvise never";
+    constexpr std::string_view kDefragNever = "always defer defer+madvise madvise [never]";
+
+    // Buddyinfo with 12,000 order-9 (2 MiB) = 24,000 MiB (~23.4 GiB) + 512 order-10 (4 MiB) = 2 GiB -> ~25.4 GiB
+    constexpr std::string_view kBuddyPlentiful =
+        "Node 0, zone   Normal    10    20    30    40    50    60    70    80    90  12000    512\n";
+    // Buddyinfo with only 500 order-9 (1000 MiB) + 100 order-10 (400 MiB) = 1400 MiB (< 20 GiB)
+    constexpr std::string_view kBuddyScarce =
+        "Node 0, zone   Normal   999   888   777   666   555   444   333   222   111    500    100\n";
+
+    bool parsed = false;
+    const uint64_t plentiful_b = parse_buddyinfo_huge_bytes(kBuddyPlentiful, &parsed);
+    CHECK(parsed);
+    CHECK(plentiful_b == (12000ull * (2ull << 20) + 512ull * (4ull << 20)));
+
+    const uint64_t scarce_b = parse_buddyinfo_huge_bytes(kBuddyScarce, &parsed);
+    CHECK(parsed);
+    CHECK(scarce_b == (500ull * (2ull << 20) + 100ull * (4ull << 20)));
+
+    // Multi-GB S3 pinned pool (> 256 MiB!) under sync defrag MUST return true when buddyinfo has >= bytes!
+    CHECK(should_use_madv_hugepage_from_sysfs(k20GiB, "", kThpMadvise, kDefragMadvise, kBuddyPlentiful));
+    CHECK(should_use_madv_hugepage_from_sysfs(k20GiB, "auto", kThpMadvise, kDefragAlways, kBuddyPlentiful));
+
+    // When contiguous 2 MiB blocks are genuinely scarce under sync defrag, skip MADV_HUGEPAGE (returns false).
+    CHECK(!should_use_madv_hugepage_from_sysfs(k20GiB, "", kThpMadvise, kDefragMadvise, kBuddyScarce));
+    CHECK(should_use_madv_hugepage_from_sysfs(k1GiB, "", kThpMadvise, kDefragMadvise, kBuddyScarce));
+
+    // Non-sync defrag ([never] / [defer] / [defer+madvise]) returns true even if buddyinfo order>=9 is scarce.
+    CHECK(should_use_madv_hugepage_from_sysfs(k20GiB, "", kThpMadvise, kDefragNever, kBuddyScarce));
+    CHECK(should_use_madv_hugepage_from_sysfs(k20GiB, "", kThpMadvise, kDefragDefer, kBuddyScarce));
+    CHECK(should_use_madv_hugepage_from_sysfs(k20GiB, "", kThpMadvise, kDefragDeferMadv, kBuddyScarce));
+
+    // THP enabled=[always]/[never] skips redundant MADV_HUGEPAGE (without calling MADV_NOHUGEPAGE).
+    CHECK(!should_use_madv_hugepage_from_sysfs(k20GiB, "", kThpAlways, kDefragMadvise, kBuddyPlentiful));
+    CHECK(!should_use_madv_hugepage_from_sysfs(k20GiB, "", kThpNever, kDefragNever, kBuddyPlentiful));
+
+    // Explicit VX_THP=0/1 override always wins.
+    CHECK(!should_use_madv_hugepage_from_sysfs(k1GiB, "0", kThpMadvise, kDefragNever, kBuddyPlentiful));
+    CHECK(should_use_madv_hugepage_from_sysfs(k20GiB, "1", kThpMadvise, kDefragMadvise, kBuddyScarce));
+    CHECK(should_use_madv_hugepage_from_sysfs(k20GiB, "1", kThpNever, kDefragAlways, kBuddyScarce));
+  }
+
+  // A2: s7_late_ple_on() activates ONLY for SSD-backed PLE by default; RAM-resident PLE stays OFF (zero CFS contention).
+  {
+    using namespace vx::spec;
+    // RAM-resident PLE (ple_tab != nullptr, ple_reader == nullptr) -> OFF by default!
+    CHECK(!should_enable_s7_late_ple(/*wddm=*/false, /*s7_opt=*/true, /*s3_tier=*/false, /*ple_layer=*/1,
+                                     /*has_reader=*/false, /*has_tab=*/true, /*has_vram=*/false,
+                                     /*has_stage=*/true, nullptr));
+    CHECK(!should_enable_s7_late_ple(false, true, false, 1, false, true, false, true, ""));
+    // SSD-backed PLE (ple_reader != nullptr) -> ON by default!
+    CHECK(should_enable_s7_late_ple(false, true, false, 1, true, false, false, true, nullptr));
+    // Explicit VX_S7_LATE_PLE=1 opts RAM-resident PLE in; VX_S7_LATE_PLE=0 forces OFF even for SSD-backed PLE.
+    CHECK(should_enable_s7_late_ple(false, true, false, 1, false, true, false, true, "1"));
+    CHECK(!should_enable_s7_late_ple(false, true, false, 1, true, false, false, true, "0"));
+    // Safety guards: WDDM, s3_tier, VRAM PLE, or ple_layer <= 0 stay OFF even with VX_S7_LATE_PLE=1.
+    CHECK(!should_enable_s7_late_ple(true, true, false, 1, true, true, false, true, "1"));
+    CHECK(!should_enable_s7_late_ple(false, true, true, 1, true, true, false, true, "1"));
+    CHECK(!should_enable_s7_late_ple(false, true, false, 1, true, true, true, true, "1"));
+    CHECK(!should_enable_s7_late_ple(false, true, false, 0, true, true, false, true, "1"));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -720,6 +796,7 @@ int main() {
   test_host_ram_ple_worker_and_sizing();
   test_mistral5_fused_collective_planner();
   test_ss4_bounds_and_ll16_default_parity();
+  test_a1_thp_buddyinfo_and_a2_s7_late_ple();
   std::printf("wave1b_policy_fixture: ALL %d CHECKS PASSED\n", g_checks);
   return 0;
 }
