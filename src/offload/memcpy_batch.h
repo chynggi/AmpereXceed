@@ -202,9 +202,8 @@ class MemcpyBatch {
       }
 
       size_t attr_idx = 0;
-      size_t fail_idx = 0;
       const cudaError_t berr = cudaMemcpyBatchAsync(
-          dsts.data(), srcs.data(), sizes.data(), n, &attr, &attr_idx, 1, &fail_idx, stream);
+          dsts.data(), srcs.data(), sizes.data(), n, &attr, &attr_idx, 1, stream);
       if (berr == cudaSuccess) return cudaSuccess;
       if (berr != cudaErrorNotSupported && berr != cudaErrorInvalidValue) {
         return berr;
