@@ -706,12 +706,47 @@ int main() {
   for (const auto& ev : vx::kPublicEnvVars) {
     if (ev.name == "VX_PF_FA2_SPARSE" || ev.name == "VX_PF_MOE_ZEROSYNC" ||
         ev.name == "VX_PF_GDN_WY2_CH64" || ev.name == "VX_VTQ_FUSED_GU_SWIGLU" ||
-        ev.name == "VX_PAGED_SPLITK_FUSED" || ev.name == "VX_FUSED_HEAD_ARGMAX") {
+        ev.name == "VX_PAGED_SPLITK_FUSED" || ev.name == "VX_FUSED_HEAD_ARGMAX" ||
+        ev.name == "VX_VOLTA_VTQ_HC3") {
       check(ev.default_val == "0", "Wave 2 sm_70 opt-in env var default must be '0' in kPublicEnvVars");
       ++checked_opt_in;
     }
   }
-  check(checked_opt_in == 6, "Wave 2 sm_70 opt-in env registry check covered all 6 flags");
+  check(checked_opt_in == 7, "Wave 2 sm_70 opt-in env registry check covered all 7 flags");
+
+  {
+    using namespace vx::kern;
+    check(!hc3::parse_volta_vtq_hc3_env(nullptr) && !hc3::parse_volta_vtq_hc3_env("") &&
+              !hc3::parse_volta_vtq_hc3_env("0") && !hc3::parse_volta_vtq_hc3_env("10") &&
+              hc3::parse_volta_vtq_hc3_env("1"),
+          "VX_VOLTA_VTQ_HC3 strict '1' parser contract");
+    CardKey sm70{};
+    sm70.cc_major = 7;
+    sm70.cc_minor = 0;
+    sm70.sm_count = 80;
+    CardKey sm80 = sm70;
+    sm80.cc_major = 8;
+    Selection s_def{};
+    s_def.mode = Mode::Default;
+    check(hc3::volta_vtq_hc3_allowed(sm70, s_def, true), "VTQ HC3 allowed on sm_70 in default mode when opted in");
+    check(!hc3::volta_vtq_hc3_allowed(sm70, s_def, false), "VTQ HC3 disabled by default when env is off");
+    check(!hc3::volta_vtq_hc3_allowed(sm80, s_def, true), "VTQ HC3 gated off outside sm_70");
+    Selection s_lossless = s_def;
+    s_lossless.lossless_preset = true;
+    check(!hc3::volta_vtq_hc3_allowed(sm70, s_lossless, true), "VTQ HC3 blocked in lossless preset");
+    Selection s_ver = s_def;
+    s_ver.verify = true;
+    check(!hc3::volta_vtq_hc3_allowed(sm70, s_ver, true), "VTQ HC3 blocked in verify runs");
+    Selection s_bi = s_def;
+    s_bi.require_batch_invariance = true;
+    check(!hc3::volta_vtq_hc3_allowed(sm70, s_bi, true), "VTQ HC3 blocked under batch invariance");
+    Selection s_repro = s_def;
+    s_repro.mode = Mode::Reproducible;
+    check(!hc3::volta_vtq_hc3_allowed(sm70, s_repro, true), "VTQ HC3 blocked in reproducible mode");
+    Selection s_exact = s_def;
+    s_exact.mode = Mode::Exact;
+    check(!hc3::volta_vtq_hc3_allowed(sm70, s_exact, true), "VTQ HC3 blocked in exact mode");
+  }
 
   if (g_fail != 0) {
     std::fprintf(stderr, "vx-wave2-policy-fixture: %d checks FAILED\n", g_fail);

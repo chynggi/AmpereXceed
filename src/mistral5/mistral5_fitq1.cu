@@ -8531,17 +8531,21 @@ inline bool fitq1_device_sm80_ok() {
   return v == 2;
 }
 
-// Clean-room RAII 40 MiB L2 persistence window for Ampere sm_80 (A100) prefill activation reuse.
-// No-op during CUDA Graph capture or on non-sm_80 devices.
+// Clean-room RAII 24–32 MiB L2 persistence window for Ampere sm_80 (A100 40 MiB L2) & Hopper sm_90 (H100 50 / H200 60 MiB L2).
+// No-op during CUDA Graph capture or on unsupported architectures.
 struct Sm80L2PersistGuard {
   cudaStream_t stream = nullptr;
   bool active = false;
   Sm80L2PersistGuard(cudaStream_t s, int dev, int cc, const void* ptr, size_t bytes) : stream(s) {
-    if (cc != 80 || !ptr || bytes < (64ULL << 10) || bytes > (24ULL << 20)) return;
+    if ((cc != 80 && cc != 90) || !ptr || bytes < (64ULL << 10)) return;
+    const size_t max_win = (cc == 90) ? (32ULL << 20) : (24ULL << 20);
+    if (bytes > max_win) return;
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return;
     static std::atomic<int> l2_mb_cached[16]{};
+    static std::atomic<int> max_persist_mb_cached[16]{};
     int l2_mb = 0;
+    int max_p_mb = 0;
     if (dev >= 0 && dev < 16) {
       l2_mb = l2_mb_cached[dev].load(std::memory_order_relaxed);
       if (l2_mb == 0) {
@@ -8552,13 +8556,23 @@ struct Sm80L2PersistGuard {
           l2_mb = 1;
         }
         l2_mb_cached[dev].store(l2_mb, std::memory_order_relaxed);
+        int mp_b = 0;
+        if (cudaDeviceGetAttribute(&mp_b, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess && mp_b > 0) {
+          max_p_mb = (mp_b >> 20) + 1;
+        } else {
+          max_p_mb = 25;  // 24 MiB + 1 sentinel
+        }
+        max_persist_mb_cached[dev].store(max_p_mb, std::memory_order_relaxed);
       }
       --l2_mb;
+      max_p_mb = std::max(0, max_persist_mb_cached[dev].load(std::memory_order_relaxed) - 1);
     }
-    if (l2_mb < 32) return;
+    if (l2_mb < 32 || max_p_mb < 16) return;
+    const size_t eff_limit = std::min<size_t>(max_win, static_cast<size_t>(max_p_mb) << 20);
+    if (bytes > eff_limit) return;
     static std::atomic<bool> set_limit[16]{};
     if (dev >= 0 && dev < 16 && !set_limit[dev].exchange(true, std::memory_order_relaxed)) {
-      (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 24ULL << 20);
+      (void)cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, eff_limit);
     }
     cudaStreamAttrValue attr{};
     attr.accessPolicyWindow.base_ptr = const_cast<void*>(ptr);
@@ -8697,17 +8711,34 @@ Fitq1CublasI8DevCtx* get_fitq1_cublas_i8_ctx(int dev, cudaStream_t s) {
   if (!ctx.init_tried) {
     ctx.init_tried = true;
     if (g_fitq1_cb_api.create_fn(&ctx.handle) == 0 && ctx.handle != nullptr) {
+      const auto dinfo_cb = vx::gpu::query_device_exec_info(dev);
       if (g_fitq1_cb_api.set_math_fn) (void)g_fitq1_cb_api.set_math_fn(ctx.handle, Fitq1CublasI8Api::MATH_TC);
       if (g_fitq1_cb_api.set_ws_fn) {
-        constexpr size_t kWs = 8ULL << 20;
-        if (cudaMalloc(&ctx.d_cb_ws, kWs) == cudaSuccess) {
-          ctx.cb_ws_bytes = kWs;
-          (void)g_fitq1_cb_api.set_ws_fn(ctx.handle, ctx.d_cb_ws, kWs);
+        // cuBLAS 12.x Hopper (cc >= 90) `nvjet` INT8 WGMMA requires >= 32 MiB workspace per active handle!
+        size_t req_ws = (dinfo_cb.cc >= 90) ? (32ULL << 20) : (8ULL << 20);
+        if (dinfo_cb.cc >= 90) {
+          size_t free_b = 0, tot_b = 0;
+          const size_t full_slots_ws = static_cast<size_t>(Fitq1CublasI8DevCtx::kMoESlots) * (32ULL << 20);
+          if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b >= full_slots_ws + (256ULL << 20)) {
+            req_ws = full_slots_ws;
+          }
+        }
+        if (cudaMalloc(&ctx.d_cb_ws, req_ws) == cudaSuccess) {
+          ctx.cb_ws_bytes = req_ws;
+          (void)g_fitq1_cb_api.set_ws_fn(ctx.handle, ctx.d_cb_ws, req_ws);
         } else {
           (void)cudaGetLastError();
+          const size_t fb_ws = (dinfo_cb.cc >= 90 && req_ws > (32ULL << 20)) ? (32ULL << 20) : (8ULL << 20);
+          if (fb_ws < req_ws && cudaMalloc(&ctx.d_cb_ws, fb_ws) == cudaSuccess) {
+            ctx.cb_ws_bytes = fb_ws;
+            (void)g_fitq1_cb_api.set_ws_fn(ctx.handle, ctx.d_cb_ws, fb_ws);
+          } else {
+            (void)cudaGetLastError();
+          }
         }
       }
       bool slots_ok = (cudaEventCreateWithFlags(&ctx.ev_entry, cudaEventDisableTiming) == cudaSuccess);
+      const size_t per_slot_ws = ctx.cb_ws_bytes / static_cast<size_t>(Fitq1CublasI8DevCtx::kMoESlots);
       for (int sl = 0; sl < Fitq1CublasI8DevCtx::kMoESlots && slots_ok; ++sl) {
         if (cudaStreamCreateWithFlags(&ctx.slot_stream[sl], cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&ctx.ev_slot[sl], cudaEventDisableTiming) != cudaSuccess ||
@@ -8720,9 +8751,9 @@ Fitq1CublasI8DevCtx* get_fitq1_cublas_i8_ctx(int dev, cudaStream_t s) {
           break;
         }
         if (g_fitq1_cb_api.set_math_fn) (void)g_fitq1_cb_api.set_math_fn(ctx.slot_handle[sl], Fitq1CublasI8Api::MATH_TC);
-        if (g_fitq1_cb_api.set_ws_fn && ctx.d_cb_ws && ctx.cb_ws_bytes >= (8ULL << 20)) {
-          void* sl_ws = static_cast<char*>(ctx.d_cb_ws) + static_cast<size_t>(sl) * (2ULL << 20);
-          (void)g_fitq1_cb_api.set_ws_fn(ctx.slot_handle[sl], sl_ws, 2ULL << 20);
+        if (g_fitq1_cb_api.set_ws_fn && ctx.d_cb_ws && per_slot_ws >= (2ULL << 20)) {
+          void* sl_ws = static_cast<char*>(ctx.d_cb_ws) + static_cast<size_t>(sl) * per_slot_ws;
+          (void)g_fitq1_cb_api.set_ws_fn(ctx.slot_handle[sl], sl_ws, per_slot_ws);
         }
       }
       ctx.moe_slots_ok = slots_ok;
@@ -9604,11 +9635,12 @@ void launch_m5_fitq1_plain8_linear(const uint8_t* u8_w, const uint16_t* s_row,
     if (R >= 64 && M >= 128 && (K & 63) == 0 && align16) {
       const size_t x_bytes = static_cast<size_t>(R) * static_cast<size_t>(K);
 #if defined(CX_ARCH_PACK_ADA)
-      const auto ada_tel = (dinfo_p8.cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev_p8, s) : vx::arch::ada::AdaDeviceTelemetry{};
+      const bool use_ada_l2 = (dinfo_p8.cc >= 89 && dinfo_p8.cc != 90);
+      const auto ada_tel = use_ada_l2 ? vx::arch::ada::query_ada_telemetry(dev_p8, s) : vx::arch::ada::AdaDeviceTelemetry{};
       const auto& ada_env = vx::arch::ada::cached_ada_env_config();
       vx::arch::ada::AdaL2PersistGuard l2_x(
           s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
-          (dinfo_p8.cc >= 89) ? const_cast<void*>(static_cast<const void*>(x_i8)) : nullptr, x_bytes);
+          use_ada_l2 ? const_cast<void*>(static_cast<const void*>(x_i8)) : nullptr, x_bytes);
 #endif
       Sm80L2PersistGuard l2_sm80(s, dev_p8, dinfo_p8.cc, x_i8, x_bytes);
       const unsigned nblks = static_cast<unsigned>(((M + 127) >> 7) * ((R + 127) >> 7));
@@ -10175,6 +10207,23 @@ void launch_m5_fitq1_router_topk_bucket_resident(
       d_active_up_descs, d_active_dn_descs, d_starts, d_cell_row, d_cell_w, d_counts, d_ar_buf_zero);
 }
 
+static inline int fitq1_plan_m5_moe_splits(int base_ctas, int ng_max, int cells_max,
+                                           bool is_128x128, int sm_count) {
+#if defined(CX_ARCH_PACK_ADA)
+  return vx::arch::ada::plan_m5_moe_splits(base_ctas, ng_max, cells_max, is_128x128, sm_count);
+#else
+  if (base_ctas <= 0 || ng_max <= 0 || cells_max <= 0) return 1;
+  const int sms = std::max(1, sm_count);
+  const int target_ctas = is_128x128 ? std::max(128, sms * 3) : std::max(64, sms * 2);
+  const int min_cells_per_grp = is_128x128 ? 128 : 64;
+  if (base_ctas >= target_ctas || cells_max < ng_max * 128) return 1;
+  const int by_cells = std::max(1, cells_max / std::max(1, ng_max * min_cells_per_grp));
+  const int by_target = (target_ctas + base_ctas - 1) / base_ctas;
+  const int raw = is_128x128 ? std::max(2, by_cells) : std::min(by_cells, by_target);
+  return std::clamp(raw, 1, 4);
+#endif
+}
+
 void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
                             bool exact_mode, bool det_mode, bool decode_fast,
                             const Fitq1ExpertDesc* d_up_descs, const int32_t* d_starts,
@@ -10203,36 +10252,24 @@ void launch_m5_fitq1_moe_up(int ng_max, int cells_max, int K, int M,
                               (d_counts != nullptr && est_cells_per_exp >= 48);
     if (want_128x128) {
       const int eff_cpe = d_counts ? est_cells_per_exp : (cells_max / std::max(1, ng_max));
-#if defined(CX_ARCH_PACK_ADA)
       const int n_splits = (dinfo_moe.cc >= 89 && !d_counts)
-                               ? vx::arch::ada::plan_m5_moe_splits(base_ctas, ng_max, cells_max, true, dinfo_moe.sm_count)
+                               ? fitq1_plan_m5_moe_splits(base_ctas, ng_max, cells_max, true, dinfo_moe.sm_count)
                                : ((base_ctas < 384 && eff_cpe >= 128)
                                       ? std::min(4, std::max(2, eff_cpe / 128))
                                       : 1);
-#else
-      const int n_splits = (base_ctas < 384 && eff_cpe >= 128)
-                               ? std::min(4, std::max(2, eff_cpe / 128))
-                               : 1;
-#endif
       const dim3 grid128(static_cast<unsigned>(M >> 7), static_cast<unsigned>(ng_max), static_cast<unsigned>(n_splits));
       m5_fitq1_moe_imma_128x128_kernel<false, false><<<grid128, 256, 0, s>>>(
           d_up_descs, d_starts, d_cell_row, nullptr, z_i8, z_scale, z_sum,
           ng_max, K, M, h_out, d_counts);
       return;
     }
-#if defined(CX_ARCH_PACK_ADA)
     const int n_splits = !d_counts
                              ? ((dinfo_moe.cc >= 89)
-                                    ? vx::arch::ada::plan_m5_moe_splits(base_ctas, ng_max, cells_max, false, dinfo_moe.sm_count)
+                                    ? fitq1_plan_m5_moe_splits(base_ctas, ng_max, cells_max, false, dinfo_moe.sm_count)
                                     : ((base_ctas < 128 && cells_max >= ng_max * 128)
                                            ? std::min({4, std::max(1, cells_max / (ng_max * 64)), (128 + base_ctas - 1) / std::max(1, base_ctas)})
                                            : 1))
                              : 1;
-#else
-    const int n_splits = (!d_counts && base_ctas < 128 && cells_max >= ng_max * 128)
-                             ? std::min({4, std::max(1, cells_max / (ng_max * 64)), (128 + base_ctas - 1) / std::max(1, base_ctas)})
-                             : 1;
-#endif
     const dim3 grid128(static_cast<unsigned>(M >> 7), static_cast<unsigned>(ng_max), static_cast<unsigned>(n_splits));
     m5_fitq1_moe_imma_128x64_kernel<false, false><<<grid128, 256, 0, s>>>(
         d_up_descs, d_starts, d_cell_row, nullptr, z_i8, z_scale, z_sum,
@@ -10292,28 +10329,23 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
     const int base_ctas = (M >> 7) * ng_max;
     const size_t h_bytes = static_cast<size_t>(cells_max) * static_cast<size_t>(K);
 #if defined(CX_ARCH_PACK_ADA)
-    const auto ada_tel = (dinfo_moe.cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev_moe, s) : vx::arch::ada::AdaDeviceTelemetry{};
+    const bool use_ada_l2 = (dinfo_moe.cc >= 89 && dinfo_moe.cc != 90);
+    const auto ada_tel = use_ada_l2 ? vx::arch::ada::query_ada_telemetry(dev_moe, s) : vx::arch::ada::AdaDeviceTelemetry{};
     const auto& ada_env = vx::arch::ada::cached_ada_env_config();
     vx::arch::ada::AdaL2PersistGuard l2_h(
         s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
-        (dinfo_moe.cc >= 89) ? const_cast<void*>(static_cast<const void*>(h_i8)) : nullptr, h_bytes);
+        use_ada_l2 ? const_cast<void*>(static_cast<const void*>(h_i8)) : nullptr, h_bytes);
 #endif
     Sm80L2PersistGuard l2_sm80(s, dev_moe, dinfo_moe.cc, h_i8, h_bytes);
     const bool want_128x128 = (!d_counts && cells_max >= ng_max * 48) ||
                               (d_counts != nullptr && est_cells_per_exp >= 48);
     if (want_128x128) {
       const int eff_cpe = d_counts ? est_cells_per_exp : (cells_max / std::max(1, ng_max));
-#if defined(CX_ARCH_PACK_ADA)
       const int n_splits = (dinfo_moe.cc >= 89 && !d_counts)
-                               ? vx::arch::ada::plan_m5_moe_splits(base_ctas, ng_max, cells_max, true, dinfo_moe.sm_count)
+                               ? fitq1_plan_m5_moe_splits(base_ctas, ng_max, cells_max, true, dinfo_moe.sm_count)
                                : ((base_ctas < 384 && eff_cpe >= 128)
                                       ? std::min(4, std::max(2, eff_cpe / 128))
                                       : 1);
-#else
-      const int n_splits = (base_ctas < 384 && eff_cpe >= 128)
-                               ? std::min(4, std::max(2, eff_cpe / 128))
-                               : 1;
-#endif
       const dim3 grid128(static_cast<unsigned>(M >> 7), static_cast<unsigned>(ng_max), static_cast<unsigned>(n_splits));
       if (atomic_out) {
         m5_fitq1_moe_imma_128x128_kernel<true, true><<<grid128, 256, 0, s>>>(
@@ -10326,19 +10358,13 @@ void launch_m5_fitq1_moe_down(int ng_max, int cells_max, int K, int M,
       }
       return;
     }
-#if defined(CX_ARCH_PACK_ADA)
     const int n_splits = !d_counts
                              ? ((dinfo_moe.cc >= 89)
-                                    ? vx::arch::ada::plan_m5_moe_splits(base_ctas, ng_max, cells_max, false, dinfo_moe.sm_count)
+                                    ? fitq1_plan_m5_moe_splits(base_ctas, ng_max, cells_max, false, dinfo_moe.sm_count)
                                     : ((base_ctas < 128 && cells_max >= ng_max * 128)
                                            ? std::min({4, std::max(1, cells_max / (ng_max * 64)), (128 + base_ctas - 1) / std::max(1, base_ctas)})
                                            : 1))
                              : 1;
-#else
-    const int n_splits = (!d_counts && base_ctas < 128 && cells_max >= ng_max * 128)
-                             ? std::min({4, std::max(1, cells_max / (ng_max * 64)), (128 + base_ctas - 1) / std::max(1, base_ctas)})
-                             : 1;
-#endif
     const dim3 grid128(static_cast<unsigned>(M >> 7), static_cast<unsigned>(ng_max), static_cast<unsigned>(n_splits));
     if (atomic_out) {
       m5_fitq1_moe_imma_128x64_kernel<true, true><<<grid128, 256, 0, s>>>(

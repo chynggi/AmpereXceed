@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 1.1.0 LANGUAGES CXX)
+project(CUDAXceed VERSION 1.1.1 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / TuringXceed / AmpereXceed / AdaXceed / HopperXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -1165,6 +1165,9 @@ if(Python3_Interpreter_FOUND)
     set(_VX_MC_TEST_ARGS --bin-dir "$<TARGET_FILE_DIR:vx>")
     if(VX_CUDA)
       list(APPEND _VX_MC_TEST_ARGS --cuda)
+    endif()
+    if(CX_ENABLE_DENSE_MODELS)
+      list(APPEND _VX_MC_TEST_ARGS --dense)
     endif()
     add_test(
       NAME vx-multicall-links

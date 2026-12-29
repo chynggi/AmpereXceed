@@ -3920,7 +3920,7 @@ class GpuBackend final : public Backend {
       if (items[k].max_tokens_rem >= 0 && static_cast<int>(next_tokens[k].size()) >= items[k].max_tokens_rem) continue;
       bool hit_eos = false;
       for (int32_t tk : next_tokens[k]) {
-        if (!no_eos && std::find(info_.eos.begin(), info_.eos.end(), tk) != info_.eos.end()) {
+        if (!no_eos && !items[k].ignore_eos && std::find(info_.eos.begin(), info_.eos.end(), tk) != info_.eos.end()) {
           hit_eos = true;
           break;
         }

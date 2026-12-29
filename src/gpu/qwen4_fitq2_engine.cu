@@ -1294,7 +1294,8 @@ class Qwen4Fitq2ServeBackend final : public serve::Backend {
       int32_t next_tok = argmax;
       if (it.cfg && it.st) {
         spec::SamplerState st_next = spec::advance(*it.st, *it.cfg, it.root).committed();
-        const auto dist = spec::make_dist(logits.data(), static_cast<int32_t>(logits.size()), *it.cfg, st_next);
+        spec::apply_mask_and_penalties(logits, *it.cfg, st_next);
+        const auto dist = spec::truncate_softmax(logits, *it.cfg);
         if (!dist.empty()) {
           if (it.cfg->greedy()) {
             next_tok = dist.argmax();

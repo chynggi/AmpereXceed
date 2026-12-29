@@ -29,8 +29,13 @@
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
+#include <type_traits>
 #include <cuda_fp16.h>
+#include "gpu/device_ctx.cuh"
 #include "kern/dense_expert.cuh"
+#if defined(CX_ARCH_PACK_VOLTA)
+#include "kern/vtq_hc3.cuh"
+#endif
 #include "kern/fitq_hc3.cuh"
 #include "kern/xq_moe_hc3.cuh"
 #include "kern/expert_lane_layout.h"
@@ -1510,11 +1515,11 @@ inline constexpr int D2_ITEMS = 20, D2_RPW = 8, D2_RPB = 64;
   }
 }
 
-// M5.1c: Fused Groups prep (block 0) + FITQ FitqAct128 x-quantization (blocks 1..qblks) in ONE single launch.
-// Eliminates the sequential stream drain between prep_kernel<<<1,256>>> and fitq_hc3_quant_x_kernel<<<qblks,256>>>.
-[[maybe_unused]] static __global__ void __launch_bounds__(256) prep_fitq_kernel(
+// Block zero builds expert groups while independent warps quantize the 128-element input slices.
+template <typename Act>
+[[maybe_unused]] static __global__ void __launch_bounds__(256) prep_act128_kernel(
     const WindowHeader* hdr, const uint64_t* cell_ptr, int cells, int n_used, Groups* G,
-    const float* __restrict__ x, int n_embd, int max_rows, fitq_k::FitqAct128* __restrict__ dst) {
+    const float* __restrict__ x, int n_embd, int max_rows, Act* __restrict__ dst) {
   if (blockIdx.x > 0) {
     const int n_rows = hdr ? min(hdr->n_rows, max_rows) : max_rows;
     const int nb = n_embd >> 7;
@@ -1525,9 +1530,14 @@ inline constexpr int D2_ITEMS = 20, D2_RPW = 8, D2_RPB = 64;
     if (idx < total) {
       const int r = idx / nb;
       const int b = idx - r * nb;
-      const float* xr = x + static_cast<int64_t>(r) * n_embd + b * 128;
+      const float* xr = x + static_cast<int64_t>(r) * n_embd + static_cast<int64_t>(b) * 128;
       const float4 xv = __ldg(reinterpret_cast<const float4*>(xr + lane * 4));
-      fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, dst + idx);
+#if defined(CX_ARCH_PACK_VOLTA)
+      if constexpr (std::is_same_v<Act, vtq_k::VtqAct128>)
+        vtq_k::quant_vtq_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, dst + idx);
+      else
+#endif
+        fitq_k::quant_act128_in_reg(xv.x, xv.y, xv.z, xv.w, lane, dst + idx);
     }
     return;
   }
@@ -1724,6 +1734,61 @@ inline bool bw_fp4_hc3_active() {
   return false;
 #endif
 }
+#if defined(CX_ARCH_PACK_VOLTA)
+// The QP kernels consume the same groups as HC3. Four 32-element Q8 blocks
+// provide enough storage for one quadpair-ordered 128-element activation.
+bool launch_volta_vtq_qp(int gu, int dn, const exec::WindowHeader* hdr, const uint64_t* ptr,
+                         int64_t slab, const float* x, const Dims& d, float* out, int cells,
+                         const Scratch& sc, cudaStream_t stream, int sm_count) {
+  using namespace vtq_k;
+  static_assert(sizeof(VtqAct128) == 4 * sizeof(block_q8_1));
+  if (!g_expert_hc3 || !env_on() || !quant::vtq::is_vtq(gu) || !quant::vtq::is_vtq(dn) ||
+      d.H <= 0 || d.H % 128 || d.ff <= 0 || d.ff > 640 || d.ff % 128 ||
+      d.n_used <= 0 || cells <= 0 || cells > kMaxCells || cells % d.n_used ||
+      !sc.groups || !sc.xq || !sc.hq || !sc.gate || !sc.up) return false;
+
+  const int rows = cells / d.n_used;
+  const int sms = sm_count > 0 ? sm_count : std::max(1, vx::gpu::query_device_exec_info(-1, stream).sm_count);
+  auto* g = sc.groups;
+  auto* xq = reinterpret_cast<VtqAct128*>(sc.xq);
+  auto* hq = reinterpret_cast<VtqAct128*>(sc.hq);
+  const unsigned qblocks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
+  prep_act128_kernel<<<1 + qblocks, 256, 0, stream>>>(hdr, ptr, cells, d.n_used, g, x, d.H, rows, xq);
+  const int blocks = 3 * sms;  // three resident CTAs per SM
+  auto gate = [&]<int T>() {
+    if (rows <= 2)
+      vtq_hc3_gulop_sk4_r1_kernel<T><<<blocks, 256, 0, stream>>>(
+          g->grp_ptr, g->grp_start, &g->n_groups, g->ent_tok, xq, slab, d.ff, d.H, sc.gate, sc.up);
+    else
+      vtq_hc3_gulop_qp_kernel<T><<<blocks, 256, 0, stream>>>(
+          g->grp_ptr, g->grp_start, &g->n_groups, g->ent_tok, xq, slab, d.ff, d.H, sc.gate, sc.up);
+  };
+  const dim3 grid(static_cast<unsigned>((d.H + 31) / 32), static_cast<unsigned>(cells));
+  auto down = [&]<int T>() {
+    if (d.ff == 512)
+      vtq_hc3_exp_down_nb4_qp_kernel<T><<<grid, 128, 0, stream>>>(
+          g->grp_ptr, g->grp_start, &g->n_groups, g->ent_dst, hq, 2 * slab, d.H, out);
+    else
+      vtq_hc3_exp_down_qp_kernel<T><<<grid, 128, 0, stream>>>(
+          g->grp_ptr, g->grp_start, &g->n_groups, g->ent_dst, hq, 2 * slab, d.ff, d.H, out);
+  };
+  auto dispatch = [](int type, auto& fn) {
+    switch (type) {
+      case T_VTQ_T2: fn.template operator()<T_VTQ_T2>(); break;
+      case T_VTQ_T2P5: fn.template operator()<T_VTQ_T2P5>(); break;
+      case T_VTQ_T3: fn.template operator()<T_VTQ_T3>(); break;
+      case T_VTQ_T3P5: fn.template operator()<T_VTQ_T3P5>(); break;
+      case T_VTQ_T4: fn.template operator()<T_VTQ_T4>(); break;
+      case T_VTQ_T5: fn.template operator()<T_VTQ_T5>(); break;
+    }
+  };
+  dispatch(gu, gate);
+  vtq_hc3_swiglu_entries_kernel<<<static_cast<unsigned>((cells * (d.ff / 128) + 7) / 8), 256, 0, stream>>>(
+      sc.gate, sc.up, g->grp_start, &g->n_groups, d.ff, hq);
+  dispatch(dn, down);
+  return true;
+}
+#endif
 inline bool gu_supported(int type, int rows = 2) {  // an L4 type (layout mark) is served as its base format
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type)) return true;  // NL3 51-53 / NL4 56-57
   if (vx::quant::fitq::is_fitq(type)) return true;  // FITQ 58-63
@@ -2597,8 +2662,8 @@ void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uin
       } else {
         // M5.1c: Fused Groups prep (block 0) + FitqAct128 quant(x) (blocks 1..qblks) in ONE single launch.
         const unsigned qblks = static_cast<unsigned>((static_cast<int64_t>(rows) * (d.H / 128) + 7) / 8);
-        prep_fitq_kernel<<<1 + qblks, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, d.H, rows,
-                                                   reinterpret_cast<fitq_k::FitqAct128*>(sc.xq));
+        prep_act128_kernel<<<1 + qblks, 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, d.H, rows,
+                                                     reinterpret_cast<fitq_k::FitqAct128*>(sc.xq));
       }
     } else {
       prep_kernel<<<1 + static_cast<unsigned>((nx + 255) / 256), 256, 0, s>>>(hdr, cell_ptr, cells, d.n_used, sc.groups, x, nx, sc.xq,

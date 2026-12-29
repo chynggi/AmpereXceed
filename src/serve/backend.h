@@ -201,6 +201,7 @@ struct DecodeItem {
   bool more_follows = false;            // true when another decode window is guaranteed to follow immediately
   bool suppress_overlap = false;        // suppress L1 pipeline window overlap (e.g. near reasoning budget cap)
   int max_tokens_rem = -1;              // remaining generation tokens before Finish::Length (-1 = unbounded)
+  bool ignore_eos = false;              // request suppresses EOS stopping in this window (do not abort overlap on EOS)
   const std::vector<int32_t>* stop_tokens = nullptr;  // request-specific stop tokens
   int want_top_logprobs = -1;           // < 0: disabled; >= 0: collect chosen + top-K logprobs
   // out

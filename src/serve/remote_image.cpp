@@ -1261,7 +1261,7 @@ bool fetch_remote_image_ssrf_safe(std::string_view url,
     const std::string req =
         "GET " + parsed.path + " HTTP/1.1\r\n"
         "Host: " + host_hdr + "\r\n"
-        "User-Agent: CUDAXceed/1.1.0\r\n"
+        "User-Agent: CUDAXceed/1.1.1\r\n"
         "Accept: image/*,*/*;q=0.8\r\n"
         "Connection: close\r\n\r\n";
     if (remaining_ms() <= 0) {

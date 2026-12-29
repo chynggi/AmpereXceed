@@ -47,6 +47,7 @@ inline void launch_hc_q8s(
     bool, cudaStream_t, int = 2560) {}
 
 inline constexpr bool l1x_try_launch(int, const GemvArgs&, int, cudaStream_t) { return false; }
+inline constexpr int l1x_q8s_min_rows() { return 1 << 30; }
 inline constexpr bool try_launch_router_f16_hilo(int, const GemvArgs&, int, cudaStream_t) { return false; }
 inline void init_device() {}
 

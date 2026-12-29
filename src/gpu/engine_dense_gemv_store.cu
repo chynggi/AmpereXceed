@@ -2,6 +2,9 @@
 #include "gpu/engine_tu_tables.cuh"
 #include "kern/dense_gemv.cuh"
 #include "kern/dense_gemv_store_extras.cuh"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "gpu/hopper_q8_gemv_sm90.cuh"
+#endif
 
 namespace vx::gpu {
 void dense_gemv_store_init_device_tables() { copy_deq_device_tables_tu(); }
@@ -22,6 +25,9 @@ int& gemv2_disable_sm61_dp4a_tls() {
 }
 
 void launch_gemv2(int type, const GemvArgs& a, int T, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (hopper_q8::try_launch_hopper_q8_gemv(type, a, T, EpStore{}, st)) return;
+#endif
   launch_gemv2_ep_impl<EpStore>(type, a, T, EpStore{}, st);
 }
 
@@ -30,6 +36,9 @@ void launch_gemv2_t16(int type, const GemvArgs& a, cudaStream_t st) {
 }
 
 void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EpStore& ep, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (hopper_q8::try_launch_hopper_q8_gemv(type, a, T, ep, st)) return;
+#endif
   launch_gemv2_ep_impl<EpStore>(type, a, T, ep, st);
 }
 

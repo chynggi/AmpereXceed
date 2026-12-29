@@ -2,6 +2,9 @@
 #include "gpu/engine_tu_tables.cuh"
 #include "kern/dense_gemv.cuh"
 #include "kern/dense_gemv_impl.cuh"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "gpu/hopper_q8_gemv_sm90.cuh"
+#endif
 
 namespace vx::gpu {
 void dense_gemv_inject_ss4_init_device_tables() { copy_deq_device_tables_tu(); }
@@ -10,11 +13,17 @@ void dense_gemv_inject_ss4_init_device_tables() { copy_deq_device_tables_tu(); }
 namespace vx::kern::dense {
 
 void launch_gemv2_ep(int type, const GemvArgs& a, int T, const EpInjectSs4& ep, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (hopper_q8::try_launch_hopper_q8_gemv(type, a, T, ep, st)) return;
+#endif
   launch_gemv2_ep_impl<EpInjectSs4>(type, a, T, ep, st);
 }
 
 bool launch_gemv2_q8_r1_inject_ss4(const GemvArgs& a, const EpInjectSs4& ep, cudaStream_t st) {
   if (a.ncols <= 0 || (a.ncols % 256) != 0) return false;
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (hopper_q8::try_launch_hopper_q8_gemv(T_Q8_0, a, 1, ep, st)) return true;
+#endif
   const int dp4a = gemv2_sm61_dp4a_flag();
 #if defined(CX_ARCH_PACK_AMPERE)
   if (dp4a != 0 && try_launch_gemv2_q8_r1_dp4a(a, ep, st)) return true;

@@ -638,6 +638,14 @@ class Ds41Backend final : public Backend {
         fail("{}", serr);
       }
       max_slots_ = req_slots;
+    } else if (has_opt(eff_opt, "max-active")) {
+      const int ma = cli::parse_strict_int(get_opt(eff_opt, "max-active"), "--max-active");
+      if (ma < 0) fail("deepseek_v41: --max-active {}: expected >= 0", ma);
+      max_slots_ = (ma > 0) ? std::clamp(ma, 1, ds41::kDs41MaxSlots) : 8;
+    } else {
+      // Match gpu_backend's 8-slot serving default (`vx chat` explicitly passes slots=1);
+      // ds41_select_resident_kv_slots() automatically caps GPU-resident KV slots on tight VRAM.
+      max_slots_ = 8;
     }
     if (!has_opt(eff_opt, "mode")) {
       if (const char* em = std::getenv("VX_MODE"); em && *em) {
@@ -726,6 +734,7 @@ class Ds41Backend final : public Backend {
     pcfg.l_end = ds41::Config::kNumLayers;
     pcfg.max_ctx = req_ctx;
     pcfg.max_chunk = std::min(req_chunk, req_ctx);
+    pcfg.max_slots = max_slots_;
     pcfg.gpu_ids = select_ds41_gpus(eff_opt);
     pcfg.vxds_path = rp.core_paths.front();
     if (rp.core_paths.size() > 1) {
@@ -767,6 +776,11 @@ class Ds41Backend final : public Backend {
       fail("deepseek_v41 pipeline init failed: {}", ierr.empty() ? "unknown initialization error" : ierr);
     }
 
+    resident_kv_slots_ = std::clamp(pipeline_.resident_kv_slots(), 1, ds41::Config::kMaxSpecWindow);
+    seen_kv_global_reset_epoch_ = pipeline_.kv_global_reset_epoch();
+    for (int h = 0; h < ds41::Config::kMaxSpecWindow; ++h) hw_slot_owner_[h] = -1;
+    dspark_owner_slot_ = -1;
+    lru_clock_ = 0;
     max_ctx_ = pipeline_.max_ctx();
     max_chunk_ = pipeline_.max_chunk();
     if (const char* eb = std::getenv("VXDS_DSPARK_BLOCK")) {
@@ -774,6 +788,14 @@ class Ds41Backend final : public Backend {
     }
     if (const char* eab = std::getenv("VXDS_DSPARK_ADAPT_B")) {
       dspark_adapt_b_ = std::clamp(std::atoi(eab), 0, ds41::Config::kMaxDsparkBlock);
+    } else {
+      const int dev0 = pcfg.gpu_ids.empty() ? 0 : pcfg.gpu_ids[0];
+      cudaDeviceProp p0 {};
+      if (cudaGetDeviceProperties(&p0, dev0) == cudaSuccess &&
+          p0.major == 9 && p0.minor == 0) {
+        // Hopper sm_90 (132 SMs, WGMMA/TC): no Volta M=8->M=9 HMMA.884 2x tile cliff; allow B_adapt=9 (M=10).
+        dspark_adapt_b_ = 9;
+      }
     }
     if (const char* emd = std::getenv("VXDS_DSPARK_MIN_DRAFT")) {
       dspark_min_draft_ = std::clamp(std::atoi(emd), 0, ds41::Config::kMaxDsparkBlock);
@@ -956,7 +978,15 @@ class Ds41Backend final : public Backend {
     }
 
     const char* fmt_tag = ds41::VxdsShard::source_format_name(pipeline_.source_format());
-    info_.name = std::format("gpu ds41 sm_70 ({}, {})", fmt_tag, ds41::VxdsShard::dtype_name(pipeline_.expert_dtype()));
+    int sm_cc_tag = 70;
+    {
+      const int d0 = pcfg.gpu_ids.empty() ? 0 : pcfg.gpu_ids[0];
+      cudaDeviceProp dp{};
+      if (cudaGetDeviceProperties(&dp, d0) == cudaSuccess && dp.major > 0) {
+        sm_cc_tag = dp.major * 10 + dp.minor;
+      }
+    }
+    info_.name = std::format("gpu ds41 sm_{} ({}, {})", sm_cc_tag, fmt_tag, ds41::VxdsShard::dtype_name(pipeline_.expert_dtype()));
     info_.n_vocab = ds41::Config::kVocabSize;
     for (int32_t e : eos_tokens) {
       if (e >= 0 && e < info_.n_vocab && std::find(info_.eos.begin(), info_.eos.end(), e) == info_.eos.end()) {
@@ -1048,7 +1078,7 @@ class Ds41Backend final : public Backend {
 
     const bool os_active = !slots_.empty() && slots_[0].offload_spec.is_offload_active();
     notes = topo + (topo.empty() || topo.back() == '\n' ? "" : "\n") + pol_line +
-            std::format(" offload_spec={}", os_active ? 1 : 0);
+            std::format(" offload_spec={} resident_kv_slots={}", os_active ? 1 : 0, resident_kv_slots_);
   }
 
   const BackendInfo& info() const override { return info_; }
@@ -1215,8 +1245,12 @@ class Ds41Backend final : public Backend {
     }
     if (free_slot < 0) return -1;
     auto& sl = slots_[static_cast<size_t>(free_slot)];
+    unbind_hw_slot_locked(free_slot, /*reset_hw=*/true);
     sl.open = true;
     sl.pos = 0;
+    sl.hw_slot = -1;
+    sl.dspark_kv_stale = false;
+    sl.last_used_seq = 0;
     sl.cur_dspark_b = dspark_b_;
     sl.acc_ema = 4.5;
     sl.acc_steps = 0;
@@ -1231,10 +1265,6 @@ class Ds41Backend final : public Backend {
     sl.saved_kv = ds41::Ds41KvSnapshot{};
     sl.has_saved_kv = false;
     sl.kv_invalidated = false;
-    if (active_hw_slot_ == free_slot) {
-      pipeline_.reset_kv();
-      active_hw_slot_ = -1;
-    }
     return free_slot;
   }
 
@@ -1242,8 +1272,12 @@ class Ds41Backend final : public Backend {
     std::lock_guard lk(mu_);
     if (!valid_open_slot(slot)) return;
     auto& sl = slots_[static_cast<size_t>(slot)];
+    unbind_hw_slot_locked(slot, /*reset_hw=*/true);
     sl.open = false;
     sl.pos = 0;
+    sl.hw_slot = -1;
+    sl.dspark_kv_stale = false;
+    sl.last_used_seq = 0;
     sl.has_pending_tree = false;
     sl.need_initial_draft = false;
     sl.lg_code = 0;
@@ -1255,10 +1289,6 @@ class Ds41Backend final : public Backend {
     sl.saved_kv = ds41::Ds41KvSnapshot{};
     sl.has_saved_kv = false;
     sl.kv_invalidated = false;
-    if (active_hw_slot_ == slot) {
-      pipeline_.reset_kv();
-      active_hw_slot_ = -1;
-    }
   }
 
   bool apply_first_token_lang_guard(int slot, const std::vector<int32_t>& prompt,
@@ -1451,15 +1481,22 @@ class Ds41Backend final : public Backend {
                          it.tokens[static_cast<size_t>(i)], ds41::Config::kVocabSize);
           }
         }
-        ensure_hw_slot_locked(it.slot);
-        if (sl.pos == 0) {
-          pipeline_.reset_kv();
+        const int hw = ensure_slot_resident_locked(it.slot);
+        const bool was_pos_zero = (sl.pos == 0);
+        if (was_pos_zero) {
+          (void)pipeline_.reset_kv_slot(hw);
           sl.has_saved_kv = false;
           sl.saved_kv = ds41::Ds41KvSnapshot{};
           sl.suffix.reset(it.tokens);
           sl.adaptive_relax.reset();
           sl.prose_state = spec::ProseState(prose_tab_);
           sl.first_decode_tok = true;
+          if (hw == 0) {
+            dspark_owner_slot_ = it.slot;
+            sl.dspark_kv_stale = false;
+          } else {
+            sl.dspark_kv_stale = true;
+          }
         } else {
           for (int32_t tk : it.tokens) sl.suffix.push_accepted(tk);
         }
@@ -1533,14 +1570,22 @@ class Ds41Backend final : public Backend {
                   /*in_tree=*/nullptr, &n_acc, acc, /*out_next_tree=*/nullptr, dconf,
                   &ferr, /*out_prof=*/nullptr,
                   (is_last_chunk && it.want_logits) ? &it.logits : nullptr,
-                  /*host_verify_cb=*/nullptr, prompt_end_pos)) {
+                  /*host_verify_cb=*/nullptr, prompt_end_pos,
+                  /*gpu_verify_cb=*/nullptr, /*hw_slot=*/hw)) {
             throw_forward_error(it.slot, "prefill", ferr);
           }
           sl.pos += chunk;
           done += chunk;
         }
         sl.has_pending_tree = false;
-        sl.need_initial_draft = pipeline_.has_dspark();
+        if (hw == 0 && (was_pos_zero || (!sl.dspark_kv_stale && dspark_owner_slot_ == it.slot))) {
+          dspark_owner_slot_ = it.slot;
+          sl.dspark_kv_stale = false;
+          sl.need_initial_draft = pipeline_.has_dspark();
+        } else {
+          sl.dspark_kv_stale = true;
+          sl.need_initial_draft = false;
+        }
         sl.acc_ema = 4.5;
         sl.acc_steps = 0;
         total_toks += static_cast<uint64_t>(n);
@@ -1558,7 +1603,10 @@ class Ds41Backend final : public Backend {
     uint64_t total_rows = 0;
     {
       std::lock_guard lk(mu_);
-      for (auto& it : items) {
+      std::vector<size_t> valid_indices;
+      valid_indices.reserve(items.size());
+      for (size_t idx = 0; idx < items.size(); ++idx) {
+        auto& it = items[idx];
         it.error_status = 0;
         it.error_msg.clear();
         it.out.clear();
@@ -1587,9 +1635,25 @@ class Ds41Backend final : public Backend {
           it.error_msg = "deepseek_v41: missing SamplerConfig or SamplerState";
           continue;
         }
+        if (it.root < 0 || it.root >= ds41::Config::kVocabSize) {
+          it.error_status = 400;
+          it.error_msg = std::format("deepseek_v41: token id {} out of range [0, {})", it.root, ds41::Config::kVocabSize);
+          continue;
+        }
+        valid_indices.push_back(idx);
+      }
 
+      auto decode_single_item = [&](DecodeItem& it) {
+        auto& sl = slots_[static_cast<size_t>(it.slot)];
         try {
-          ensure_hw_slot_locked(it.slot);
+          const int hw = ensure_slot_resident_locked(it.slot);
+          const bool dspark_ok =
+              pipeline_.has_dspark() && (hw == 0) && !sl.dspark_kv_stale && (dspark_owner_slot_ == it.slot);
+          if (!dspark_ok) {
+            sl.has_pending_tree = false;
+            sl.need_initial_draft = false;
+          }
+
           const spec::SamplerConfig& cfg = *it.cfg;
           if (sl.first_decode_tok) {
             if (sl.prose_state.tab) sl.prose_state.push(it.root);
@@ -1642,7 +1706,7 @@ class Ds41Backend final : public Backend {
               std::min({1 + std::max<int>(0, it.policy.max_nodes), rem_ctx, rem_gen, ds41::Config::kMaxSpecWindow}),
               1, ds41::Config::kMaxSpecWindow);
 
-          if (sl.need_initial_draft) {
+          if (dspark_ok && sl.need_initial_draft) {
             sl.need_initial_draft = false;
             if (max_win > 1 && sl.pos > 0) {
               bool draft_kv_mutated = false;
@@ -1660,7 +1724,7 @@ class Ds41Backend final : public Backend {
           sl.suffix.push_accepted(it.root);
 
           auto is_stop_or_eos = [&](int32_t tk) -> bool {
-            if (is_eos_token(tk)) return true;
+            if (!it.ignore_eos && is_eos_token(tk)) return true;
             return it.stop_tokens != nullptr &&
                    std::find(it.stop_tokens->begin(), it.stop_tokens->end(), tk) != it.stop_tokens->end();
           };
@@ -1775,7 +1839,7 @@ class Ds41Backend final : public Backend {
                                            it.stop_tokens);
           }
 
-          const bool want_next_draft = pipeline_.has_dspark() && (it.policy.max_nodes > 0) && (rem_gen > 1);
+          const bool want_next_draft = dspark_ok && (it.policy.max_nodes > 0) && (rem_gen > 1);
           int32_t n_acc = 0;
           int32_t acc[ds41::Config::kMaxSpecWindow] = {};
           int host_relaxed = 0;
@@ -2246,7 +2310,7 @@ class Ds41Backend final : public Backend {
                   is_tree_win ? &active_tree : nullptr,
                   &n_acc, acc, want_next_draft ? &next_tree : nullptr, sl.draft_conf,
                   &ferr, need_sprof ? &sprof : nullptr, /*out_last_logits=*/nullptr,
-                  host_cb_ptr, /*prompt_total_end_pos=*/-1, gpu_cb_ptr)) {
+                  host_cb_ptr, /*prompt_total_end_pos=*/-1, gpu_cb_ptr, /*hw_slot=*/hw)) {
             throw_forward_error(it.slot, "decode", ferr);
           }
           if (sl.offload_spec.is_offload_active()) {
@@ -2331,6 +2395,11 @@ class Ds41Backend final : public Backend {
             sl.has_pending_tree = true;
           } else {
             sl.has_pending_tree = false;
+            if (!want_next_draft && hw == 0 && !sl.dspark_kv_stale && dspark_owner_slot_ == it.slot) {
+              // Single-slot step ran without updating DSpark KV -> mark DSpark stale for future steps on this slot.
+              sl.dspark_kv_stale = true;
+              dspark_owner_slot_ = -1;
+            }
           }
         } catch (const ResourceExhaustedError& re) {
           it.error_status = re.http_status > 0 ? re.http_status : 503;
@@ -2340,6 +2409,186 @@ class Ds41Backend final : public Backend {
           it.error_status = re.http_status > 0 ? re.http_status : 400;
           it.error_msg = re.what();
           it.out.clear();
+        }
+      };
+
+      const int max_batch = std::min(resident_kv_slots_, ds41::Config::kMaxSpecWindow);
+      const bool use_batched = (valid_indices.size() >= 2) && (max_batch >= 2) && !pipeline_.is_remote_pp();
+
+      if (!use_batched) {
+        for (size_t idx : valid_indices) {
+          decode_single_item(items[idx]);
+        }
+      } else {
+        size_t cursor = 0;
+        while (cursor < valid_indices.size()) {
+          std::vector<size_t> chunk_indices;
+          std::vector<int> pinned_slots;
+          chunk_indices.reserve(static_cast<size_t>(max_batch));
+          pinned_slots.reserve(static_cast<size_t>(max_batch));
+          while (cursor < valid_indices.size() && static_cast<int>(chunk_indices.size()) < max_batch) {
+            const int s = items[valid_indices[cursor]].slot;
+            if (std::find(pinned_slots.begin(), pinned_slots.end(), s) != pinned_slots.end()) {
+              break;  // Duplicate logical slot executes in the next chunk to keep hw_slots distinct.
+            }
+            chunk_indices.push_back(valid_indices[cursor]);
+            pinned_slots.push_back(s);
+            ++cursor;
+          }
+          if (chunk_indices.size() == 1) {
+            decode_single_item(items[chunk_indices[0]]);
+            continue;
+          }
+
+          // Pin all logical slots in this sub-batch and materialize each into a distinct resident hw_slot.
+          std::vector<size_t> active_indices;
+          active_indices.reserve(chunk_indices.size());
+          for (size_t idx : chunk_indices) {
+            auto& it = items[idx];
+            try {
+              (void)ensure_slot_resident_locked(it.slot, &pinned_slots);
+              active_indices.push_back(idx);
+            } catch (const ResourceExhaustedError& re) {
+              it.error_status = re.http_status > 0 ? re.http_status : 503;
+              it.error_msg = re.what();
+              it.out.clear();
+            } catch (const RequestError& re) {
+              it.error_status = re.http_status > 0 ? re.http_status : 400;
+              it.error_msg = re.what();
+              it.out.clear();
+            }
+          }
+          if (active_indices.empty()) continue;
+          if (active_indices.size() == 1) {
+            decode_single_item(items[active_indices[0]]);
+            continue;
+          }
+
+          const int B = static_cast<int>(active_indices.size());
+          int32_t hw_slots[ds41::Config::kMaxSpecWindow] = {};
+          int32_t roots[ds41::Config::kMaxSpecWindow] = {};
+          int32_t positions[ds41::Config::kMaxSpecWindow] = {};
+          int32_t eff_lg_codes[ds41::Config::kMaxSpecWindow] = {};
+          bool all_fast_argmax = true;
+
+          for (int b = 0; b < B; ++b) {
+            auto& it = items[active_indices[static_cast<size_t>(b)]];
+            auto& sl = slots_[static_cast<size_t>(it.slot)];
+            const spec::SamplerConfig& cfg = *it.cfg;
+
+            // Batched M=B decode executes 1 target step per slot without DSpark; discard any pending tree.
+            sl.has_pending_tree = false;
+            sl.need_initial_draft = false;
+
+            if (sl.first_decode_tok) {
+              if (sl.prose_state.tab) sl.prose_state.push(it.root);
+              sl.first_decode_tok = false;
+            }
+
+            int32_t eff_lg_code = sl.lg_code;
+            if (cfg.grammar != nullptr) {
+              const bool keep_hard = spec::decode_lang_guard_hard(eff_lg_code) &&
+                                     (lg_mode_ == spec::LangGuardMode::Force) && !lg_mask_.empty();
+              eff_lg_code = spec::encode_lang_guard_slot(keep_hard, 0.0f);
+            }
+            eff_lg_codes[b] = eff_lg_code;
+
+            if (!(eff_lg_code == 0 && can_use_fast_gpu_verify(cfg))) {
+              all_fast_argmax = false;
+            }
+
+            hw_slots[b] = sl.hw_slot;
+            roots[b] = it.root;
+            positions[b] = sl.pos;
+          }
+
+          int32_t argmax_out[ds41::Config::kMaxSpecWindow] = {};
+          std::vector<std::vector<float>> batch_logits;
+          std::string ferr;
+          const bool ok = all_fast_argmax
+                              ? pipeline_.forward_decode_batch(hw_slots, roots, positions, B,
+                                                               /*want_logits=*/false, argmax_out, nullptr, &ferr)
+                              : pipeline_.forward_decode_batch(hw_slots, roots, positions, B,
+                                                               /*want_logits=*/true, nullptr, &batch_logits, &ferr);
+          if (!ok) {
+            const cudaError_t ce = cudaPeekAtLastError();
+            if (ds41_is_sticky_cuda_fault(ce)) {
+              fail_device(-1, "deepseek_v41 decode_batch fatal CUDA fault ({}): {}", cudaGetErrorString(ce), ferr);
+            }
+            (void)cudaGetLastError();
+            const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
+                                (ferr.find("out of memory") != std::string::npos) ||
+                                (ferr.find("cudaMalloc") != std::string::npos);
+            const int err_status = is_oom ? 503 : 500;
+            const std::string err_msg = std::format("deepseek_v41 decode_batch failed: {}", ferr);
+            // If a collective partial-launch abort triggered a full GPU KV reset, invalidate all affected resident slots.
+            sync_global_kv_reset_epoch_locked();
+            // Cleanly invalidate ONLY the B participating slots; non-participating resident slots stay intact!
+            for (int b = 0; b < B; ++b) {
+              auto& it = items[active_indices[static_cast<size_t>(b)]];
+              auto& sl = slots_[static_cast<size_t>(it.slot)];
+              invalidate_slot_kv_locked(it.slot);
+              unbind_hw_slot_locked(it.slot, /*reset_hw=*/true);
+              sl.pos = 0;
+              it.error_status = err_status;
+              it.error_msg = err_msg;
+              it.out.clear();
+            }
+            continue;
+          }
+
+          for (int b = 0; b < B; ++b) {
+            auto& it = items[active_indices[static_cast<size_t>(b)]];
+            auto& sl = slots_[static_cast<size_t>(it.slot)];
+            const spec::SamplerConfig& cfg = *it.cfg;
+
+            // GPU KV + Engram already committed `it.root` at `positions[b]` on `hw_slots[b]`.
+            sl.pos += 1;
+            sl.dspark_kv_stale = true;
+            if (dspark_owner_slot_ == it.slot) dspark_owner_slot_ = -1;
+            sl.suffix.push_accepted(it.root);
+            total_rows += 1;
+
+            try {
+              spec::SamplerConfig eff_cfg = cfg;
+              if (lg_mode_ == spec::LangGuardMode::Force && !lg_mask_.empty()) {
+                eff_cfg.strict_grammar_on_premasked = true;
+              }
+              spec::SamplerState st_after_root = spec::advance(*it.st, eff_cfg, it.root);
+              int32_t next_tok = 0;
+              if (all_fast_argmax) {
+                next_tok = argmax_out[b];
+              } else {
+                if (static_cast<size_t>(b) >= batch_logits.size() ||
+                    static_cast<int32_t>(batch_logits[static_cast<size_t>(b)].size()) < ds41::Config::kVocabSize) {
+                  throw RequestError(it.slot, "deepseek_v41 decode_batch: missing output logits row", 500);
+                }
+                const spec::Dist p = fast_make_dist(batch_logits[static_cast<size_t>(b)].data(),
+                                                    ds41::Config::kVocabSize, eff_cfg, st_after_root, eff_lg_codes[b]);
+                if (p.empty()) {
+                  throw RequestError(it.slot, "deepseek_v41 decode_batch: sampler distribution empty", 400);
+                }
+                spec::PhiloxDecider dec(it.seed);
+                const int32_t ix = dec.pick(p, sl.pos, /*node=*/0, /*tries=*/0, spec::Draw::Residual);
+                next_tok = p.tok[static_cast<size_t>(ix)];
+              }
+
+              *it.st = st_after_root.committed();
+              if (sl.prose_state.tab) sl.prose_state.push(next_tok);
+              it.drafted = 0;
+              it.relaxed = 0;
+              it.relax_r = 0.0f;
+              it.out.push_back(next_tok);
+            } catch (const ResourceExhaustedError& re) {
+              it.error_status = re.http_status > 0 ? re.http_status : 503;
+              it.error_msg = re.what();
+              it.out.clear();
+            } catch (const RequestError& re) {
+              it.error_status = re.http_status > 0 ? re.http_status : 400;
+              it.error_msg = re.what();
+              it.out.clear();
+            }
+          }
         }
       }
     }
@@ -2435,6 +2684,9 @@ class Ds41Backend final : public Backend {
   struct SlotState {
     bool open = false;
     int pos = 0;
+    int hw_slot = -1;
+    bool dspark_kv_stale = false;
+    uint64_t last_used_seq = 0;
     int32_t lg_code = 0;
     int cur_dspark_b = ds41::Config::kDsparkBlockSize;
     double acc_ema = 4.5;
@@ -2459,6 +2711,15 @@ class Ds41Backend final : public Backend {
     std::vector<int32_t> suffix_hist;
     int suffix_prompt_len = 0;
     uint64_t bytes = 0;
+    bool dspark_valid = false;
+  };
+
+  enum class SlotAcquireStatus : uint8_t {
+    AlreadyResident = 0,
+    AcquiredUnbound,
+    NoFreeSlot,
+    EvictFailedUnmutated,
+    EvictFailedMutated,
   };
 
   bool valid_open_slot(int slot) const {
@@ -2471,19 +2732,54 @@ class Ds41Backend final : public Backend {
     sl.kv_invalidated = true;
     sl.has_pending_tree = false;
     sl.need_initial_draft = false;
+    sl.dspark_kv_stale = true;
     sl.has_saved_kv = false;
     sl.saved_kv = ds41::Ds41KvSnapshot{};
+    if (dspark_owner_slot_ == slot) dspark_owner_slot_ = -1;
+  }
+
+  void sync_global_kv_reset_epoch_locked() {
+    const uint64_t cur_epoch = pipeline_.kv_global_reset_epoch();
+    if (cur_epoch == seen_kv_global_reset_epoch_) return;
+    seen_kv_global_reset_epoch_ = cur_epoch;
+    dspark_owner_slot_ = -1;
+    for (int h = 0; h < resident_kv_slots_; ++h) {
+      const int owner = hw_slot_owner_[h];
+      hw_slot_owner_[h] = -1;
+      if (owner >= 0 && owner < max_slots_) {
+        invalidate_slot_kv_locked(owner);
+        slots_[static_cast<size_t>(owner)].hw_slot = -1;
+        slots_[static_cast<size_t>(owner)].pos = 0;
+      }
+    }
+  }
+
+  void unbind_hw_slot_locked(int slot, bool reset_hw) {
+    if (slot < 0 || slot >= max_slots_) return;
+    auto& sl = slots_[static_cast<size_t>(slot)];
+    const int hw = sl.hw_slot;
+    sl.hw_slot = -1;
+    if (dspark_owner_slot_ == slot) dspark_owner_slot_ = -1;
+    if (hw >= 0 && hw < resident_kv_slots_ && hw_slot_owner_[hw] == slot) {
+      hw_slot_owner_[hw] = -1;
+      if (reset_hw) {
+        (void)pipeline_.reset_kv_slot(hw);
+        sync_global_kv_reset_epoch_locked();
+      }
+    }
   }
 
   void handle_snapshot_kv_failure_locked(int failed_slot, ds41::Ds41SnapshotKvStatus snap_st) {
     const cudaError_t ce = cudaPeekAtLastError();
     const bool sticky = ds41_is_sticky_cuda_fault(ce);
+    sync_global_kv_reset_epoch_locked();
     if (snap_st == ds41::Ds41SnapshotKvStatus::FailedKvMutated) {
       invalidate_slot_kv_locked(failed_slot);
-      if (active_hw_slot_ == failed_slot) active_hw_slot_ = -1;
       if (!sticky) {
         (void)cudaGetLastError();
-        pipeline_.reset_kv();
+        unbind_hw_slot_locked(failed_slot, /*reset_hw=*/true);
+      } else {
+        unbind_hw_slot_locked(failed_slot, /*reset_hw=*/false);
       }
     } else if (!sticky) {
       (void)cudaGetLastError();
@@ -2491,14 +2787,17 @@ class Ds41Backend final : public Backend {
   }
 
   [[noreturn]] void throw_switch_error_preserving_other_slots(int req_slot, const char* op, const std::string& ferr,
-                                                              bool reset_dirty_gpu_kv) {
+                                                              int dirty_hw_slot) {
     const cudaError_t ce = cudaPeekAtLastError();
     if (ds41_is_sticky_cuda_fault(ce)) {
       fail_device(-1, "deepseek_v41 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), ferr);
     }
     (void)cudaGetLastError();
-    if (reset_dirty_gpu_kv && active_hw_slot_ == -1) {
-      pipeline_.reset_kv();
+    sync_global_kv_reset_epoch_locked();
+    if (dirty_hw_slot >= 0 && dirty_hw_slot < resident_kv_slots_ && hw_slot_owner_[dirty_hw_slot] < 0) {
+      (void)pipeline_.reset_kv_slot(dirty_hw_slot);
+      sync_global_kv_reset_epoch_locked();
+      if (dirty_hw_slot == 0) dspark_owner_slot_ = -1;
     }
     const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
                         (ferr.find("out of memory") != std::string::npos) ||
@@ -2509,64 +2808,164 @@ class Ds41Backend final : public Backend {
     throw RequestError(req_slot, std::format("deepseek_v41 {} failed: {}", op, ferr), 500);
   }
 
-  void ensure_hw_slot_locked(int slot) {
-    auto& cur = slots_[static_cast<size_t>(slot)];
-    const int prev_slot = active_hw_slot_;
-    const bool prev_needs_save =
-        (prev_slot >= 0 && prev_slot < max_slots_ &&
-         slots_[static_cast<size_t>(prev_slot)].open &&
-         slots_[static_cast<size_t>(prev_slot)].pos > 0 &&
-         !slots_[static_cast<size_t>(prev_slot)].kv_invalidated);
+  int find_target_hw_slot_locked(int logical_slot, const std::vector<int>* pinned_logical_slots) const {
+    if (logical_slot >= 0 && logical_slot < resident_kv_slots_ && hw_slot_owner_[logical_slot] < 0) {
+      return logical_slot;
+    }
+    for (int h = 0; h < resident_kv_slots_; ++h) {
+      if (hw_slot_owner_[h] < 0) return h;
+    }
+    auto is_pinned = [&](int owner) -> bool {
+      if (owner == logical_slot) return true;
+      if (!pinned_logical_slots) return false;
+      return std::find(pinned_logical_slots->begin(), pinned_logical_slots->end(), owner) !=
+             pinned_logical_slots->end();
+    };
+    int victim_hw = -1;
+    uint64_t oldest_seq = std::numeric_limits<uint64_t>::max();
+    for (int h = 0; h < resident_kv_slots_; ++h) {
+      const int owner = hw_slot_owner_[h];
+      if (owner < 0 || owner >= max_slots_) return h;
+      if (is_pinned(owner)) continue;
+      const auto& v = slots_[static_cast<size_t>(owner)];
+      if (!v.open || v.pos == 0 || v.kv_invalidated) return h;
+      if (victim_hw < 0 || v.last_used_seq < oldest_seq) {
+        oldest_seq = v.last_used_seq;
+        victim_hw = h;
+      }
+    }
+    return victim_hw;
+  }
+
+  SlotAcquireStatus acquire_hw_slot_locked(int logical_slot, const std::vector<int>* pinned_logical_slots,
+                                           bool prefer_gpu_evict, int* out_hw, std::string* out_err) {
+    auto& cur = slots_[static_cast<size_t>(logical_slot)];
+    if (cur.hw_slot >= 0 && cur.hw_slot < resident_kv_slots_ && hw_slot_owner_[cur.hw_slot] == logical_slot) {
+      cur.last_used_seq = ++lru_clock_;
+      *out_hw = cur.hw_slot;
+      return SlotAcquireStatus::AlreadyResident;
+    }
+    const int target_hw = find_target_hw_slot_locked(logical_slot, pinned_logical_slots);
+    if (target_hw < 0) {
+      *out_hw = -1;
+      if (out_err) *out_err = "no unpinned resident KV slot available";
+      return SlotAcquireStatus::NoFreeSlot;
+    }
+    const int victim_slot = hw_slot_owner_[target_hw];
+    if (victim_slot >= 0 && victim_slot < max_slots_) {
+      auto& victim = slots_[static_cast<size_t>(victim_slot)];
+      const bool victim_needs_save = victim.open && victim.pos > 0 && !victim.kv_invalidated;
+      if (victim_needs_save) {
+        const auto snap_st =
+            pipeline_.snapshot_kv_slot(target_hw, &victim.saved_kv, victim.pos, out_err, prefer_gpu_evict);
+        if (snap_st != ds41::Ds41SnapshotKvStatus::Ok) {
+          sync_global_kv_reset_epoch_locked();
+          if (snap_st == ds41::Ds41SnapshotKvStatus::FailedUnmutated) {
+            *out_hw = -1;
+            return SlotAcquireStatus::EvictFailedUnmutated;
+          }
+          invalidate_slot_kv_locked(victim_slot);
+          victim.hw_slot = -1;
+          hw_slot_owner_[target_hw] = -1;
+          if (dspark_owner_slot_ == victim_slot) dspark_owner_slot_ = -1;
+          *out_hw = target_hw;
+          return SlotAcquireStatus::EvictFailedMutated;
+        }
+        victim.has_saved_kv = true;
+      }
+      victim.hw_slot = -1;
+      hw_slot_owner_[target_hw] = -1;
+      if (dspark_owner_slot_ == victim_slot) dspark_owner_slot_ = -1;
+    }
+    *out_hw = target_hw;
+    return SlotAcquireStatus::AcquiredUnbound;
+  }
+
+  int ensure_slot_resident_locked(int logical_slot, const std::vector<int>* pinned_logical_slots = nullptr) {
+    sync_global_kv_reset_epoch_locked();
+    auto& cur = slots_[static_cast<size_t>(logical_slot)];
+    if (cur.kv_invalidated) {
+      throw RequestError(
+          logical_slot,
+          "deepseek_v41: slot KV state was invalidated by a prior error; close/reopen or restore a valid snapshot", 500);
+    }
+    if (cur.hw_slot >= 0 && cur.hw_slot < resident_kv_slots_ && hw_slot_owner_[cur.hw_slot] == logical_slot) {
+      cur.last_used_seq = ++lru_clock_;
+      return cur.hw_slot;
+    }
+    if (cur.pos > 0 && !cur.has_saved_kv) {
+      throw RequestError(logical_slot, "deepseek_v41: inactive slot has positive position without saved KV state", 500);
+    }
+
+    int target_hw = -1;
     std::string op_err;
-    const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_switch(
-        active_hw_slot_, slot, cur.kv_invalidated, cur.pos, cur.has_saved_kv, prev_needs_save,
-        [&](int ps) -> ds41::Ds41SnapshotKvStatus {
-          auto& prev = slots_[static_cast<size_t>(ps)];
-          const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err);
-          if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
-          return st;
-        },
-        [&](int bad_s) { invalidate_slot_kv_locked(bad_s); },
-        [&](int ts) -> bool {
-          auto& tgt = slots_[static_cast<size_t>(ts)];
-          if (!pipeline_.restore_kv(tgt.saved_kv, &op_err)) return false;
-          tgt.has_saved_kv = false;
-          tgt.saved_kv = ds41::Ds41KvSnapshot{};
-          return true;
-        },
-        [&]() { pipeline_.reset_kv(); });
-    if (fail_kind == ds41::Ds41SlotOpFailure::None) return;
-    if (fail_kind == ds41::Ds41SlotOpFailure::TargetInvalidated) {
-      throw RequestError(slot, "deepseek_v41: slot KV state was invalidated by a prior error; close/reopen or restore a valid snapshot", 500);
+    const SlotAcquireStatus acq =
+        acquire_hw_slot_locked(logical_slot, pinned_logical_slots, /*prefer_gpu_evict=*/true, &target_hw, &op_err);
+    if (acq == SlotAcquireStatus::AlreadyResident) return target_hw;
+    if (acq == SlotAcquireStatus::NoFreeSlot) {
+      fail_resource(logical_slot, "deepseek_v41 slot_switch: {}", op_err);
     }
-    if (fail_kind == ds41::Ds41SlotOpFailure::TargetMissingSavedKv) {
-      throw RequestError(slot, "deepseek_v41: inactive slot has positive position without saved KV state", 500);
+    if (acq == SlotAcquireStatus::EvictFailedUnmutated) {
+      // Victim's GPU KV was untouched; fail ONLY requesting slot without wiping victim!
+      throw_switch_error_preserving_other_slots(logical_slot, "slot_switch_snapshot", op_err, /*dirty_hw_slot=*/-1);
     }
-    if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevUnmutated) {
-      // Previous active slot's GPU KV was untouched; fail ONLY requesting slot without wiping active slot!
-      throw_switch_error_preserving_other_slots(slot, "slot_switch_snapshot", op_err, /*reset_dirty_gpu_kv=*/false);
+    if (acq == SlotAcquireStatus::EvictFailedMutated) {
+      // Victim was invalidated and target_hw is unbound; reset dirty target_hw and fail requesting slot.
+      throw_switch_error_preserving_other_slots(logical_slot, "slot_switch_snapshot", op_err, target_hw);
     }
-    if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevMutated) {
-      // Previous active slot was invalidated and active_hw_slot_ is -1; reset dirty GPU KV and fail requesting slot.
-      throw_switch_error_preserving_other_slots(slot, "slot_switch_snapshot", op_err, /*reset_dirty_gpu_kv=*/true);
+
+    if (cur.has_saved_kv) {
+      const bool snap_has_dspark = cur.saved_kv.has_dspark;
+      const bool was_dspark_stale = cur.dspark_kv_stale;
+      if (!pipeline_.restore_kv_slot(target_hw, cur.saved_kv, &op_err)) {
+        if (target_hw == 0) dspark_owner_slot_ = -1;
+        throw_forward_error(logical_slot, "slot_switch_restore", op_err, target_hw);
+      }
+      cur.has_saved_kv = false;
+      cur.saved_kv.clear_preserving_gpu_slabs();
+      cur.hw_slot = target_hw;
+      hw_slot_owner_[target_hw] = logical_slot;
+      cur.last_used_seq = ++lru_clock_;
+      if (target_hw == 0 && snap_has_dspark && !was_dspark_stale) {
+        dspark_owner_slot_ = logical_slot;
+        cur.dspark_kv_stale = false;
+      } else {
+        if (target_hw == 0) dspark_owner_slot_ = -1;
+        cur.dspark_kv_stale = true;
+        cur.has_pending_tree = false;
+        cur.need_initial_draft = false;
+      }
+    } else {
+      (void)pipeline_.reset_kv_slot(target_hw);
+      cur.hw_slot = target_hw;
+      hw_slot_owner_[target_hw] = logical_slot;
+      cur.last_used_seq = ++lru_clock_;
+      if (target_hw == 0) {
+        dspark_owner_slot_ = logical_slot;
+        cur.dspark_kv_stale = false;
+      } else {
+        cur.dspark_kv_stale = true;
+        cur.has_pending_tree = false;
+        cur.need_initial_draft = false;
+      }
     }
-    // RestoreTargetFailed: active_hw_slot_ is already -1; throw_forward_error checks sticky CUDA faults,
-    // invalidates target slot, and resets dirty GPU KV.
-    throw_forward_error(slot, "slot_switch_restore", op_err);
+    return target_hw;
   }
 
   bool capture_slot_snapshot_locked(int slot, StoredSnap* out, bool require_complete_for_reuse) {
+    sync_global_kv_reset_epoch_locked();
     auto& sl = slots_[static_cast<size_t>(slot)];
     if (sl.kv_invalidated) return false;
     out->pos = sl.pos;
     out->suffix_hist = sl.suffix.hist;
     out->suffix_prompt_len = sl.suffix.prompt_len;
-    if (active_hw_slot_ == slot) {
-      if (require_complete_for_reuse && pipeline_.would_be_ced_incomplete(sl.pos)) {
+    out->dspark_valid = false;
+    if (sl.hw_slot >= 0 && sl.hw_slot < resident_kv_slots_ && hw_slot_owner_[sl.hw_slot] == slot) {
+      if (require_complete_for_reuse && pipeline_.would_be_ced_incomplete(sl.pos, sl.hw_slot)) {
         return false;
       }
       std::string serr;
-      const ds41::Ds41SnapshotKvStatus snap_st = pipeline_.snapshot_kv(&out->kv, sl.pos, &serr);
+      const ds41::Ds41SnapshotKvStatus snap_st = pipeline_.snapshot_kv_slot(sl.hw_slot, &out->kv, sl.pos, &serr);
       if (snap_st != ds41::Ds41SnapshotKvStatus::Ok) {
         handle_snapshot_kv_failure_locked(slot, snap_st);
         return false;
@@ -2575,83 +2974,105 @@ class Ds41Backend final : public Backend {
         out->kv = ds41::Ds41KvSnapshot{};
         return false;
       }
+      out->dspark_valid = (sl.hw_slot == 0 && !sl.dspark_kv_stale && dspark_owner_slot_ == slot && out->kv.has_dspark);
     } else if (sl.has_saved_kv) {
       if (require_complete_for_reuse && !sl.saved_kv.is_complete_for_reuse()) {
         return false;
       }
       out->kv = sl.saved_kv;
+      out->dspark_valid = (!sl.dspark_kv_stale && out->kv.has_dspark);
     } else {
-      // Fresh empty slot at pos == 0: capture empty KV state from pipeline via unified transition helper.
+      // Fresh empty slot at pos == 0: acquire a resident hw_slot, zero it, and capture empty KV state.
       if (sl.pos != 0) return false;
-      const int prev_slot = active_hw_slot_;
-      const bool prev_needs_save =
-          (prev_slot >= 0 && prev_slot < max_slots_ &&
-           slots_[static_cast<size_t>(prev_slot)].open &&
-           slots_[static_cast<size_t>(prev_slot)].pos > 0 &&
-           !slots_[static_cast<size_t>(prev_slot)].kv_invalidated);
+      int target_hw = -1;
       std::string serr;
-      const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_capture_empty(
-          active_hw_slot_, slot, prev_needs_save,
-          [&](int ps) -> ds41::Ds41SnapshotKvStatus {
-            auto& prev = slots_[static_cast<size_t>(ps)];
-            const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &serr);
-            if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
-            return st;
-          },
-          [&](int bad_s) { invalidate_slot_kv_locked(bad_s); },
-          [&]() { pipeline_.reset_kv(); },
-          [&]() -> ds41::Ds41SnapshotKvStatus { return pipeline_.snapshot_kv(&out->kv, 0, &serr); });
-      if (fail_kind != ds41::Ds41SlotOpFailure::None) {
+      const SlotAcquireStatus acq =
+          acquire_hw_slot_locked(slot, nullptr, /*prefer_gpu_evict=*/false, &target_hw, &serr);
+      if (acq != SlotAcquireStatus::AlreadyResident && acq != SlotAcquireStatus::AcquiredUnbound) {
         const cudaError_t ce = cudaPeekAtLastError();
         if (!ds41_is_sticky_cuda_fault(ce)) {
           (void)cudaGetLastError();
-          if (fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevMutated) {
-            pipeline_.reset_kv();
+          if (acq == SlotAcquireStatus::EvictFailedMutated && target_hw >= 0 && target_hw < resident_kv_slots_) {
+            (void)pipeline_.reset_kv_slot(target_hw);
+            if (target_hw == 0) dspark_owner_slot_ = -1;
           }
         }
         return false;
       }
+      (void)pipeline_.reset_kv_slot(target_hw);
+      sl.hw_slot = target_hw;
+      hw_slot_owner_[target_hw] = slot;
+      sl.last_used_seq = ++lru_clock_;
+      if (target_hw == 0) {
+        dspark_owner_slot_ = slot;
+        sl.dspark_kv_stale = false;
+      } else {
+        sl.dspark_kv_stale = true;
+      }
+      const ds41::Ds41SnapshotKvStatus snap_st = pipeline_.snapshot_kv_slot(target_hw, &out->kv, 0, &serr);
+      if (snap_st != ds41::Ds41SnapshotKvStatus::Ok) {
+        handle_snapshot_kv_failure_locked(slot, snap_st);
+        return false;
+      }
+      out->dspark_valid = (target_hw == 0 && !sl.dspark_kv_stale && dspark_owner_slot_ == slot && out->kv.has_dspark);
     }
     out->bytes = static_cast<uint64_t>(out->kv.host_bytes() + out->suffix_hist.size() * sizeof(int32_t));
     return true;
   }
 
   bool restore_slot_snapshot_locked(int slot, const StoredSnap& ss) {
+    sync_global_kv_reset_epoch_locked();
     if (!ss.kv.is_complete_for_reuse()) return false;
     auto& sl = slots_[static_cast<size_t>(slot)];
-    const int prev_slot = active_hw_slot_;
-    const bool prev_needs_save =
-        (prev_slot >= 0 && prev_slot < max_slots_ &&
-         slots_[static_cast<size_t>(prev_slot)].open &&
-         slots_[static_cast<size_t>(prev_slot)].pos > 0 &&
-         !slots_[static_cast<size_t>(prev_slot)].kv_invalidated);
+    int target_hw = -1;
     std::string op_err;
-    const ds41::Ds41SlotOpFailure fail_kind = ds41::ds41_transition_hw_slot_restore_snapshot(
-        active_hw_slot_, slot, sl.pos, sl.has_saved_kv, prev_needs_save,
-        [&](int ps) -> ds41::Ds41SnapshotKvStatus {
-          auto& prev = slots_[static_cast<size_t>(ps)];
-          const auto st = pipeline_.snapshot_kv(&prev.saved_kv, prev.pos, &op_err);
-          if (st == ds41::Ds41SnapshotKvStatus::Ok) prev.has_saved_kv = true;
-          return st;
-        },
-        [&](int bad_s) { invalidate_slot_kv_locked(bad_s); },
-        [&]() -> bool { return pipeline_.restore_kv(ss.kv, &op_err); });
-    if (fail_kind != ds41::Ds41SlotOpFailure::None) {
+    const SlotAcquireStatus acq =
+        acquire_hw_slot_locked(slot, nullptr, /*prefer_gpu_evict=*/false, &target_hw, &op_err);
+    if (acq != SlotAcquireStatus::AlreadyResident && acq != SlotAcquireStatus::AcquiredUnbound) {
       const cudaError_t ce = cudaPeekAtLastError();
       if (!ds41_is_sticky_cuda_fault(ce)) {
         (void)cudaGetLastError();
-        if (fail_kind == ds41::Ds41SlotOpFailure::RestoreTargetFailed ||
-            fail_kind == ds41::Ds41SlotOpFailure::SnapshotPrevMutated) {
-          pipeline_.reset_kv();
+        if (acq == SlotAcquireStatus::EvictFailedMutated && target_hw >= 0 && target_hw < resident_kv_slots_) {
+          (void)pipeline_.reset_kv_slot(target_hw);
+          if (target_hw == 0) dspark_owner_slot_ = -1;
         }
       }
       return false;
     }
+    if (!pipeline_.restore_kv_slot(target_hw, ss.kv, &op_err)) {
+      if (acq == SlotAcquireStatus::AlreadyResident) {
+        invalidate_slot_kv_locked(slot);
+        unbind_hw_slot_locked(slot, /*reset_hw=*/false);
+      }
+      if (target_hw == 0) dspark_owner_slot_ = -1;
+      const cudaError_t ce = cudaPeekAtLastError();
+      if (!ds41_is_sticky_cuda_fault(ce)) {
+        (void)cudaGetLastError();
+        (void)pipeline_.reset_kv_slot(target_hw);
+      }
+      return false;
+    }
+    sl.hw_slot = target_hw;
+    hw_slot_owner_[target_hw] = slot;
+    sl.last_used_seq = ++lru_clock_;
     sl.pos = ss.pos;
     sl.suffix.hist = ss.suffix_hist;
     sl.suffix.prompt_len = ss.suffix_prompt_len;
     sl.has_pending_tree = false;
-    sl.need_initial_draft = (ss.pos > 0 && pipeline_.has_dspark());
+    const bool dspark_restored = (target_hw == 0 && ss.dspark_valid && ss.kv.has_dspark && pipeline_.has_dspark());
+    if (dspark_restored) {
+      dspark_owner_slot_ = slot;
+      sl.dspark_kv_stale = false;
+      sl.need_initial_draft = (ss.pos > 0);
+    } else if (target_hw == 0 && ss.pos == 0) {
+      dspark_owner_slot_ = slot;
+      sl.dspark_kv_stale = false;
+      sl.need_initial_draft = false;
+    } else {
+      if (target_hw == 0) dspark_owner_slot_ = -1;
+      sl.dspark_kv_stale = true;
+      sl.need_initial_draft = false;
+    }
     sl.cur_dspark_b = dspark_b_;
     sl.adaptive_relax.reset();
     sl.offload_spec.reset_request();
@@ -2663,21 +3084,28 @@ class Ds41Backend final : public Backend {
     return true;
   }
 
-  [[noreturn]] void throw_forward_error(int slot, const char* op, const std::string& ferr) {
+  [[noreturn]] void throw_forward_error(int slot, const char* op, const std::string& ferr, int extra_dirty_hw = -1) {
     const cudaError_t ce = cudaPeekAtLastError();
     if (ds41_is_sticky_cuda_fault(ce)) {
       fail_device(-1, "deepseek_v41 {} fatal CUDA fault ({}): {}", op, cudaGetErrorString(ce), ferr);
     }
-    // Recoverable / non-sticky error: clear transient CUDA state and invalidate+reset slot KV so Scheduler fails
-    // ONLY this request without permanently latching backend_faulted_ = true or allowing silent continuation.
+    // Recoverable / non-sticky error: clear transient CUDA state and invalidate+reset ONLY this slot's KV
+    // so Scheduler fails ONLY this request without clobbering other resident slots (unless a global collective
+    // recovery bumped kv_global_reset_epoch_, in which case all affected resident slots are invalidated too).
     (void)cudaGetLastError();
+    sync_global_kv_reset_epoch_locked();
+    int hw_to_reset = extra_dirty_hw;
     if (slot >= 0 && slot < max_slots_) {
+      auto& sl = slots_[static_cast<size_t>(slot)];
+      if (sl.hw_slot >= 0) hw_to_reset = sl.hw_slot;
       invalidate_slot_kv_locked(slot);
-      slots_[static_cast<size_t>(slot)].pos = 0;
+      unbind_hw_slot_locked(slot, /*reset_hw=*/false);
+      sl.pos = 0;
     }
-    if (active_hw_slot_ == slot || active_hw_slot_ == -1) {
-      pipeline_.reset_kv();
-      active_hw_slot_ = -1;
+    if (hw_to_reset >= 0 && hw_to_reset < resident_kv_slots_ && hw_slot_owner_[hw_to_reset] < 0) {
+      (void)pipeline_.reset_kv_slot(hw_to_reset);
+      sync_global_kv_reset_epoch_locked();
+      if (hw_to_reset == 0) dspark_owner_slot_ = -1;
     }
     const bool is_oom = (ce == cudaErrorMemoryAllocation) ||
                         (ferr.find("out of memory") != std::string::npos) ||
@@ -3302,7 +3730,12 @@ class Ds41Backend final : public Backend {
   std::vector<uint32_t> lg_allow_soft_bits_;
   std::shared_ptr<const spec::ProseTable> prose_tab_;
   std::vector<SlotState> slots_;
-  int active_hw_slot_ = -1;
+  int resident_kv_slots_ = 1;
+  int hw_slot_owner_[ds41::Config::kMaxSpecWindow] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  int dspark_owner_slot_ = -1;
+  uint64_t lru_clock_ = 0;
+  uint64_t seen_kv_global_reset_epoch_ = 0;
   std::unordered_map<SnapshotId, StoredSnap> snapshots_;
   SnapshotId next_snap_id_ = 1;
   std::unordered_map<PrefixId, StoredSnap> prefixes_;

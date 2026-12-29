@@ -2,6 +2,9 @@
 #include "kern/fitq_common.cuh"
 #include "kern/fitq_cg16.cuh"
 #include "kern/skinny_moe_policy.h"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_pdl.cuh"
+#endif
 
 namespace vx::kern::fitq_k {
 
@@ -2092,6 +2095,749 @@ fitq_hc3_gu_swiglu_quant_ampere_kernel(
 #endif
 }
 
+inline int fitq_resolve_cc(int cc = 0) {
+  if (cc > 0) return cc;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+  static std::atomic<int> s_cc[64] = {};
+  const int cached = s_cc[dev].load(std::memory_order_relaxed);
+  if (cached > 0) return cached;
+  int maj = 0, minv = 0;
+  if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+      cudaDeviceGetAttribute(&minv, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+    const int v = maj * 10 + minv;
+    s_cc[dev].store(v, std::memory_order_relaxed);
+    return v;
+  }
+  return 0;
+}
+
+inline bool fitq_hopper_w3_decode_v2_enabled(int cc = 0) {
+  static const int env = [] {
+    const char* s = std::getenv("VX_HOPPER_W3_DECODE_V2");
+    return (s && *s) ? (std::atoi(s) != 0 ? 1 : 0) : 1;
+  }();
+  if (!env) return false;
+#if defined(CX_ARCH_PACK_HOPPER)
+  return vx::arch::hopper::is_hopper_sm90(fitq_resolve_cc(cc));
+#else
+  (void)cc;
+  return false;
+#endif
+}
+
+#if defined(CX_ARCH_PACK_HOPPER)
+// Native Hopper sm_90a lock-free 2-stage cp.async.cg.16B Gate+Up+SwiGLU kernel with PDL:
+// - Eliminates per-(ec, b128) global atomicAdd + __threadfence() contention that throttled
+//   fitq_hc3_gu_swiglu_quant_ampere_kernel on 132-SM H100 (especially R=1 and DFlash2 R=16).
+// - Uses coherent loads after pdl_wait() (zero __ldg on producer-written xq/groups) and signals
+//   pdl_launch_dependents() ahead of the final row store so Hopper Down prefetches cold HBM3 slabs
+//   while GU finishes writing L2-resident hbuf_entries.
+template <int FTYPE, bool SINGLE_TOK = true, int GRP_NC_MAX = 4, int ROWS_PER_W = 1>
+__global__ void __launch_bounds__(128, SINGLE_TOK ? 8 : 6)
+fitq_hc3_gu_swiglu_hopper_sm90_kernel(
+    const unsigned long long* CX_PDL_RESTRICT grp_ptr, const int* CX_PDL_RESTRICT grp_start,
+    const int* CX_PDL_RESTRICT n_groups_ptr, const int* CX_PDL_RESTRICT ent_tok,
+    const FitqAct128* CX_PDL_RESTRICT xq, int64_t up_off, int64_t gu_row,
+    int n_ff, int n_embd, float* CX_PDL_RESTRICT hbuf_entries) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  static_assert(ROWS_PER_W == 1 || ROWS_PER_W == 2 || ROWS_PER_W == 4, "ROWS_PER_W must be 1, 2, or 4");
+  using Tr = quant::fitq::Traits<FTYPE>;
+  constexpr int BB = Tr::kBlockBytes;
+  constexpr int kSmW = (((8 * BB + 32) >> 4) << 2);
+  constexpr int kRowsPerW = ROWS_PER_W;
+  constexpr int kRowsPerCta = 4 * kRowsPerW;
+
+  __shared__ alignas(16) uint32_t sm_w[4][2][2][kSmW];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int j_base = static_cast<int>(blockIdx.x) * kRowsPerCta + warp * kRowsPerW;
+  if (j_base >= n_ff) {
+    vx::arch::hopper::pdl_launch_dependents();
+    return;
+  }
+
+  // Wait for preceding route/prep_fitq_kernel before reading group tables or xq.
+  vx::arch::hopper::pdl_wait();
+
+  const int ng = *n_groups_ptr;
+  if (static_cast<int>(blockIdx.y) >= ng) {
+    vx::arch::hopper::pdl_launch_dependents();
+    return;
+  }
+
+  const int bi = lane >> 3;
+  const int sub = lane & 7;
+  const int nb = n_embd >> 7;
+  const int nchunks = (nb + 7) >> 3;
+  const int total_steps = kRowsPerW * nchunks;
+  bool pdl_signaled = false;
+
+  for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
+    const int e0 = grp_start[g];
+    const int e1 = grp_start[g + 1];
+    if (e1 <= e0) continue;
+    const bool last_g = (g + static_cast<int>(gridDim.y)) >= ng;
+    const uint8_t* base = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+
+    for (int ec = e0; ec < e1; ec += (SINGLE_TOK ? 1 : GRP_NC_MAX)) {
+      const int nc = SINGLE_TOK ? 1 : min(GRP_NC_MAX, e1 - ec);
+      const bool last_ec = last_g && ((ec + (SINGLE_TOK ? 1 : GRP_NC_MAX)) >= e1);
+
+      if (SINGLE_TOK || nc == 1) {
+        const FitqAct128* xq0 = xq + static_cast<int64_t>(ent_tok[ec]) * nb;
+        float acc_g = 0.0f, acc_u = 0.0f;
+        int lg_cur = stage_fitq_cg16_fast(base + static_cast<int64_t>(j_base) * gu_row, min(8, nb) * BB, lane, sm_w[warp][0][0]);
+        int lu_cur = stage_fitq_cg16_fast(base + up_off + static_cast<int64_t>(j_base) * gu_row, min(8, nb) * BB, lane, sm_w[warp][0][1]);
+        vx::gpu::cp_async_commit();
+
+        int rw = 0, ch = 0;
+#pragma unroll 1
+        for (int step = 0; step < total_steps; ++step) {
+          const int b0 = ch * 8;
+          const int rem = min(8, nb - b0);
+          const int cur = step & 1;
+          const int nxt = cur ^ 1;
+          int lg_nxt = 0, lu_nxt = 0;
+          if (step + 1 < total_steps) {
+            const int ch_n = (ch + 1 < nchunks) ? (ch + 1) : 0;
+            const int rw_n = (ch + 1 < nchunks) ? rw : (rw + 1);
+            const int bn = ch_n * 8;
+            const int rem_n = min(8, nb - bn);
+            const int jn = j_base + rw_n;
+            lg_nxt = stage_fitq_cg16_fast(base + static_cast<int64_t>(jn) * gu_row + static_cast<int64_t>(bn) * BB,
+                                          rem_n * BB, lane, sm_w[warp][nxt][0]);
+            lu_nxt = stage_fitq_cg16_fast(base + up_off + static_cast<int64_t>(jn) * gu_row + static_cast<int64_t>(bn) * BB,
+                                          rem_n * BB, lane, sm_w[warp][nxt][1]);
+            vx::gpu::cp_async_commit();
+            vx::gpu::cp_async_wait<1>();
+          } else {
+            vx::gpu::cp_async_wait<0>();
+            if (last_ec && !pdl_signaled) {
+              vx::arch::hopper::pdl_launch_dependents();
+              pdl_signaled = true;
+            }
+          }
+          __syncwarp();
+
+#pragma unroll
+          for (int bs = 0; bs < 8; bs += 4) {
+            const int b_idx = bs + bi;
+            float sc_g = 0.0f, sc_u = 0.0f;
+            int32_t ig = 0, iu = 0;
+            const FitqAct128* ax = nullptr;
+            if (b_idx < rem) {
+              ax = xq0 + (b0 + b_idx);
+              const int4 xq4 = *(reinterpret_cast<const int4*>(ax->qs) + sub);
+              {
+                const int boff = lg_cur + b_idx * BB;
+                const int bw = boff >> 2;
+                const bool odd = (boff & 2) != 0;
+                sc_g = fitq_smem_d(sm_w[warp][cur][0], bw, odd);
+                uint32_t q[4];
+                decode_4steps_smem_g8<FTYPE>(sm_w[warp][cur][0], bw, odd, lane, sub, q);
+                ig = dp4a_u8s8(q[0], xq4.x, 0);
+                ig = dp4a_u8s8(q[1], xq4.y, ig);
+                ig = dp4a_u8s8(q[2], xq4.z, ig);
+                ig = dp4a_u8s8(q[3], xq4.w, ig);
+              }
+              {
+                const int boff = lu_cur + b_idx * BB;
+                const int bw = boff >> 2;
+                const bool odd = (boff & 2) != 0;
+                sc_u = fitq_smem_d(sm_w[warp][cur][1], bw, odd);
+                uint32_t q[4];
+                decode_4steps_smem_g8<FTYPE>(sm_w[warp][cur][1], bw, odd, lane, sub, q);
+                iu = dp4a_u8s8(q[0], xq4.x, 0);
+                iu = dp4a_u8s8(q[1], xq4.y, iu);
+                iu = dp4a_u8s8(q[2], xq4.z, iu);
+                iu = dp4a_u8s8(q[3], xq4.w, iu);
+              }
+            }
+            ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 1);
+            ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 2);
+            ig += __shfl_xor_sync(0xFFFFFFFFu, ig, 4);
+            iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 1);
+            iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 2);
+            iu += __shfl_xor_sync(0xFFFFFFFFu, iu, 4);
+            float vg = 0.0f, vu = 0.0f;
+            if (b_idx < rem && sub == 0) {
+              const float sa = ax->sum_a;
+              const float sx = ax->scale;
+              vg = __fmaf_rn(-Tr::kCentre, sa, static_cast<float>(ig)) * (sc_g * sx);
+              vu = __fmaf_rn(-Tr::kCentre, sa, static_cast<float>(iu)) * (sc_u * sx);
+            }
+            vg += __shfl_xor_sync(0xFFFFFFFFu, vg, 8);
+            vg += __shfl_xor_sync(0xFFFFFFFFu, vg, 16);
+            vu += __shfl_xor_sync(0xFFFFFFFFu, vu, 8);
+            vu += __shfl_xor_sync(0xFFFFFFFFu, vu, 16);
+            acc_g += vg;
+            acc_u += vu;
+          }
+          __syncwarp();
+          if (ch + 1 == nchunks) {
+            if (lane == 0) {
+              hbuf_entries[static_cast<int64_t>(ec) * n_ff + (j_base + rw)] = silu_f(acc_g) * acc_u;
+            }
+            acc_g = 0.0f;
+            acc_u = 0.0f;
+            ch = 0;
+            ++rw;
+          } else {
+            ++ch;
+          }
+          lg_cur = lg_nxt;
+          lu_cur = lu_nxt;
+        }
+      } else if constexpr (!SINGLE_TOK) {
+        int toks[GRP_NC_MAX];
+#pragma unroll
+        for (int c = 0; c < GRP_NC_MAX; ++c) toks[c] = (c < nc) ? ent_tok[ec + c] : ent_tok[ec];
+        float acc_g[GRP_NC_MAX], acc_u[GRP_NC_MAX];
+#pragma unroll
+        for (int c = 0; c < GRP_NC_MAX; ++c) { acc_g[c] = 0.0f; acc_u[c] = 0.0f; }
+
+        int lg_cur = stage_fitq_cg16_fast(base + static_cast<int64_t>(j_base) * gu_row, min(8, nb) * BB, lane, sm_w[warp][0][0]);
+        int lu_cur = stage_fitq_cg16_fast(base + up_off + static_cast<int64_t>(j_base) * gu_row, min(8, nb) * BB, lane, sm_w[warp][0][1]);
+        vx::gpu::cp_async_commit();
+
+        int rw = 0, ch = 0;
+#pragma unroll 1
+        for (int step = 0; step < total_steps; ++step) {
+          const int b0 = ch * 8;
+          const int rem = min(8, nb - b0);
+          const int cur = step & 1;
+          const int nxt = cur ^ 1;
+          int lg_nxt = 0, lu_nxt = 0;
+          if (step + 1 < total_steps) {
+            const int ch_n = (ch + 1 < nchunks) ? (ch + 1) : 0;
+            const int rw_n = (ch + 1 < nchunks) ? rw : (rw + 1);
+            const int bn = ch_n * 8;
+            const int rem_n = min(8, nb - bn);
+            const int jn = j_base + rw_n;
+            lg_nxt = stage_fitq_cg16_fast(base + static_cast<int64_t>(jn) * gu_row + static_cast<int64_t>(bn) * BB,
+                                          rem_n * BB, lane, sm_w[warp][nxt][0]);
+            lu_nxt = stage_fitq_cg16_fast(base + up_off + static_cast<int64_t>(jn) * gu_row + static_cast<int64_t>(bn) * BB,
+                                          rem_n * BB, lane, sm_w[warp][nxt][1]);
+            vx::gpu::cp_async_commit();
+            vx::gpu::cp_async_wait<1>();
+          } else {
+            vx::gpu::cp_async_wait<0>();
+            if (last_ec && !pdl_signaled) {
+              vx::arch::hopper::pdl_launch_dependents();
+              pdl_signaled = true;
+            }
+          }
+          __syncwarp();
+
+#pragma unroll 1
+          for (int bs = 0; bs < 8; bs += 4) {
+            const int b_idx = bs + bi;
+            float sc_g = 0.0f, sc_u = 0.0f;
+            int32_t ig[GRP_NC_MAX], iu[GRP_NC_MAX];
+#pragma unroll
+            for (int c = 0; c < GRP_NC_MAX; ++c) { ig[c] = 0; iu[c] = 0; }
+            if (b_idx < rem) {
+              uint32_t qg[4], qu[4];
+              {
+                const int boff = lg_cur + b_idx * BB;
+                const int bw = boff >> 2;
+                const bool odd = (boff & 2) != 0;
+                sc_g = fitq_smem_d(sm_w[warp][cur][0], bw, odd);
+                decode_4steps_smem_g8<FTYPE>(sm_w[warp][cur][0], bw, odd, lane, sub, qg);
+              }
+              {
+                const int boff = lu_cur + b_idx * BB;
+                const int bw = boff >> 2;
+                const bool odd = (boff & 2) != 0;
+                sc_u = fitq_smem_d(sm_w[warp][cur][1], bw, odd);
+                decode_4steps_smem_g8<FTYPE>(sm_w[warp][cur][1], bw, odd, lane, sub, qu);
+              }
+#pragma unroll
+              for (int c = 0; c < GRP_NC_MAX; ++c) {
+                if (c < nc) {
+                  const FitqAct128* ax = xq + static_cast<int64_t>(toks[c]) * nb + (b0 + b_idx);
+                  const int4 xq4 = *(reinterpret_cast<const int4*>(ax->qs) + sub);
+                  int32_t sg = dp4a_u8s8(qg[0], xq4.x, 0);
+                  sg = dp4a_u8s8(qg[1], xq4.y, sg);
+                  sg = dp4a_u8s8(qg[2], xq4.z, sg);
+                  ig[c] = dp4a_u8s8(qg[3], xq4.w, sg);
+                  int32_t su = dp4a_u8s8(qu[0], xq4.x, 0);
+                  su = dp4a_u8s8(qu[1], xq4.y, su);
+                  su = dp4a_u8s8(qu[2], xq4.z, su);
+                  iu[c] = dp4a_u8s8(qu[3], xq4.w, su);
+                }
+              }
+            }
+#pragma unroll
+            for (int c = 0; c < GRP_NC_MAX; ++c) {
+              if (c < nc) {
+                int32_t sg = ig[c], su = iu[c];
+                sg += __shfl_xor_sync(0xFFFFFFFFu, sg, 1);
+                sg += __shfl_xor_sync(0xFFFFFFFFu, sg, 2);
+                sg += __shfl_xor_sync(0xFFFFFFFFu, sg, 4);
+                su += __shfl_xor_sync(0xFFFFFFFFu, su, 1);
+                su += __shfl_xor_sync(0xFFFFFFFFu, su, 2);
+                su += __shfl_xor_sync(0xFFFFFFFFu, su, 4);
+                float vg = 0.0f, vu = 0.0f;
+                if (b_idx < rem && sub == 0) {
+                  const FitqAct128* ax = xq + static_cast<int64_t>(toks[c]) * nb + (b0 + b_idx);
+                  const float sa = ax->sum_a;
+                  const float sx = ax->scale;
+                  vg = __fmaf_rn(-Tr::kCentre, sa, static_cast<float>(sg)) * (sc_g * sx);
+                  vu = __fmaf_rn(-Tr::kCentre, sa, static_cast<float>(su)) * (sc_u * sx);
+                }
+                vg += __shfl_xor_sync(0xFFFFFFFFu, vg, 8);
+                vg += __shfl_xor_sync(0xFFFFFFFFu, vg, 16);
+                vu += __shfl_xor_sync(0xFFFFFFFFu, vu, 8);
+                vu += __shfl_xor_sync(0xFFFFFFFFu, vu, 16);
+                acc_g[c] += vg;
+                acc_u[c] += vu;
+              }
+            }
+          }
+          __syncwarp();
+          if (ch + 1 == nchunks) {
+            if (lane == 0) {
+#pragma unroll
+              for (int c = 0; c < GRP_NC_MAX; ++c) {
+                if (c < nc) hbuf_entries[static_cast<int64_t>(ec + c) * n_ff + (j_base + rw)] = silu_f(acc_g[c]) * acc_u[c];
+              }
+            }
+#pragma unroll
+            for (int c = 0; c < GRP_NC_MAX; ++c) { acc_g[c] = 0.0f; acc_u[c] = 0.0f; }
+            ch = 0;
+            ++rw;
+          } else {
+            ++ch;
+          }
+          lg_cur = lg_nxt;
+          lu_cur = lu_nxt;
+        }
+      }
+    }
+  }
+  if (!pdl_signaled) vx::arch::hopper::pdl_launch_dependents();
+#else
+  (void)grp_ptr; (void)grp_start; (void)n_groups_ptr; (void)ent_tok;
+  (void)xq; (void)up_off; (void)gu_row; (void)n_ff; (void)n_embd; (void)hbuf_entries;
+#endif
+}
+
+// Native Hopper sm_90a Down kernel with pre-pdl_wait() HBM3 weight prefetch + in-prologue zero-stack
+// FWHT128+INT8 quantization from L2-resident hbuf_entries into SMEM (eliminating both the separate
+// flat_hbuf_to_hq kernel launch AND GU's global atomic/fence contention, with 1-wave 132-SM saturation).
+template <int FTYPE, bool SINGLE_TOK = true, int GRP_NC_MAX = 4, int GROUPS_PER_W = 2, bool NB4 = false, int SLAB_ROWS = 2, bool DIRECT_YBUF = false>
+__global__ void __launch_bounds__(128, (SINGLE_TOK && NB4 && SLAB_ROWS == 2 && !DIRECT_YBUF) ? 8 : 6)
+fitq_hc3_exp_down_hopper_sm90_kernel(
+    const unsigned long long* CX_PDL_RESTRICT grp_ptr, const int* CX_PDL_RESTRICT grp_start,
+    const int* CX_PDL_RESTRICT n_groups_ptr, const int* CX_PDL_RESTRICT ent_dst,
+    const float* CX_PDL_RESTRICT hbuf_entries, int64_t down_off, int64_t d_row,
+    int n_ff, int n_embd, float* CX_PDL_RESTRICT dbuf,
+    const int* CX_PDL_RESTRICT ent_tok = nullptr, const float* CX_PDL_RESTRICT direct_wts = nullptr,
+    float* CX_PDL_RESTRICT direct_ybuf = nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  static_assert(SLAB_ROWS == 2 || SLAB_ROWS == 4, "SLAB_ROWS must be 2 or 4");
+  using Tr = quant::fitq::Traits<FTYPE>;
+  constexpr int BB = Tr::kBlockBytes;
+  constexpr int kMaxNb = NB4 ? 4 : 5;
+  constexpr int kHqCap = SINGLE_TOK ? 1 : GRP_NC_MAX;
+  constexpr int kSmW = (((SLAB_ROWS * kMaxNb * BB + 32) >> 4) << 2);
+
+  __shared__ alignas(16) uint32_t sm_w[4][2][kSmW];
+  __shared__ alignas(16) FitqAct128 sm_hq[kHqCap][kMaxNb];
+
+  const int g0 = static_cast<int>(blockIdx.y);
+  const int ng = *n_groups_ptr;
+  const int nb = NB4 ? 4 : (n_ff >> 7);
+  if (g0 >= ng || nb <= 0 || nb > kMaxNb) {
+    vx::arch::hopper::pdl_launch_dependents();
+    return;
+  }
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int bi = lane >> 3;
+  const int sub = lane & 7;
+  constexpr int kRowsPerW = GROUPS_PER_W * SLAB_ROWS;
+  const int o_base = static_cast<int>(blockIdx.x) * (4 * kRowsPerW) + warp * kRowsPerW;
+  const int sr0 = max(0, min(SLAB_ROWS, n_embd - o_base));
+  if (sr0 <= 0) {
+    vx::arch::hopper::pdl_launch_dependents();
+    return;
+  }
+
+  const int row_bytes = static_cast<int>(d_row);
+  auto stage_slab_for = [&](const uint8_t* wbase, int og, int sr, int stg) -> int {
+    const uint8_t* src = wbase + static_cast<int64_t>(og) * d_row;
+    const int nb_bytes = sr * row_bytes;
+    if ((og + sr) < n_embd) {
+      return stage_fitq_cg16_fast(src, nb_bytes, lane, sm_w[warp][stg]);
+    }
+    return stage_fitq_bytes_cg16(src, nb_bytes, lane, sm_w[warp][stg], true, false);
+  };
+
+  // Prefetch first weight slab BEFORE pdl_wait(): group tables & weights are invariant across GU,
+  // hiding HBM3 346ns latency behind GU's epilogue (or direct_ybuf memset) and in-prologue FWHT128 quant!
+  const int first_e0 = grp_start[g0];
+  const int first_e1 = grp_start[g0 + 1];
+  int prefetched_lead = 0;
+  bool has_prefetched = false;
+  if (first_e1 > first_e0) {
+    const uint8_t* wbase0 = reinterpret_cast<const uint8_t*>(grp_ptr[g0]) + down_off;
+    prefetched_lead = stage_slab_for(wbase0, o_base, sr0, 0);
+    vx::gpu::cp_async_commit();
+    has_prefetched = true;
+  }
+
+  vx::arch::hopper::pdl_wait();
+
+  for (int g = g0; g < ng; g += static_cast<int>(gridDim.y)) {
+    const int e0 = (g == g0) ? first_e0 : grp_start[g];
+    const int e1 = (g == g0) ? first_e1 : grp_start[g + 1];
+    if (e1 <= e0) continue;
+    const uint8_t* wbase = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + down_off;
+    const bool more_g = (g + static_cast<int>(gridDim.y)) < ng;
+
+    for (int ec = e0; ec < e1; ec += (SINGLE_TOK ? 1 : GRP_NC_MAX)) {
+      const int nc = SINGLE_TOK ? 1 : min(GRP_NC_MAX, e1 - ec);
+      const bool more_ec = (ec + (SINGLE_TOK ? 1 : GRP_NC_MAX)) < e1;
+
+      int lead_cur = 0;
+      if (has_prefetched) {
+        lead_cur = prefetched_lead;
+        has_prefetched = false;
+      } else {
+        lead_cur = stage_slab_for(wbase, o_base, sr0, 0);
+        vx::gpu::cp_async_commit();
+      }
+
+      // Parallel 4-warp zero-stack FWHT128+INT8 quantization from L2-hot hbuf_entries -> sm_hq
+      // while slab 0 cp.async.cg.16B is in flight from HBM3.
+      const int tot_q = nc * nb;
+      for (int qb = warp; qb < tot_q; qb += 4) {
+        const int c = SINGLE_TOK ? 0 : (qb / nb);
+        const int b = SINGLE_TOK ? qb : (qb - c * nb);
+        const float* hr = hbuf_entries + static_cast<int64_t>(ec + c) * n_ff + b * 128;
+        const float4 hv = *reinterpret_cast<const float4*>(hr + lane * 4);
+        quant_act128_in_reg_zero_stack(hv.x, hv.y, hv.z, hv.w, lane, &sm_hq[c][b]);
+      }
+      __syncthreads();
+
+      if (SINGLE_TOK || nc == 1) {
+        const int ent_cell = ent_dst[ec];
+#pragma unroll 1
+        for (int gi = 0; gi < GROUPS_PER_W; ++gi) {
+          const int og = o_base + gi * SLAB_ROWS;
+          const int sr_cur = max(0, min(SLAB_ROWS, n_embd - og));
+          if (sr_cur <= 0) break;
+          const int cur = gi & 1;
+          const int nxt = cur ^ 1;
+          int lead_nxt = 0;
+          const int og_nxt = og + SLAB_ROWS;
+          const int sr_nxt = (gi + 1 < GROUPS_PER_W) ? max(0, min(SLAB_ROWS, n_embd - og_nxt)) : 0;
+          if (sr_nxt > 0) {
+            lead_nxt = stage_slab_for(wbase, og_nxt, sr_nxt, nxt);
+            vx::gpu::cp_async_commit();
+            vx::gpu::cp_async_wait<1>();
+          } else {
+            vx::gpu::cp_async_wait<0>();
+          }
+          __syncwarp();
+
+          float acc_mine = 0.0f;
+#pragma unroll 1
+          for (int r = 0; r < SLAB_ROWS; ++r) {
+            if (r < sr_cur) {
+              float sc = 0.0f;
+              int32_t isum = 0;
+              if (bi < nb) {
+                const int boff = lead_cur + r * row_bytes + bi * BB;
+                const int bw = boff >> 2;
+                const bool odd = (boff & 2) != 0;
+                sc = fitq_smem_d(sm_w[warp][cur], bw, odd);
+                uint32_t q[4];
+                decode_4steps_smem_g8<FTYPE>(sm_w[warp][cur], bw, odd, lane, sub, q);
+                const int4 hq4_0 = *(reinterpret_cast<const int4*>(sm_hq[0][bi].qs) + sub);
+                isum = dp4a_u8s8(q[0], hq4_0.x, 0);
+                isum = dp4a_u8s8(q[1], hq4_0.y, isum);
+                isum = dp4a_u8s8(q[2], hq4_0.z, isum);
+                isum = dp4a_u8s8(q[3], hq4_0.w, isum);
+              }
+              isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+              isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
+              isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
+              float v = 0.0f;
+              if (bi < nb && sub == 0) {
+                v = __fmaf_rn(-Tr::kCentre, sm_hq[0][bi].sum_a, static_cast<float>(isum)) * (sc * sm_hq[0][bi].scale);
+              }
+              v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+              v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+              if (bi == r && sub == 0) acc_mine = v;
+            }
+          }
+          if constexpr (!NB4) {
+            if (nb == 5) {
+              float sc = 0.0f;
+              int32_t isum = 0;
+              if (bi < sr_cur) {
+                const int boff = lead_cur + bi * row_bytes + 4 * BB;
+                const int bw = boff >> 2;
+                const bool odd = (boff & 2) != 0;
+                sc = fitq_smem_d(sm_w[warp][cur], bw, odd);
+                uint32_t q[4];
+                decode_4steps_smem_g8<FTYPE>(sm_w[warp][cur], bw, odd, lane, sub, q);
+                const int4 hq4_4 = *(reinterpret_cast<const int4*>(sm_hq[0][4].qs) + sub);
+                isum = dp4a_u8s8(q[0], hq4_4.x, 0);
+                isum = dp4a_u8s8(q[1], hq4_4.y, isum);
+                isum = dp4a_u8s8(q[2], hq4_4.z, isum);
+                isum = dp4a_u8s8(q[3], hq4_4.w, isum);
+              }
+              isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+              isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
+              isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
+              if (bi < sr_cur && sub == 0) {
+                acc_mine += __fmaf_rn(-Tr::kCentre, sm_hq[0][4].sum_a, static_cast<float>(isum)) * (sc * sm_hq[0][4].scale);
+              }
+            }
+          }
+          if (bi < sr_cur && sub == 0) {
+            if constexpr (DIRECT_YBUF) {
+              const int tok = ent_tok[ec];
+              const float w = direct_wts[ent_cell];
+              atomicAdd(direct_ybuf + static_cast<int64_t>(tok) * n_embd + (og + bi), w * acc_mine);
+            } else {
+              dbuf[static_cast<int64_t>(ent_cell) * n_embd + (og + bi)] = acc_mine;
+            }
+          }
+          __syncwarp();
+          lead_cur = lead_nxt;
+        }
+      } else if constexpr (!SINGLE_TOK) {
+#pragma unroll 1
+        for (int gi = 0; gi < GROUPS_PER_W; ++gi) {
+          const int og = o_base + gi * SLAB_ROWS;
+          const int sr_cur = max(0, min(SLAB_ROWS, n_embd - og));
+          if (sr_cur <= 0) break;
+          const int cur = gi & 1;
+          const int nxt = cur ^ 1;
+          int lead_nxt = 0;
+          const int og_nxt = og + SLAB_ROWS;
+          const int sr_nxt = (gi + 1 < GROUPS_PER_W) ? max(0, min(SLAB_ROWS, n_embd - og_nxt)) : 0;
+          if (sr_nxt > 0) {
+            lead_nxt = stage_slab_for(wbase, og_nxt, sr_nxt, nxt);
+            vx::gpu::cp_async_commit();
+            vx::gpu::cp_async_wait<1>();
+          } else {
+            vx::gpu::cp_async_wait<0>();
+          }
+          __syncwarp();
+
+          float acc_mine[GRP_NC_MAX];
+#pragma unroll
+          for (int c = 0; c < GRP_NC_MAX; ++c) acc_mine[c] = 0.0f;
+
+#pragma unroll 1
+          for (int r = 0; r < SLAB_ROWS; ++r) {
+            if (r < sr_cur) {
+              float sc = 0.0f;
+              int32_t idot[GRP_NC_MAX];
+#pragma unroll
+              for (int c = 0; c < GRP_NC_MAX; ++c) idot[c] = 0;
+              if (bi < nb) {
+                const int boff = lead_cur + r * row_bytes + bi * BB;
+                const int bw = boff >> 2;
+                const bool odd = (boff & 2) != 0;
+                sc = fitq_smem_d(sm_w[warp][cur], bw, odd);
+                uint32_t q[4];
+                decode_4steps_smem_g8<FTYPE>(sm_w[warp][cur], bw, odd, lane, sub, q);
+#pragma unroll
+                for (int c = 0; c < GRP_NC_MAX; ++c) {
+                  if (c < nc) {
+                    const int4 hv = *(reinterpret_cast<const int4*>(sm_hq[c][bi].qs) + sub);
+                    int32_t s0 = dp4a_u8s8(q[0], hv.x, 0);
+                    s0 = dp4a_u8s8(q[1], hv.y, s0);
+                    s0 = dp4a_u8s8(q[2], hv.z, s0);
+                    idot[c] = dp4a_u8s8(q[3], hv.w, s0);
+                  }
+                }
+              }
+#pragma unroll
+              for (int c = 0; c < GRP_NC_MAX; ++c) {
+                if (c < nc) {
+                  int32_t isum = idot[c];
+                  isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+                  isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
+                  isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
+                  float v = 0.0f;
+                  if (bi < nb && sub == 0) {
+                    v = __fmaf_rn(-Tr::kCentre, sm_hq[c][bi].sum_a, static_cast<float>(isum)) * (sc * sm_hq[c][bi].scale);
+                  }
+                  v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+                  v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+                  if (bi == r && sub == 0) acc_mine[c] = v;
+                }
+              }
+            }
+          }
+          if constexpr (!NB4) {
+            if (nb == 5) {
+              float sc = 0.0f;
+              int32_t idot[GRP_NC_MAX];
+#pragma unroll
+              for (int c = 0; c < GRP_NC_MAX; ++c) idot[c] = 0;
+              if (bi < sr_cur) {
+                const int boff = lead_cur + bi * row_bytes + 4 * BB;
+                const int bw = boff >> 2;
+                const bool odd = (boff & 2) != 0;
+                sc = fitq_smem_d(sm_w[warp][cur], bw, odd);
+                uint32_t q[4];
+                decode_4steps_smem_g8<FTYPE>(sm_w[warp][cur], bw, odd, lane, sub, q);
+#pragma unroll
+                for (int c = 0; c < GRP_NC_MAX; ++c) {
+                  if (c < nc) {
+                    const int4 hq4 = *(reinterpret_cast<const int4*>(sm_hq[c][4].qs) + sub);
+                    int32_t s0 = dp4a_u8s8(q[0], hq4.x, 0);
+                    s0 = dp4a_u8s8(q[1], hq4.y, s0);
+                    s0 = dp4a_u8s8(q[2], hq4.z, s0);
+                    idot[c] = dp4a_u8s8(q[3], hq4.w, s0);
+                  }
+                }
+              }
+#pragma unroll
+              for (int c = 0; c < GRP_NC_MAX; ++c) {
+                if (c < nc) {
+                  int32_t isum = idot[c];
+                  isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 1);
+                  isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 2);
+                  isum += __shfl_xor_sync(0xFFFFFFFFu, isum, 4);
+                  if (bi < sr_cur && sub == 0) {
+                    acc_mine[c] +=
+                        __fmaf_rn(-Tr::kCentre, sm_hq[c][4].sum_a, static_cast<float>(isum)) * (sc * sm_hq[c][4].scale);
+                  }
+                }
+              }
+            }
+          }
+          if (bi < sr_cur && sub == 0) {
+#pragma unroll
+            for (int c = 0; c < GRP_NC_MAX; ++c) {
+              if (c < nc) {
+                const int dst_e = ent_dst[ec + c];
+                if constexpr (DIRECT_YBUF) {
+                  const int tok = ent_tok[ec + c];
+                  const float w = direct_wts[dst_e];
+                  atomicAdd(direct_ybuf + static_cast<int64_t>(tok) * n_embd + (og + bi), w * acc_mine[c]);
+                } else {
+                  dbuf[static_cast<int64_t>(dst_e) * n_embd + (og + bi)] = acc_mine[c];
+                }
+              }
+            }
+          }
+          __syncwarp();
+          lead_cur = lead_nxt;
+        }
+      }
+      if (more_ec || more_g) __syncthreads();
+    }
+  }
+  vx::arch::hopper::pdl_launch_dependents();
+#else
+  (void)grp_ptr; (void)grp_start; (void)n_groups_ptr; (void)ent_dst;
+  (void)hbuf_entries; (void)down_off; (void)d_row; (void)n_ff; (void)n_embd; (void)dbuf;
+  (void)ent_tok; (void)direct_wts; (void)direct_ybuf;
+#endif
+}
+
+template <int FTYPE>
+inline void launch_fitq_hopper_gu_swiglu(int max_groups, int rows, cudaStream_t s,
+                                         const unsigned long long* grp_ptr, const int* grp_start,
+                                         const int* n_groups_ptr, const int* ent_tok,
+                                         const FitqAct128* xq, int64_t up_off, int64_t gu_row,
+                                         int n_ff, int n_embd, float* hbuf_entries) {
+  const bool use_pdl = vx::arch::hopper::hopper_pdl_enabled();
+  const int gy = std::max(1, std::min(max_groups, 128));
+  if (rows <= 1) {
+    const dim3 g(static_cast<unsigned>((n_ff + 3) / 4), static_cast<unsigned>(gy));
+    VX_CK(vx::arch::hopper::launch_kernel_pdl(
+        fitq_hc3_gu_swiglu_hopper_sm90_kernel<FTYPE, true, 1, 1>, g, dim3(128), 0, s, use_pdl,
+        grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries));
+  } else if (rows <= 8) {
+    const dim3 g(static_cast<unsigned>((n_ff + 7) / 8), static_cast<unsigned>(gy));
+    VX_CK(vx::arch::hopper::launch_kernel_pdl(
+        fitq_hc3_gu_swiglu_hopper_sm90_kernel<FTYPE, false, 4, 2>, g, dim3(128), 0, s, use_pdl,
+        grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries));
+  } else {
+    const dim3 g(static_cast<unsigned>((n_ff + 15) / 16), static_cast<unsigned>(gy));
+    VX_CK(vx::arch::hopper::launch_kernel_pdl(
+        fitq_hc3_gu_swiglu_hopper_sm90_kernel<FTYPE, false, 4, 4>, g, dim3(128), 0, s, use_pdl,
+        grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row, n_ff, n_embd, hbuf_entries));
+  }
+}
+
+template <int FTYPE>
+inline void launch_fitq_hopper_down_fused(int max_groups, cudaStream_t s,
+                                          const unsigned long long* grp_ptr, const int* grp_start,
+                                          const int* n_groups_ptr, const int* ent_dst,
+                                          const float* hbuf_entries, int64_t down_off, int64_t d_row,
+                                          int n_ff, int n_embd, float* dbuf, int rows,
+                                          const int* ent_tok, const float* direct_wts, float* direct_ybuf) {
+  const bool use_pdl = vx::arch::hopper::hopper_pdl_enabled();
+  const bool is_nb4 = (n_ff == 512);
+  const bool do_direct = (direct_ybuf != nullptr && ent_tok != nullptr && direct_wts != nullptr);
+  const int gy = std::max(1, std::min(max_groups, 128));
+  auto launch = [&](auto direct_tag) {
+    constexpr bool kDir = decltype(direct_tag)::value;
+    if (rows <= 1) {
+      if (is_nb4) {
+        const dim3 g(static_cast<unsigned>((n_embd + 15) / 16), static_cast<unsigned>(gy));
+        VX_CK(vx::arch::hopper::launch_kernel_pdl(
+            fitq_hc3_exp_down_hopper_sm90_kernel<FTYPE, true, 1, 2, true, 2, kDir>, g, dim3(128), 0, s, use_pdl,
+            grp_ptr, grp_start, n_groups_ptr, ent_dst, hbuf_entries, down_off, d_row, n_ff, n_embd, dbuf,
+            ent_tok, direct_wts, direct_ybuf));
+      } else {
+        const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(gy));
+        VX_CK(vx::arch::hopper::launch_kernel_pdl(
+            fitq_hc3_exp_down_hopper_sm90_kernel<FTYPE, true, 1, 2, false, 4, kDir>, g, dim3(128), 0, s, use_pdl,
+            grp_ptr, grp_start, n_groups_ptr, ent_dst, hbuf_entries, down_off, d_row, n_ff, n_embd, dbuf,
+            ent_tok, direct_wts, direct_ybuf));
+      }
+    } else if (rows <= 8) {
+      const dim3 g(static_cast<unsigned>((n_embd + 31) / 32), static_cast<unsigned>(gy));
+      if (is_nb4) {
+        VX_CK(vx::arch::hopper::launch_kernel_pdl(
+            fitq_hc3_exp_down_hopper_sm90_kernel<FTYPE, false, 4, 2, true, 4, kDir>, g, dim3(128), 0, s, use_pdl,
+            grp_ptr, grp_start, n_groups_ptr, ent_dst, hbuf_entries, down_off, d_row, n_ff, n_embd, dbuf,
+            ent_tok, direct_wts, direct_ybuf));
+      } else {
+        VX_CK(vx::arch::hopper::launch_kernel_pdl(
+            fitq_hc3_exp_down_hopper_sm90_kernel<FTYPE, false, 4, 2, false, 4, kDir>, g, dim3(128), 0, s, use_pdl,
+            grp_ptr, grp_start, n_groups_ptr, ent_dst, hbuf_entries, down_off, d_row, n_ff, n_embd, dbuf,
+            ent_tok, direct_wts, direct_ybuf));
+      }
+    } else {
+      const dim3 g(static_cast<unsigned>((n_embd + 63) / 64), static_cast<unsigned>(gy));
+      if (is_nb4) {
+        VX_CK(vx::arch::hopper::launch_kernel_pdl(
+            fitq_hc3_exp_down_hopper_sm90_kernel<FTYPE, false, 4, 4, true, 4, kDir>, g, dim3(128), 0, s, use_pdl,
+            grp_ptr, grp_start, n_groups_ptr, ent_dst, hbuf_entries, down_off, d_row, n_ff, n_embd, dbuf,
+            ent_tok, direct_wts, direct_ybuf));
+      } else {
+        VX_CK(vx::arch::hopper::launch_kernel_pdl(
+            fitq_hc3_exp_down_hopper_sm90_kernel<FTYPE, false, 4, 4, false, 4, kDir>, g, dim3(128), 0, s, use_pdl,
+            grp_ptr, grp_start, n_groups_ptr, ent_dst, hbuf_entries, down_off, d_row, n_ff, n_embd, dbuf,
+            ent_tok, direct_wts, direct_ybuf));
+      }
+    }
+  };
+  if (do_direct) launch(std::true_type{});
+  else launch(std::false_type{});
+}
+#endif  // defined(CX_ARCH_PACK_HOPPER)
+
 template <int FTYPE>
 inline bool launch_fitq_ampere_gu_swiglu(int max_groups, int rows, cudaStream_t s,
                                          const unsigned long long* grp_ptr, const int* grp_start,
@@ -2101,6 +2847,14 @@ inline bool launch_fitq_ampere_gu_swiglu(int max_groups, int rows, cudaStream_t 
                                          int max_entries = 0, FitqAct128* hq_scratch = nullptr,
                                          int sms = 0, bool allow_fused_gu_swiglu = true, int ep_world = 1,
                                          int cc = 0) {
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (fitq_hopper_w3_decode_v2_enabled(cc) && (n_ff % 128) == 0 && n_ff <= 640 && rows > 0 && rows <= 64) {
+    launch_fitq_hopper_gu_swiglu<FTYPE>(
+        max_groups, rows, s, grp_ptr, grp_start, n_groups_ptr, ent_tok, xq, up_off, gu_row,
+        n_ff, n_embd, hbuf_entries);
+    return false;
+  }
+#endif
   const auto sp = vx::kern::hc3::plan_skinny_moe_fitq(
       sms > 0 ? sms : 80, rows, std::max(1, max_entries > 0 ? max_entries : max_groups), n_embd, n_ff, ep_world,
       true, true, allow_fused_gu_swiglu, !allow_fused_gu_swiglu, fitq_fused_gu_swiglu_env_on(cc));
@@ -2179,6 +2933,15 @@ inline void launch_fitq_ampere_down_fused(int max_groups, cudaStream_t s,
                                           bool hq_ready = false, int sms = 0,
                                           const int* ent_tok = nullptr, const float* direct_wts = nullptr,
                                           float* direct_ybuf = nullptr, int ep_world = 1) {
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (!hq_ready && hbuf_entries != nullptr && fitq_hopper_w3_decode_v2_enabled() &&
+      (n_ff % 128) == 0 && n_ff <= 640 && rows > 0 && rows <= 64) {
+    launch_fitq_hopper_down_fused<FTYPE>(
+        max_groups, s, grp_ptr, grp_start, n_groups_ptr, ent_dst, hbuf_entries, down_off, d_row,
+        n_ff, n_embd, dbuf, rows, ent_tok, direct_wts, direct_ybuf);
+    return;
+  }
+#endif
 #if defined(CX_ARCH_PACK_AMPERE)
   if (hq_scratch && max_entries > 0 && fitq_down_v2_enabled()) {
     if (!hq_ready) {

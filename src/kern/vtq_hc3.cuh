@@ -818,6 +818,7 @@ vtq_hc3_gulop_fused_hq_kernel(const unsigned long long* __restrict__ grp_ptr, co
               }
             }
           }
+#endif
         }
 
         bool do_quant = true;
@@ -1057,7 +1058,6 @@ vtq_hc3_exp_down_nb4_qp_kernel(const unsigned long long* __restrict__ grp_ptr, c
               }
             }
           }
-#endif
 #endif
         }
       }

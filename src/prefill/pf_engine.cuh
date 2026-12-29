@@ -948,6 +948,8 @@ struct Prefiller::Impl {
                                         I.L[l].blob, false)
                                   : pf_host::stream_layer(held, std::span<const uint64_t>(hp.data() + first, n_e), base,
                                                           I.L[l].blob, false);
+      if (plan.bytes > 0 && (I.L[l].fitq_sp_gu || I.L[l].fitq_sp_dn))
+        fail("prefill: layer {} holds VTQ quadpair experts but some of its experts are not in VRAM", l);
       layer_bytes[l] = plan.bytes;
       layer_copies[l] = plan.copies;
       std::copy(plan.offsets.begin(), plan.offsets.end(), soff.begin() + static_cast<std::ptrdiff_t>(first));
@@ -996,6 +998,8 @@ struct Prefiller::Impl {
                                   : pf_host::stream_layer(held, std::span<const uint64_t>(hp.data() + first, n_e), base,
                                                           I.L[l].blob, true);
       if (static_cast<uint64_t>(plan.bytes) > sbuf_bytes) fail("prefill: held stream exceeds its allocated capacity");
+      if (plan.bytes > 0 && (I.L[l].fitq_sp_gu || I.L[l].fitq_sp_dn))
+        fail("prefill: layer {} holds VTQ quadpair experts but some of its experts are not in VRAM", l);
       layer_bytes[l] = plan.bytes;
       layer_copies[l] = plan.copies;
       std::copy(plan.offsets.begin(), plan.offsets.end(), soff.begin() + static_cast<std::ptrdiff_t>(first));
@@ -1457,7 +1461,7 @@ struct Prefiller::Impl {
   bool w_native_dense_ok(const W& w, bool is_hc_up = false) const {
     if (!w.d || w.nrows <= 0 || w.ncols <= 0 || (w.ncols & 31) != 0) return false;
     const auto addr = reinterpret_cast<uintptr_t>(w.d);
-    if (w.hc_q8s) {
+    if (w.hc_q8s || w.dense_q8s) {
       if ((addr & 15u) != 0 || (w.row_bytes & 15) != 0) return false;
       if (!is_hc_up)
         return ((w.ncols & 255) == 0) && (w.row_bytes >= static_cast<int64_t>(w.ncols >> 8) * 272);
@@ -1474,7 +1478,7 @@ struct Prefiller::Impl {
   }
   bool w_cublas_dense_ok(const W& w) const {
     if (!w.d || w.nrows <= 0 || w.ncols <= 0 || (w.ncols & 31) != 0) return false;
-    return w.hc_q8s || pf_tpep_cublas_fmt_supported(w.type);
+    return w.hc_q8s || w.dense_q8s || pf_tpep_cublas_fmt_supported(w.type);
   }
   bool w_native_or_f32_ok(const W& w) const {
     return w_native_dense_ok(w) || (w.type == T_F32 && !pf_f32_tc_active());
@@ -1521,8 +1525,8 @@ struct Prefiller::Impl {
     a.ldy = ldy;
     a.epi = has_lora ? EPI_NONE : epi;
     const dim3 grid(static_cast<unsigned>((w.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((n + kPfTok - 1) / kPfTok));
-    if (w.hc_q8s) {
-      pf_launch_hc_q8s(a, w.nrows > w.ncols, grid, cs);
+    if (w.hc_q8s || w.dense_q8s) {
+      pf_launch_hc_q8s(a, w.hc_q8s && w.nrows > w.ncols, grid, cs);
     } else {
       pf_launch(w.type, a, grid, cs);
     }
@@ -3217,6 +3221,8 @@ struct Prefiller::Impl {
       const bool vtq_dn_prerot = fitq_t64_ok && I.cfg.card.cc_major == 7 && I.cfg.card.cc_minor == 0 &&
                                  dn_is_vtq && ((D.ff % 128) == 0) &&
                                  ((w.down_row & 1) == 0) && (((2 * w.slab_gu) & 1) == 0);
+      if ((w.fitq_sp_gu && !vtq_gu_prerot) || (w.fitq_sp_dn && !vtq_dn_prerot))
+        fail("prefill: layer {} holds VTQ quadpair experts but the T64 VTQ path is unavailable (run with --disable fitq_sp)", l);
 #if defined(CX_ARCH_PACK_BLACKWELL)
       const bool bw_vtq_moe =
           !use_hilo && !pf_repro_or_exact() && !dev_shared &&
@@ -3357,6 +3363,7 @@ struct Prefiller::Impl {
         a.tiles = tiles, a.n_tiles = n_tiles, a.order = order;
         a.pos_x = 1, a.pos_o = 1;  // the gathered row in, one h row per position out
         a.fitq_prerot = (fitq_gu_prerot || vtq_gu_prerot) ? 1 : 0;
+        a.fitq_sp = w.fitq_sp_gu ? 1 : 0;
         a.exact_f32 = pf_f32_tc_active() ? 0 : 1;
         if (w.t_gu == T_F32 && a.exact_f32) {
           a.raw_x = PA.raw_x, a.raw_ldx = PA.raw_ldx;
@@ -3410,6 +3417,7 @@ struct Prefiller::Impl {
         dn.tiles = tiles, dn.n_tiles = n_tiles, dn.order = order;
         dn.pos_x = 1, dn.o_div = k_keep;  // the position's h in, added into the cell's token row
         dn.fitq_prerot = (fitq_dn_prerot || vtq_dn_prerot) ? 1 : 0;
+        dn.fitq_sp = w.fitq_sp_dn ? 1 : 0;
         dn.exact_f32 = pf_f32_tc_active() ? 0 : 1;
         dn.mode = PF_OUT_FX;
         dn.yfx = yfx;
@@ -3726,7 +3734,7 @@ struct Prefiller::Impl {
       a.ldy = ldy;
       a.epi = epi;
       const dim3 grid(static_cast<unsigned>((w.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((n + kPfTok - 1) / kPfTok));
-      if (w.hc_q8s) { pf_launch_hc_q8s(a, w.nrows > w.ncols, grid, cs); return; }
+      if (w.hc_q8s || w.dense_q8s) { pf_launch_hc_q8s(a, w.hc_q8s && w.nrows > w.ncols, grid, cs); return; }
       pf_launch(w.type, a, grid, cs);
     };
     const int mtp_win_tok = mp.window_blocks > 0 ? (mp.window_blocks * D.ix_ratio) : 0;
@@ -4354,7 +4362,7 @@ struct Prefiller::Impl {
     auto add = [&](const std::string& n, const W& w, bool ex = false) {
       if (!w.d) return;
       for (const auto& m : mats)
-        if (m.w.type == w.type && m.w.hc_q8s == w.hc_q8s && m.w.ncols == w.ncols && (w.type != T_F32 || m.w.nrows == w.nrows)) return;
+        if (m.w.type == w.type && m.w.hc_q8s == w.hc_q8s && m.w.dense_q8s == w.dense_q8s && m.w.ncols == w.ncols && (w.type != T_F32 || m.w.nrows == w.nrows)) return;
       mats.push_back({n, w, ex});
     };
     for (size_t l = 0; l < I.L.size(); ++l) {
@@ -4448,16 +4456,17 @@ struct Prefiller::Impl {
       // activations: normal with 1 in 200 outliers x8
       std::vector<float> x(static_cast<size_t>(NT) * K);
       for (auto& v : x) v = nd(rng) * (ud(rng) == 0 ? 8.f : 1.f);
+      const bool is_q8s_any = w0.hc_q8s || w0.dense_q8s;
       const bool is_q8s_up = w0.hc_q8s && (w0.nrows > w0.ncols);
       // reference: dequantized rows (src/quant) in double
       std::vector<uint8_t> raw(static_cast<size_t>(M) * w.row_bytes);
       VX_CK(cudaMemcpy(raw.data(), w.d, raw.size(), cudaMemcpyDeviceToHost));
       std::vector<float> wf(static_cast<size_t>(M) * K);
       std::vector<uint8_t> q8_unpack;
-      if (w.hc_q8s) q8_unpack.resize(static_cast<size_t>(K / 32) * 34);
+      if (is_q8s_any) q8_unpack.resize(static_cast<size_t>(K / 32) * 34);
       for (int o = 0; o < M; ++o) {
         float* dst = wf.data() + static_cast<size_t>(o) * K;
-        if (w.hc_q8s) {
+        if (is_q8s_any) {
           const uint8_t* srow = raw.data() + static_cast<size_t>(o) * w.row_bytes;
           if (is_q8s_up) {
             const int nb = K / 32;
@@ -4502,7 +4511,7 @@ struct Prefiller::Impl {
         a.y = dy;
         a.ldy = M;
         const dim3 grid(static_cast<unsigned>((M + kPfRows - 1) / kPfRows), static_cast<unsigned>((nt + kPfTok - 1) / kPfTok));
-        if (w.hc_q8s) pf_launch_hc_q8s(a, is_q8s_up, grid, cs);
+        if (is_q8s_any) pf_launch_hc_q8s(a, is_q8s_up, grid, cs);
         else pf_launch(w.type, a, grid, cs);
         VX_CK(cudaStreamSynchronize(cs));
         out.resize(static_cast<size_t>(nt) * M);
@@ -4533,8 +4542,8 @@ struct Prefiller::Impl {
         std::printf("%s pf-gemm%s %-8s %5d cols, %3d rows of %s, %d tokens: max |err| / sum|w x| hi+lo %.2e, hi only %.2e, invariance %zu bit diffs\n",
                     ok ? "ok  " : "FAIL", tag, std::string(ggml_type_name(w.type)).c_str(), K, M, tm.name.c_str(), NT, eh, es, bits);
       };
-      if (w.hc_q8s) {
-        check_arm(-1, 0, "-q8s");
+      if (is_q8s_any) {
+        check_arm(-1, 0, w.hc_q8s ? "-q8s" : "-dq8s");
       } else if (w.type == T_F32) {
         const char* env_tc = std::getenv("VX_PF_F32_TC");
         const bool tc_env_on = env_tc && *env_tc && std::atoi(env_tc) != 0;
@@ -4572,7 +4581,7 @@ struct Prefiller::Impl {
           a.ldy = w0.nrows;
           const dim3 grid(static_cast<unsigned>((w0.nrows + kPfRows - 1) / kPfRows), static_cast<unsigned>((nt + kPfTok - 1) / kPfTok));
           auto launch_t = [&]() {
-            if (w0.hc_q8s) pf_launch_hc_q8s(a, is_q8s_up, grid, cs);
+            if (is_q8s_any) pf_launch_hc_q8s(a, is_q8s_up, grid, cs);
             else pf_launch(w0.type, a, grid, cs);
           };
           launch_t();
@@ -5495,6 +5504,10 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       const double link_s_per_pass = non_vram_bytes / (eff_link_gbs * 1e9);
       if (!e.tp_dense_active && e.cfg.ep_world <= 1 && e.cfg.max_context >= 524288 && reserve_budget_b < 2.4e9) {
         cfg.sel_rows = std::min(cfg.sel_rows, 64);
+      } else if (e.cfg.card.cc_major == 9 && e.cfg.card.cc_minor == 0 && reserve_budget_b >= 0.8e9) {
+        const char* env_hsel = std::getenv("VX_HOPPER_SEL_ROWS");
+        const int hop_sel = (env_hsel && *env_hsel) ? std::atoi(env_hsel) : 1024;
+        if (hop_sel > cfg.sel_rows) cfg.sel_rows = std::min(hop_sel, std::min(e.cfg.max_context, 2048));
       }
       const bool d2_tap = e.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled();
       auto ws_fn_idx = [&](int c, int s, bool idx_tc_on) {
@@ -5725,9 +5738,14 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       }
     }
     const char* env_sel = std::getenv("VX_PF_TPEP_SEL_ROWS");
+    const char* env_hsel = std::getenv("VX_HOPPER_SEL_ROWS");
+    const bool is_h100 = (e.cfg.card.cc_major == 9 && e.cfg.card.cc_minor == 0);
+    const int hop_sel = (env_hsel && *env_hsel) ? std::atoi(env_hsel) : 1024;
     const int ideal_sel = (env_sel && std::atoi(env_sel) > 0)
                               ? std::atoi(env_sel)
-                              : ((e.cfg.card.cc_major == 7 && e.cfg.card.cc_minor == 0) ? 240 : 256);
+                              : ((e.cfg.card.cc_major == 7 && e.cfg.card.cc_minor == 0)
+                                     ? 240
+                                     : ((is_h100 && free_b >= (1ULL << 30) && hop_sel > 256) ? hop_sel : 256));
     cfg.sel_rows = std::min(free_b >= (340ULL << 20) ? ideal_sel : 128, cfg.sub);
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
   }

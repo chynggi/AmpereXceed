@@ -257,9 +257,9 @@ QUANTIZER_META: Dict[str, Dict[str, str]] = {
         "role": "FITQ 2.0 (Container v2) 15-code trellis quantizer, verifier & reference evaluator",
     },
     "VTQ": {
-        "name": "VTQ",
-        "url": "https://github.com/wjsghk7664/VTQ",
-        "role": "Calibration-free VTQ 1.0 GGUF v3 vector/lattice quantizer",
+        "name": "XQ (VTQ)",
+        "url": "https://github.com/wjsghk7664/XQ",
+        "role": "XQ v4.0 multi-architecture trellis/microscaling quantizer & VTQ 1.0 GGUF v3 codec",
     },
     "fitq-Volta": {
         "name": "fitq-Volta",
@@ -595,7 +595,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "- **Full {all_total}-Checkpoint 4-Language Catalog (Local)**: {local_links}\n"
             "- **Upstream Catalog & Quantizers**: [**CUDAXceed `docs/MODELS.md`**]({upstream_doc_url}) · "
             "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
-            "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
+            "[**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) · "
             "`vx pull --list`"
@@ -604,7 +604,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "- **Full 4-Language Model Catalog (`CUDAXceed`)**: {upstream_links}\n"
             "- **Companion Quantizers & Full MoE Sibling**: "
             "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
-            "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
+            "[**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**{sibling}**]({sibling_url})"
         ),
@@ -710,7 +710,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "- **전체 {all_total}종 4개국어 카탈로그 (로컬)**: {local_links}\n"
             "- **업스트림 카탈로그 및 양자화 도구**: [**CUDAXceed `docs/MODELS.ko.md`**]({upstream_doc_url}) · "
             "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
-            "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
+            "[**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) · "
             "`vx pull --list`"
@@ -719,7 +719,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "- **전체 4개국어 모델 카탈로그 (`CUDAXceed`)**: {upstream_links}\n"
             "- **동반 양자화 도구 및 통합 MoE 형제 저장소**: "
             "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
-            "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
+            "[**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**{sibling}**]({sibling_url})"
         ),
@@ -825,7 +825,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "- **完整 {all_total} 模型四语目录（本地）**：{local_links}\n"
             "- **上游目录与量化工具**：[**CUDAXceed `docs/MODELS.zh-CN.md`**]({upstream_doc_url}) · "
             "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
-            "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
+            "[**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) · "
             "`vx pull --list`"
@@ -834,7 +834,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "- **完整四语模型目录（`CUDAXceed`）**：{upstream_links}\n"
             "- **配套量化工具与完整 MoE 兄弟仓库**："
             "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
-            "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
+            "[**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**{sibling}**]({sibling_url})"
         ),
@@ -940,7 +940,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "- **全 {all_total} チェックポイント 4 言語カタログ（ローカル）**：{local_links}\n"
             "- **アップストリームカタログ・量子化ツール**：[**CUDAXceed `docs/MODELS.ja.md`**]({upstream_doc_url}) · "
             "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
-            "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
+            "[**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**fitq-engram-assembler**](https://github.com/wjsghk7664/fitq-engram-assembler) · "
             "`vx pull --list`"
@@ -949,7 +949,7 @@ I18N: Dict[str, Dict[str, str]] = {
             "- **4 言語完全モデルカタログ（`CUDAXceed`）**：{upstream_links}\n"
             "- **コンパニオン量子化ツール・フル MoE 兄弟リポジトリ**："
             "[**fitq (FITQ 2.0)**](https://github.com/Morrowmake/fitq) · "
-            "[**VTQ**](https://github.com/wjsghk7664/VTQ) · "
+            "[**XQ (VTQ)**](https://github.com/wjsghk7664/XQ) · "
             "[**fitq-Volta**](https://github.com/wjsghk7664/fitq-Volta) · "
             "[**{sibling}**]({sibling_url})"
         ),

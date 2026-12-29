@@ -97,7 +97,8 @@ bool expert_gate_up_accepts(int type) {
 
 void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab,
                            const float* x, const Dims& d, float* h, int cells, cudaStream_t s,
-                           const vx::kern::lane::CanonBuf* canon) {
+                           const vx::kern::lane::CanonBuf* canon, bool fitq_sp) {
+  if (fitq_sp) return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon, true);
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type))
     return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon);
   if (type >= 0 && (vx::ggml_is_vxq2(static_cast<uint32_t>(type)) || vx::ggml_is_atxq(static_cast<uint32_t>(type)))) {
@@ -126,7 +127,9 @@ void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64
 }
 
 void launch_expert_down(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab,
-                        int64_t down_row, const float* h, const Dims& d, float* out, int cells, cudaStream_t s) {
+                        int64_t down_row, const float* h, const Dims& d, float* out, int cells, cudaStream_t s,
+                        bool fitq_sp) {
+  if (fitq_sp) return dense::launch_expert_down2(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s, true);
   if (type >= 0 && (vx::ggml_is_vxq2(static_cast<uint32_t>(type)) || vx::ggml_is_atxq(static_cast<uint32_t>(type)))) {
     dense::launch_expert_down2(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s);
     VX_CK(cudaGetLastError());

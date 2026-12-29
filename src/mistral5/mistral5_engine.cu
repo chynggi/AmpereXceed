@@ -64,7 +64,64 @@
 #endif
 #if defined(CX_ARCH_PACK_HOPPER)
 #include "arch/hopper/hopper_kernels.h"
+#include "arch/hopper/hopper_m5_mxfp4_sm90.cuh"
 #endif
+
+namespace vx::mistral5::kern {
+// Hopper Cycle 6+ kernel extensions defined in src/mistral5/mistral5_kernels.cu (zero edits to unowned headers).
+bool m5_hopper_fuse_q8_enabled();
+bool m5_hopper_moe_r1_enabled();
+bool m5_hopper_moe_atomic_r1_enabled();
+bool m5_q8_dp4a_active_for_r(int R);
+void m5_hopper_prewarm_q8_smem(int dev, cudaStream_t s);
+void launch_m5_linear_preq8(CublasCtx* cb, uint32_t w_type, const void* W, const float* X, float* Y,
+                            int R, int M, int K, int ld_x, int ld_y, bool add_to_y, bool exact_mode,
+                            bool det_mode, void* q8_x_scratch, cudaStream_t s);
+void launch_m5_linear_split2_preq8(CublasCtx* cb, uint32_t w_type, const void* W, const float* X,
+                                   float* Y1, int ld_y1, float* Y2, int ld_y2,
+                                   int R, int split_m, int M, int K, int ld_x,
+                                   bool exact_mode, bool det_mode, void* q8_x_scratch, cudaStream_t s);
+bool launch_m5_lm_head_q8_0_argmax_preq8(const void* W, const float* X, int R, int V_local, int v0, int K,
+                                         bool exact_mode, void* q8_x_scratch,
+                                         float* blk_val_scratch, int32_t* blk_idx_scratch,
+                                         float* max_val_out, int32_t* argmax_out, cudaStream_t s,
+                                         const uint32_t* mask_words = nullptr, int mask_stride_words = 0,
+                                         float* blk_lse_scratch = nullptr, float* sum_exp_out = nullptr);
+void launch_m5_wide_res_read_rmsnorm_q8(const float* streams, float r0, float r1, float r2,
+                                        const float* norm_w, float eps, float* out, void* out_q8,
+                                        int R, int D, cudaStream_t s);
+void launch_m5_wide_res_write_read_rmsnorm_q8(float* streams,
+                                              float ret0, float ret1, float ret2,
+                                              float wr0, float wr1, float wr2,
+                                              const float* u1, const float* u2,
+                                              float r0, float r1, float r2, const float* norm_w,
+                                              float eps, float* out, void* out_q8, int R, int D, cudaStream_t s);
+void launch_m5_wide_res_write_dual_read_rmsnorm_q8(float* streams,
+                                                   float ret0, float ret1, float ret2,
+                                                   float wr0, float wr1, float wr2,
+                                                   const float* u1, const float* u2,
+                                                   float r0_a, float r1_a, float r2_a, const float* nw_a,
+                                                   float r0_b, float r1_b, float r2_b, const float* nw_b,
+                                                   float eps, float* out_a, float* out_b,
+                                                   void* out_q8_a, int R, int D, cudaStream_t s);
+void launch_m5_rmsnorm_q8(const float* x, const float* norm_w, float eps, float* out, void* out_q8,
+                          int R, int D, cudaStream_t s);
+void launch_m5_clamped_relu2_q8(float* x, void* out_q8, int64_t n, float clamp_c, cudaStream_t s);
+void launch_m5_gdp_chain_fused_q8(const float* qkv_conv, const float* z_in,
+                                  const float* a_in, const float* b_in,
+                                  const float* ssm_a, const float* dt_bias, const float* ssm_norm,
+                                  float rms_eps, float decay_min, int H_l,
+                                  float* S_live_pool, float* ver_replay_pool,
+                                  const int32_t* chain_slots, const int32_t* chain_offs,
+                                  const int32_t* chain_lens, int n_chains, int max_chain_len,
+                                  int n_gdp_layers, int gdp_l, bool write_live,
+                                  float* u_out, void* u_q8_out, cudaStream_t s, int R_total);
+bool launch_m5_hopper_moe_mxfp4_r1(int ng_max, int K_lat, int exp_ff, float clamp_c, bool atomic_out,
+                                   const uint64_t* ptr_up, const uint64_t* ptr_down,
+                                   const int* starts, const int* cell_row, const float* cell_w,
+                                   const void* z_q8, void* exp_hq, float* down_dst,
+                                   const int* d_counts, cudaStream_t s);
+}  // namespace vx::mistral5::kern
 
 namespace vx::mistral5 {
 namespace {
@@ -249,6 +306,7 @@ std::vector<float> dequant_tensor_f32_host(const gguf::ModelFiles& mf, const ggu
 
 struct DevMatrix {
   void* ptr = nullptr;
+  void* f16_ptr = nullptr;  // optional non-owning pre-dequantized FP16 shadow inside RankCtx::d_dense_f16_pool
   uint32_t type = 0;
   int rows = 0;
   int cols = 0;
@@ -954,6 +1012,7 @@ struct MtpWeights {
 struct RankCtx {
   int rank = 0;
   int dev = 0;
+  int cc_major = 0;
   bool dev_initialized = false;
   cudaStream_t stream = nullptr;
   cudaStream_t copy_stream = nullptr;
@@ -977,6 +1036,8 @@ struct RankCtx {
   int moe_timing_bucket = 0;  // 0 = AR (R==1), 1 = verify (2<=R<=8), 2 = prefill (R>8)
   double moe_timing_cpu_ms = 0.0;
   kern::CublasCtx cublas{};
+  void* d_dense_f16_pool = nullptr;
+  size_t dense_f16_pool_bytes = 0;
 
   // Per-rank shard ranges
   int h0 = 0, H_l = 0;
@@ -1535,16 +1596,25 @@ struct Mistral5Engine::Impl {
         const char* q8u = std::getenv("VX_M5_CPU_Q8_UP");
         mxfp4_cpu_q8_up = !(q8u && *q8u && std::atoi(q8u) == 0);
       }
+#if defined(CX_ARCH_PACK_BLACKWELL) || defined(CX_ARCH_PACK_HOPPER)
+      // Default-enable Pack #5J-A Neuron-Major exact ReLU^2 ZeroSkip on Blackwell & Hopper (overridable via VX_M5_NM_DOWN=0).
+      {
+        int dev0_cc_maj = 0;
+        (void)cudaDeviceGetAttribute(&dev0_cc_maj, cudaDevAttrComputeCapabilityMajor, cfg.devices[0]);
+        if (dev0_cc_maj >= 9) {
+          pack5j_nm_down = true;
+        }
+      }
 #if defined(CX_ARCH_PACK_BLACKWELL)
-      // Default-enable Pack #5J-A Neuron-Major exact ReLU^2 ZeroSkip on Blackwell (overridable via VX_M5_NM_DOWN=0).
-      pack5j_nm_down = true;
       if (const char* e = std::getenv("VX_M5_ASYM_T2Q2"); e && *e && std::atoi(e) != 0) {
         pack5j_asym_t2q2 = true;
         pack5j_nm_down = true;
       }
+#endif
       if (const char* e = std::getenv("VX_M5_NM_DOWN"); e && *e) {
         pack5j_nm_down = (std::atoi(e) != 0);
       }
+#if defined(CX_ARCH_PACK_BLACKWELL)
       if (const char* e = std::getenv("VX_M5_ASYM_UP_TIER"); e && *e) {
         std::string s(e);
         for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -1555,6 +1625,7 @@ struct Mistral5Engine::Impl {
       if (const char* e = std::getenv("VX_M5_ASYM_EDGE_LAYERS"); e && *e) {
         pack5j_asym_edge_layers = std::max(0, std::atoi(e));
       }
+#endif
 #endif
       if (const char* e = std::getenv("VX_M5_UP_RES_PCT"); e && *e) {
         pack5j_up_res_pct = std::clamp(std::atoi(e), 0, 100);
@@ -1952,6 +2023,7 @@ struct Mistral5Engine::Impl {
       std::string dname;
       if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) dname = prop.name;
       (void)cudaGetLastError();
+      ranks[static_cast<size_t>(r)].cc_major = dinfo.cc_major;
       rk_free_vram[static_cast<size_t>(r)] = static_cast<uint64_t>(free_b > 0 ? free_b : tot_b);
       const double spd = static_cast<double>(std::max(1, dinfo.sm_count)) *
                          (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : (dinfo.cc >= 75 ? 0.90 : 0.75))));
@@ -2217,15 +2289,16 @@ struct Mistral5Engine::Impl {
     if (ll8_want) {
       ll8_stride = (static_cast<size_t>(kLl8MaxRows) * static_cast<size_t>(D_lat + D) + 3ULL) & ~3ULL;
       const size_t ring_bytes = 4ULL * static_cast<size_t>(W) * ll8_stride * sizeof(uint2);
+      const size_t ring_total_bytes = ring_bytes + kern::kM5Ll8WrapBarBytes;
       if (p2p_all) {
         ll8_enabled = true;
         ll8_is_host = false;
         for (int r = 0; r < W; ++r) {
           RankCtx& Rk = ranks[static_cast<size_t>(r)];
           VX_CK(cudaSetDevice(Rk.dev));
-          VX_CK_ALLOC(cudaMalloc(&Rk.d_ll8_ring, ring_bytes));
+          VX_CK_ALLOC(cudaMalloc(&Rk.d_ll8_ring, ring_total_bytes));
           Rk.owns_ll8_ring = true;
-          VX_CK(cudaMemset(Rk.d_ll8_ring, 0, ring_bytes));
+          VX_CK(cudaMemset(Rk.d_ll8_ring, 0, ring_total_bytes));
           ll8_peers.ptr[r] = Rk.d_ll8_ring;
         }
       } else {
@@ -2236,8 +2309,8 @@ struct Mistral5Engine::Impl {
             all_map = false;
           }
         }
-        if (all_map && cudaHostAlloc(&h_ll8_ring, ring_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
-          std::memset(h_ll8_ring, 0, ring_bytes);
+        if (all_map && cudaHostAlloc(&h_ll8_ring, ring_total_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+          std::memset(h_ll8_ring, 0, ring_total_bytes);
           ll8_enabled = true;
           ll8_is_host = true;
           for (int r = 0; r < W; ++r) {
@@ -2422,6 +2495,109 @@ struct Mistral5Engine::Impl {
       if (rank_off || rank_res < rank_exp) any_offload = true;
       if (rank_mmap) any_mmap_offload = true;
     }
+    // Hopper sm_90a Pre-Dequantized FP16 Dense Weight Shadow Pool:
+    // Eliminates repeated Q8_0->FP16 dequantization (19.3% on C=16 TTFT, 4.5% on PF 16K) and upgrades
+    // R >= 8 dense Q8_0 projections from dp4a (17.9%) to CUDA-Graph-safe FP16 cuBLAS Tensor Core WGMMA,
+    // while keeping compact Q8_0 weights for R <= 7 (zero M=1 regression) and requiring >= 6 GiB free VRAM headroom!
+    {
+      static const bool env_hop_dense_f16 = []() {
+        if (const char* e = std::getenv("VX_M5_HOPPER_DENSE_F16"); e && *e) return std::atoi(e) != 0;
+        return true;
+      }();
+      if (env_hop_dense_f16 && !cfg.exact_mode && !det_mode()) {
+        for (int r = 0; r < W; ++r) {
+          auto& Rk = ranks[static_cast<size_t>(r)];
+          if (Rk.cc_major != 9 || !Rk.cublas.usable) continue;
+          std::vector<DevMatrix*> q8_mats;
+          q8_mats.reserve(512);
+          int max_k_mat = D;
+          auto consider = [&](DevMatrix& dm) {
+            if (dm.fitq1_kind == 0 && dm.ptr != nullptr &&
+                dm.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+                dm.rows > 0 && dm.cols > 0 && (dm.cols & 31) == 0) {
+              q8_mats.push_back(&dm);
+              if (dm.cols > max_k_mat) max_k_mat = dm.cols;
+            }
+          };
+          for (auto& lw : Rk.layers) {
+            if (lw.is_gdp) {
+              consider(lw.gdp.qkv_w);
+              consider(lw.gdp.attn_q);
+              consider(lw.gdp.attn_k);
+              consider(lw.gdp.attn_v);
+              consider(lw.gdp.attn_gate);
+              consider(lw.gdp.ssm_out);
+              consider(lw.gdp.ab_w);
+              consider(lw.gdp.ssm_alpha);
+              consider(lw.gdp.ssm_beta);
+            } else {
+              consider(lw.mqa.attn_q);
+              consider(lw.mqa.attn_k);
+              consider(lw.mqa.attn_v);
+              consider(lw.mqa.attn_output);
+              consider(lw.mqa.idx_q_b);
+              consider(lw.mqa.idx_k);
+              consider(lw.mqa.idx_proj);
+            }
+            if (lw.ffn_kind == model::FfnKind::DenseReLU2) {
+              consider(lw.dense.ffn_up);
+              consider(lw.dense.ffn_down);
+            } else if (lw.ffn_kind == model::FfnKind::MoE) {
+              consider(lw.moe.gate_inp);
+              consider(lw.moe.routed_down);
+              consider(lw.moe.routed_up);
+              consider(lw.moe.sh_up);
+              consider(lw.moe.sh_down);
+            }
+          }
+          if (Rk.mtp.loaded) {
+            consider(Rk.mtp.proj);
+            consider(Rk.mtp.mqa.attn_q);
+            consider(Rk.mtp.mqa.attn_k);
+            consider(Rk.mtp.mqa.attn_v);
+            consider(Rk.mtp.mqa.attn_output);
+            consider(Rk.mtp.mqa.idx_q_b);
+            consider(Rk.mtp.mqa.idx_k);
+            consider(Rk.mtp.mqa.idx_proj);
+            consider(Rk.mtp.moe.gate_inp);
+            consider(Rk.mtp.moe.routed_down);
+            consider(Rk.mtp.moe.routed_up);
+            consider(Rk.mtp.moe.sh_up);
+            consider(Rk.mtp.moe.sh_down);
+          }
+          if (q8_mats.empty()) continue;
+          auto align256_m = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+          size_t total_f16_bytes = 0;
+          for (DevMatrix* dm : q8_mats) {
+            total_f16_bytes = align256_m(total_f16_bytes + static_cast<size_t>(dm->rows) * static_cast<size_t>(dm->cols) * sizeof(__half));
+          }
+          if (cudaSetDevice(Rk.dev) != cudaSuccess) continue;
+          size_t free_b = 0, tot_b = 0;
+          if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < total_f16_bytes + (6ULL << 30)) {
+            (void)cudaGetLastError();
+            continue;
+          }
+          const size_t graph_r = static_cast<size_t>(std::max(64, cfg.max_requests));
+          kern::cublas_alloc_graph_x(Rk.cublas, graph_r * static_cast<size_t>(max_k_mat));
+          if (cudaMalloc(&Rk.d_dense_f16_pool, total_f16_bytes) != cudaSuccess || Rk.d_dense_f16_pool == nullptr) {
+            (void)cudaGetLastError();
+            Rk.d_dense_f16_pool = nullptr;
+            Rk.dense_f16_pool_bytes = 0;
+            continue;
+          }
+          Rk.dense_f16_pool_bytes = total_f16_bytes;
+          size_t off = 0;
+          auto* pool_base = static_cast<uint8_t*>(Rk.d_dense_f16_pool);
+          for (DevMatrix* dm : q8_mats) {
+            __half* dst = reinterpret_cast<__half*>(pool_base + off);
+            kern::launch_m5_deq_q8_0_to_f16(dm->ptr, dst, dm->rows, dm->cols, Rk.stream);
+            dm->f16_ptr = dst;
+            off = align256_m(off + static_cast<size_t>(dm->rows) * static_cast<size_t>(dm->cols) * sizeof(__half));
+          }
+          (void)cudaStreamSynchronize(Rk.stream);
+        }
+      }
+    }
     // Evict duplicate OS page-cache pages after pinned host slabs are populated (prevents 192-256 GB host RAM
     // double-residency OOM on offloaded 422B FITQ models!). When 100% VRAM-resident with ample free host RAM,
     // preserve warm OS page cache so subsequent loads finish in seconds instead of re-reading 150 GB from disk.
@@ -2477,7 +2653,7 @@ struct Mistral5Engine::Impl {
         }
       }
     }
-    // Clean-Room A9: Blackwell 96 MiB L2 Persistence pinning hot GDP recurrent state `d_gdp_S`
+    // Clean-Room A9: L2 Persistence pinning hot GDP recurrent state `d_gdp_S` (A100 40 MiB / H100 50 MiB / H200 60 MiB / Blackwell 96 MiB)
     // so MoE weight streaming never evicts recurrent states out of L2 (opt-out: VX_M5_L2_PERSIST=0).
     {
       const char* l2e = std::getenv("VX_M5_L2_PERSIST");
@@ -2489,7 +2665,7 @@ struct Mistral5Engine::Impl {
           VX_CK(cudaSetDevice(Rk.dev));
           cudaDeviceProp prop{};
           if (cudaGetDeviceProperties(&prop, Rk.dev) == cudaSuccess &&
-              prop.l2CacheSize >= 64 * 1024 * 1024 && prop.persistingL2CacheMaxSize > 0) {
+              prop.l2CacheSize >= 40 * 1024 * 1024 && prop.persistingL2CacheMaxSize > 0) {
             const size_t gdp_b = static_cast<size_t>(cfg.max_requests) * static_cast<size_t>(n_gdp) *
                                  static_cast<size_t>(Rk.H_l) * 64ULL * 128ULL * sizeof(float);
             const size_t persist_cap = std::min<size_t>(static_cast<size_t>(prop.persistingL2CacheMaxSize),
@@ -3069,6 +3245,8 @@ struct Mistral5Engine::Impl {
     free_dev(reinterpret_cast<void*&>(Rk.d_mtp_x));
     free_dev(reinterpret_cast<void*&>(Rk.d_mtp_res));
     free_dev(reinterpret_cast<void*&>(Rk.d_ar_buf));
+    free_dev(Rk.d_dense_f16_pool);
+    Rk.dense_f16_pool_bytes = 0;
     free_dev(reinterpret_cast<void*&>(Rk.d_ar_peer_f16));
     for (int p = 0; p < 2; ++p) {
       free_dev(reinterpret_cast<void*&>(Rk.d_ar_f16[p]));
@@ -3752,7 +3930,8 @@ struct Mistral5Engine::Impl {
 
   void run_linear_mat(RankCtx& Rk, const DevMatrix& mat, const float* x, float* y,
                       int R, int M, int K, int ld_x, int ld_y, bool add_to_y, bool det,
-                      bool reuse_fitq1_input = false, bool allow_q8_act = true) {
+                      bool reuse_fitq1_input = false, bool allow_q8_act = true,
+                      bool x_q8_ready = false) {
     if (mat.fitq1_kind == 1) {
       if (!reuse_fitq1_input) prepare_fitq1_input(Rk, mat, x, R, false);
       const bool use_a16 = fitq1_mat_uses_a16(mat);
@@ -3769,6 +3948,14 @@ struct Mistral5Engine::Impl {
           mat.fitq1_out_signs, mat.fitq1_rot_out,
           Rk.fitq1_act.x_i8, Rk.fitq1_act.x_scale, Rk.fitq1_act.x_sum, Rk.fitq1_act.x_rot_f32,
           R, M, K, ld_y, add_to_y, use_a16, det, y, Rk.fitq1_act.y_tmp, Rk.stream);
+    } else if (mat.fitq1_kind == 0 && mat.f16_ptr != nullptr && !cfg.exact_mode && !det && R >= 8) {
+      kern::launch_m5_linear(&Rk.cublas, static_cast<uint32_t>(GgmlType::F16), mat.f16_ptr, x, y,
+                             R, M, K, ld_x, ld_y, add_to_y, false, false, nullptr, Rk.stream);
+    } else if (x_q8_ready && allow_q8_act && !cfg.exact_mode && !det && kern::m5_q8_dp4a_active_for_r(R) &&
+               mat.type == static_cast<uint32_t>(GgmlType::Q8_0) && Rk.d_q8_x != nullptr) {
+      kern::launch_m5_linear_preq8(&Rk.cublas, mat.type, mat.ptr, x, y,
+                                   R, M, K, ld_x, ld_y, add_to_y, cfg.exact_mode, det,
+                                   Rk.d_q8_x, Rk.stream);
     } else {
       kern::launch_m5_linear(&Rk.cublas, mat.type, mat.ptr, x, y,
                              R, M, K, ld_x, ld_y, add_to_y, cfg.exact_mode, det,
@@ -4848,6 +5035,7 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaMalloc(&Rk.d_temp_se, static_cast<size_t>(kLl8MaxRows) * sizeof(double)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_temp_pval, static_cast<size_t>(kLl8MaxRows) * sizeof(float)));
     VX_CK_ALLOC(cudaMalloc(&Rk.d_trace7, 7 * sizeof(float)));
+    kern::m5_hopper_prewarm_q8_smem(Rk.dev, Rk.stream);
 
     cudaDeviceProp map_prop{};
     Rk.can_map_host =
@@ -4904,11 +5092,15 @@ struct Mistral5Engine::Impl {
     size_t vram_free = 0, vram_total = 0;
     VX_CK(cudaMemGetInfo(&vram_free, &vram_total));
     uint64_t margin_b = static_cast<uint64_t>(std::max(0.25, cfg.vram_margin_gb) * 1e9);
-#if defined(CX_ARCH_PACK_BLACKWELL)
+#if defined(CX_ARCH_PACK_BLACKWELL) || defined(CX_ARCH_PACK_HOPPER)
     if (!cfg.vram_margin_explicit) {
-      // Pack #5G: Reserve >= 640 MiB headroom on Blackwell so MXFP8 (Q8_0/VTQ dense/GDP/shared TC)
-      // and FP4 L2/fused-ReLU2 MoE scratch allocations NEVER silently OOM and fall back to slow paths!
-      margin_b = std::max<uint64_t>(margin_b, 640ULL << 20);
+      int cc_maj = 0;
+      (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, Rk.dev);
+      if (cc_maj >= 9) {
+        // Pack #5G / Hopper sm_90a: Reserve >= 640 MiB headroom on Hopper & Blackwell so cuBLAS Hopper WGMMA
+        // (w_f16/x_f16) and Blackwell MXFP8/FP4 scratch allocations NEVER silently OOM and fall back to slow IMMA!
+        margin_b = std::max<uint64_t>(margin_b, 640ULL << 20);
+      }
     }
 #endif
 #ifdef _WIN32
@@ -5884,7 +6076,7 @@ struct Mistral5Engine::Impl {
         if (h_up_q2)  { cudaFreeHost(h_up_q2);  h_up_q2  = nullptr; }
       }
     } p5j_sc;
-#if defined(CX_ARCH_PACK_BLACKWELL)
+#if defined(CX_ARCH_PACK_BLACKWELL) || defined(CX_ARCH_PACK_HOPPER)
     if (pack5j_nm_down && max_dn_b > 0) {
       const int ss_s = std::max(exp_ff, 32768);
       for (int nb : {32, 16, 8, 4, 1}) {
@@ -5896,7 +6088,7 @@ struct Mistral5Engine::Impl {
           p5j_sc.dn_batch = nb;
           p5j_sc.dn_slot_b = max_dn_b;
           p5j_sc.dn_ss_stride = ss_s;
-          // Optional pinned host staging for 54 GB/s PCIe 5.0 load-time DMA (falls back safely if unavailable).
+          // Optional pinned host staging for full PCIe load-time DMA (falls back safely if unavailable).
           if (cudaHostAlloc(&p5j_sc.h_dn_src, tot_b, cudaHostAllocPortable) != cudaSuccess ||
               cudaHostAlloc(&p5j_sc.h_dn_dst, tot_b, cudaHostAllocPortable) != cudaSuccess ||
               cudaHostAlloc(&p5j_sc.h_dn_ss, ss_b, cudaHostAllocPortable) != cudaSuccess) {
@@ -5913,6 +6105,8 @@ struct Mistral5Engine::Impl {
         free_dev(reinterpret_cast<void*&>(p5j_sc.d_dn_ss));
       }
     }
+#endif
+#if defined(CX_ARCH_PACK_BLACKWELL)
     if (pack5j_asym_t2q2 && (D_lat % 128) == 0) {
       for (int cr : {32768, 16384, 8192, 4096, 2048}) {
         const size_t n_el = static_cast<size_t>(cr) * static_cast<size_t>(D_lat);
@@ -6248,7 +6442,7 @@ struct Mistral5Engine::Impl {
           for (int le = h_beg; le < m.E_l; ++le) {
             if (m.exp_ff_loc(le, exp_ff) > 0) dn_les.push_back(le);
           }
-#if defined(CX_ARCH_PACK_BLACKWELL)
+#if defined(CX_ARCH_PACK_BLACKWELL) || defined(CX_ARCH_PACK_HOPPER)
           const bool gpu_dn_ok = (p5j_sc.dn_batch > 0 && p5j_sc.d_dn_src && p5j_sc.d_dn_dst && p5j_sc.d_dn_ss);
           const bool pin_dn_ok = (gpu_dn_ok && p5j_sc.h_dn_src && p5j_sc.h_dn_dst && p5j_sc.h_dn_ss);
           if (gpu_dn_ok) {
@@ -6285,7 +6479,14 @@ struct Mistral5Engine::Impl {
                   VX_CK(cudaMemcpyAsync(d_s, src_e, e_db, cudaMemcpyHostToDevice, Rk.stream));
                 }
                 VX_CK(cudaMemsetAsync(d_ss, 0, static_cast<size_t>(ffe) * sizeof(float), Rk.stream));
-                vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(d_s, D_lat, ffe, d_d, d_ss, Rk.stream);
+#if defined(CX_ARCH_PACK_BLACKWELL)
+                if (Rk.cc_major >= 10) {
+                  vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(d_s, D_lat, ffe, d_d, d_ss, Rk.stream);
+                } else
+#endif
+                {
+                  kern::launch_m5_mxfp4_transpose_nm(d_s, D_lat, ffe, d_d, d_ss, Rk.stream);
+                }
                 if (pin_dn_ok) {
                   uint8_t* h_d = p5j_sc.h_dn_dst + k * p5j_sc.dn_slot_b;
                   float* h_ss  = p5j_sc.h_dn_ss  + k * static_cast<size_t>(p5j_sc.dn_ss_stride);
@@ -6515,7 +6716,7 @@ struct Mistral5Engine::Impl {
     const int eff_pack_mode = (ll8_f16_policy == M5P2pPolicy::ForceOff) ? 0 : (p2p_nvlink ? 4 : 3);
     return plan_m5_fused_collective(tp_topo, op, R, D, D_lat, ll8_enabled, ll8_is_host,
                                     eff_pack_mode, det_mode(), /*has_hier=*/false, ll16_fused_env,
-                                    /*force_ll8=*/false, /*allow_tail_ll16=*/p2p_nvlink);
+                                    /*force_ll8=*/false, /*allow_tail_ll16=*/p2p_nvlink, ll8_stride);
   }
 
   void begin_ll8_pass() {
@@ -6524,7 +6725,7 @@ struct Mistral5Engine::Impl {
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       VX_CK(cudaSetDevice(Rk.dev));
-      kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+      kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
     }
   }
 
@@ -6660,7 +6861,7 @@ struct Mistral5Engine::Impl {
     const M5CollectivePlan plan = plan_fused_ar(M5CollectiveOp::WideResSingleNorm, R);
     if (!plan.is_fused()) return false;
     if (sync_id >= 256) {
-      kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+      kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
       sync_id = 0;
     }
     const int sid = sync_id++;
@@ -6684,7 +6885,7 @@ struct Mistral5Engine::Impl {
         next_is_moe ? M5CollectiveOp::WideResDualNorm : M5CollectiveOp::WideResSingleNorm, R);
     if (!plan.is_fused()) return false;
     if (sync_id >= 256) {
-      kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+      kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
       sync_id = 0;
     }
     const int sid = sync_id++;
@@ -6981,7 +7182,10 @@ struct Mistral5Engine::Impl {
            a.fitq1_sign_in == b.fitq1_sign_in;
   }
 
-  void run_gdp_projs(RankCtx& Rk, const GdpLayerWeights& g, int R, int conv_C, bool det) {
+  void run_gdp_projs(RankCtx& Rk, const GdpLayerWeights& g, int R, int conv_C, bool det,
+                     bool x_q8_ready = false) {
+    const bool r_q8_ok = kern::m5_q8_dp4a_active_for_r(R);
+    bool q8_mix_ready = x_q8_ready && !det && !cfg.exact_mode && r_q8_ok && (Rk.d_q8_x != nullptr);
     if (g.qkv_gate_fused) {
       if (g.qkv_w.fitq1_kind == 1) {
         prepare_fitq1_input(Rk, g.qkv_w, Rk.d_x_mix, R, false);
@@ -7018,44 +7222,88 @@ struct Mistral5Engine::Impl {
         }
 #endif
         if (!bw_qkvg_done) {
-          kern::launch_m5_linear_split2(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix,
-                                        Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
-                                        R, conv_C, Rk.H_l * 768, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+          if (g.qkv_w.f16_ptr != nullptr && !cfg.exact_mode && !det && R >= 8) {
+            kern::launch_m5_linear_split2(&Rk.cublas, static_cast<uint32_t>(GgmlType::F16), g.qkv_w.f16_ptr, Rk.d_x_mix,
+                                          Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
+                                          R, conv_C, Rk.H_l * 768, D, D, false, false, nullptr, Rk.stream);
+          } else if (q8_mix_ready && g.qkv_w.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+            kern::launch_m5_linear_split2_preq8(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix,
+                                                Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
+                                                R, conv_C, Rk.H_l * 768, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+          } else {
+            kern::launch_m5_linear_split2(&Rk.cublas, g.qkv_w.type, g.qkv_w.ptr, Rk.d_x_mix,
+                                          Rk.d_qkv, conv_C, Rk.d_z_gate, Rk.H_l * 64,
+                                          R, conv_C, Rk.H_l * 768, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+            if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
+                g.qkv_w.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+              q8_mix_ready = true;
+            }
+          }
         }
       }
     } else {
       const DevMatrix* last_in = nullptr;
+      auto run_mix_q8 = [&](const DevMatrix& mat, float* y, int M, int ldy, bool reuse_f1) {
+        run_linear_mat(Rk, mat, Rk.d_x_mix, y, R, M, D, D, ldy, false, det, reuse_f1, true, q8_mix_ready);
+        if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
+            mat.fitq1_kind == 0 && mat.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+            !(mat.f16_ptr != nullptr && R >= 8)) {
+          q8_mix_ready = true;
+        }
+      };
       if (g.qkv_fused) {
-        run_linear_mat(Rk, g.qkv_w, Rk.d_x_mix, Rk.d_qkv, R, conv_C, D, D, conv_C, false, det);
+        run_mix_q8(g.qkv_w, Rk.d_qkv, conv_C, conv_C, false);
       } else {
-        run_linear_mat(Rk, g.attn_q, Rk.d_x_mix, Rk.d_qkv, R, Rk.H_l * 128, D, D, conv_C, false, det, false);
+        run_mix_q8(g.attn_q, Rk.d_qkv, Rk.H_l * 128, conv_C, false);
         if (g.attn_q.fitq1_kind != 0) last_in = &g.attn_q;
         const bool rk = last_in && same_fitq1_input(*last_in, g.attn_k);
-        run_linear_mat(Rk, g.attn_k, Rk.d_x_mix, Rk.d_qkv + Rk.H_l * 128, R, Rk.H_l * 384, D, D, conv_C, false, det, rk);
+        run_mix_q8(g.attn_k, Rk.d_qkv + Rk.H_l * 128, Rk.H_l * 384, conv_C, rk);
         if (g.attn_k.fitq1_kind != 0) last_in = &g.attn_k;
         const bool rv = last_in && same_fitq1_input(*last_in, g.attn_v);
-        run_linear_mat(Rk, g.attn_v, Rk.d_x_mix, Rk.d_qkv + Rk.H_l * 512, R, Rk.H_l * 192, D, D, conv_C, false, det, rv);
+        run_mix_q8(g.attn_v, Rk.d_qkv + Rk.H_l * 512, Rk.H_l * 192, conv_C, rv);
         if (g.attn_v.fitq1_kind != 0) last_in = &g.attn_v;
       }
       const bool rg = last_in && same_fitq1_input(*last_in, g.attn_gate);
-      run_linear_mat(Rk, g.attn_gate, Rk.d_x_mix, Rk.d_z_gate, R, Rk.H_l * 64, D, D, Rk.H_l * 64, false, det, rg);
+      run_mix_q8(g.attn_gate, Rk.d_z_gate, Rk.H_l * 64, Rk.H_l * 64, rg);
     }
     if (g.ab_fused) {
-      kern::launch_m5_linear_split2(&Rk.cublas, g.ab_w.type, g.ab_w.ptr, Rk.d_x_mix,
-                                    Rk.d_a_buf, Rk.H_l, Rk.d_b_buf, Rk.H_l * 3,
-                                    R, Rk.H_l, Rk.H_l * 4, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      if (g.ab_w.f16_ptr != nullptr && !cfg.exact_mode && !det && R >= 8) {
+        kern::launch_m5_linear_split2(&Rk.cublas, static_cast<uint32_t>(GgmlType::F16), g.ab_w.f16_ptr, Rk.d_x_mix,
+                                      Rk.d_a_buf, Rk.H_l, Rk.d_b_buf, Rk.H_l * 3,
+                                      R, Rk.H_l, Rk.H_l * 4, D, D, false, false, nullptr, Rk.stream);
+      } else if (q8_mix_ready && g.ab_w.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+        kern::launch_m5_linear_split2_preq8(&Rk.cublas, g.ab_w.type, g.ab_w.ptr, Rk.d_x_mix,
+                                            Rk.d_a_buf, Rk.H_l, Rk.d_b_buf, Rk.H_l * 3,
+                                            R, Rk.H_l, Rk.H_l * 4, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      } else {
+        kern::launch_m5_linear_split2(&Rk.cublas, g.ab_w.type, g.ab_w.ptr, Rk.d_x_mix,
+                                      Rk.d_a_buf, Rk.H_l, Rk.d_b_buf, Rk.H_l * 3,
+                                      R, Rk.H_l, Rk.H_l * 4, D, D, cfg.exact_mode, det, Rk.d_q8_x, Rk.stream);
+      }
     } else {
-      run_linear_mat(Rk, g.ssm_alpha, Rk.d_x_mix, Rk.d_a_buf, R, Rk.H_l, D, D, Rk.H_l, false, det);
-      run_linear_mat(Rk, g.ssm_beta, Rk.d_x_mix, Rk.d_b_buf, R, Rk.H_l * 3, D, D, Rk.H_l * 3, false, det);
+      run_linear_mat(Rk, g.ssm_alpha, Rk.d_x_mix, Rk.d_a_buf, R, Rk.H_l, D, D, Rk.H_l, false, det, false, true, q8_mix_ready);
+      if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
+          g.ssm_alpha.fitq1_kind == 0 && g.ssm_alpha.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+          !(g.ssm_alpha.f16_ptr != nullptr && R >= 8)) {
+        q8_mix_ready = true;
+      }
+      run_linear_mat(Rk, g.ssm_beta, Rk.d_x_mix, Rk.d_b_buf, R, Rk.H_l * 3, D, D, Rk.H_l * 3, false, det, false, true, q8_mix_ready);
     }
   }
 
   void run_clamped_mlp(RankCtx& Rk, const DevMatrix& up, const DevMatrix& down,
-                       const float* x_in, float* y_out, int R, int inter, bool det) {
-    run_linear_mat(Rk, up, x_in, Rk.d_ff_h, R, inter, D, D, inter, false, det);
+                       const float* x_in, float* y_out, int R, int inter, bool det,
+                       bool x_q8_ready = false) {
+    run_linear_mat(Rk, up, x_in, Rk.d_ff_h, R, inter, D, D, inter, false, det, false, true, x_q8_ready);
     if (down.fitq1_kind != 0) {
       prepare_fitq1_input(Rk, down, Rk.d_ff_h, R, /*apply_relu2=*/true);
       run_linear_mat(Rk, down, Rk.d_ff_h, y_out, R, D, inter, inter, D, false, det, /*reuse_fitq1_input=*/true);
+    } else if (!det && !cfg.exact_mode && kern::m5_q8_dp4a_active_for_r(R) && Rk.d_q8_x != nullptr &&
+               down.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+               !(down.f16_ptr != nullptr && R >= 8) &&
+               kern::m5_hopper_fuse_q8_enabled() && ((static_cast<int64_t>(R) * inter) & 31) == 0) {
+      kern::launch_m5_clamped_relu2_q8(Rk.d_ff_h, Rk.d_q8_x, static_cast<int64_t>(R) * inter, clamp_c, Rk.stream);
+      run_linear_mat(Rk, down, Rk.d_ff_h, y_out, R, D, inter, inter, D, false, det, false, true, /*x_q8_ready=*/true);
     } else {
       kern::launch_m5_clamped_relu2_inplace(Rk.d_ff_h, static_cast<int64_t>(R) * inter, clamp_c, Rk.stream);
       run_linear_mat(Rk, down, Rk.d_ff_h, y_out, R, D, inter, inter, D, false, det);
@@ -7354,6 +7602,28 @@ struct Mistral5Engine::Impl {
     const bool up_fitq = quant::fitq::is_fitq(static_cast<int>(m.ftype_up));
     const bool dn_fitq = quant::fitq::is_fitq(static_cast<int>(m.ftype_down));
 
+    // Hopper Cycle 6 R=1 Fused MXFP4 MoE Decode Fast Path:
+    // 8-lane Up+ReLU^2+Q8 directly into d_exp_hq + Streaming Down (with optional fused atomicAdd into ar_sub)!
+    if (!use_det && !cfg.exact_mode && rb == 1 && !m.is_ragged &&
+        m.ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) &&
+        m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) &&
+        Rk.d_z_xq != nullptr && Rk.d_exp_hq != nullptr && kern::m5_hopper_moe_r1_enabled()) {
+      kern::launch_m5_moe_q8_quant_act(Rk.d_z_in, Rk.d_z_xq, 1, D_lat, false, 0.0f, Rk.stream);
+      const bool hop_atomic = kern::m5_hopper_moe_atomic_r1_enabled();
+      float* hop_dst = hop_atomic ? ar_sub : Rk.d_exp_cell_out;
+      if (kern::launch_m5_hopper_moe_mxfp4_r1(
+              ng_max, D_lat, layer_eff, clamp_c, hop_atomic,
+              Rk.d_exp_ptrs_up, Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+              Rk.d_z_xq, Rk.d_exp_hq, hop_dst, Rk.d_exp_counts, Rk.stream)) {
+        if (!hop_atomic) {
+          kern::launch_m5_moe_reduce_cells(Rk.d_exp_cell_out, Rk.d_exp_cell_row, cells_max, 1, D_lat,
+                                           ar_sub, Rk.stream, Rk.d_exp_counts);
+        }
+        if (prof_on && r == 0) prof_end(prof.moe_exp);
+        return;
+      }
+    }
+
     if (up_fitq) {
       const void* z_act = nullptr;
       if (cfg.exact_mode) {
@@ -7371,11 +7641,18 @@ struct Mistral5Engine::Impl {
 #if defined(CX_ARCH_PACK_HOPPER)
       if (!use_det && kern::m5_moe_tc_enabled() &&
           m.ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && rb >= 32 && Rk.d_z_xq != nullptr) {
-        hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+        hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up_2wg(
             ng_max, D_lat, layer_eff,
             Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
             m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_z_in, Rk.d_z_xq, Rk.d_exp_h, layer_eff,
             Rk.stream, Rk.d_exp_counts, rb, cells_max);
+        if (!hop_up_done) {
+          hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+              ng_max, D_lat, layer_eff,
+              Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+              m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_z_in, Rk.d_z_xq, Rk.d_exp_h, layer_eff,
+              Rk.stream, Rk.d_exp_counts, rb, cells_max);
+        }
       }
 #endif
       if (!hop_up_done) {
@@ -7410,11 +7687,18 @@ struct Mistral5Engine::Impl {
 #if defined(CX_ARCH_PACK_HOPPER)
       if (!use_det && kern::m5_moe_tc_enabled() &&
           m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && rb >= 32 && Rk.d_exp_hq != nullptr) {
-        hop_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
+        hop_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down_2wg(
             ng_max, layer_eff, D_lat, atomic_out,
             Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
             m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, Rk.d_exp_hq, layer_eff, down_dst,
             Rk.stream, Rk.d_exp_counts, rb, cells_max, /*fuse_relu2=*/true, clamp_c);
+        if (!hop_dn_done) {
+          hop_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
+              ng_max, layer_eff, D_lat, atomic_out,
+              Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+              m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, Rk.d_exp_hq, layer_eff, down_dst,
+              Rk.stream, Rk.d_exp_counts, rb, cells_max, /*fuse_relu2=*/true, clamp_c);
+        }
       }
 #endif
       if (!hop_dn_done) {
@@ -7439,7 +7723,8 @@ struct Mistral5Engine::Impl {
     if (prof_on && r == 0) prof_end(prof.moe_exp);
   }
 
-  void enqueue_resident_moe_rank(int r, int R, int layer_idx, bool is_mtp, bool use_ll8, int& sync_id) {
+  void enqueue_resident_moe_rank(int r, int R, int layer_idx, bool is_mtp, bool use_ll8, int& sync_id,
+                                 bool ffn_q8_ready = false) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     const MoeLayerWeights& m = is_mtp ? Rk.mtp.moe : Rk.layers[static_cast<size_t>(layer_idx)].moe;
     const bool det_reduce = cfg.exact_mode || cfg.reproducible;
@@ -7447,7 +7732,7 @@ struct Mistral5Engine::Impl {
     // 1. Shared Expert (writes directly to d_ar_buf + R * D_lat)
     if (prof_on && r == 0) prof_begin();
     run_clamped_mlp(Rk, m.sh_up, m.sh_down, Rk.d_x_ffn, Rk.d_ar_buf + static_cast<size_t>(R) * D_lat,
-                    R, Rk.SF_l, det_reduce);
+                    R, Rk.SF_l, det_reduce, ffn_q8_ready);
     if (prof_on && r == 0) prof_end(prof.moe_shared);
 
     // 2. Routed Experts: slice cleanly whenever R * K_top exceeds scratch capacity (zero host-sync on chunk=2048!)
@@ -7473,7 +7758,7 @@ struct Mistral5Engine::Impl {
       bool norm_fused = false;
       if (W > 1) {
         if (sync_id >= 256) {
-          kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+          kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
           sync_id = 0;
         }
         const int sid = sync_id++;
@@ -7489,10 +7774,20 @@ struct Mistral5Engine::Impl {
                                         Rk.d_ar_buf, static_cast<int64_t>(R) * (D_lat + D), Rk.stream, ll8_use_f16, ll8_use_fp8);
         }
       }
+      bool routed_q8_ready = false;
       if (!norm_fused) {
-        kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+        if (!det_reduce && !cfg.exact_mode && kern::m5_q8_dp4a_active_for_r(R) && Rk.d_q8_x != nullptr &&
+            (D_lat & 31) == 0 && D_lat <= 8192 &&
+            m.routed_up.fitq1_kind == 0 && m.routed_up.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+            kern::m5_hopper_fuse_q8_enabled()) {
+          kern::launch_m5_rmsnorm_q8(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, Rk.d_q8_x, R, D_lat, Rk.stream);
+          routed_q8_ready = true;
+        } else {
+          kern::launch_m5_rmsnorm(Rk.d_ar_buf, m.routed_norm, rms_eps, Rk.d_z_norm, R, D_lat, Rk.stream);
+        }
       }
-      run_linear_mat(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D, D_lat, D_lat, D, false, det_reduce);
+      run_linear_mat(Rk, m.routed_up, Rk.d_z_norm, Rk.d_u_routed, R, D, D_lat, D_lat, D, false, det_reduce,
+                     false, true, routed_q8_ready);
     }
   }
 
@@ -8186,11 +8481,18 @@ struct Mistral5Engine::Impl {
 #if defined(CX_ARCH_PACK_HOPPER)
         if (!det_reduce && kern::m5_moe_tc_enabled() &&
             eff_ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && R >= 32 && Rk.d_z_xq != nullptr) {
-          hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+          hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up_2wg(
               sub_ng, D_lat, layer_eff,
               Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
               m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_z_in, Rk.d_z_xq, Rk.d_exp_h, layer_eff,
               Rk.stream, nullptr, R, sub_cells);
+          if (!hop_up_done) {
+            hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+                sub_ng, D_lat, layer_eff,
+                Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+                m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_z_in, Rk.d_z_xq, Rk.d_exp_h, layer_eff,
+                Rk.stream, nullptr, R, sub_cells);
+          }
         }
 #endif
         if (!hop_up_done) {
@@ -8241,11 +8543,18 @@ struct Mistral5Engine::Impl {
 #if defined(CX_ARCH_PACK_HOPPER)
         if (!fused_dn_done && !det_reduce && kern::m5_moe_tc_enabled() &&
             m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && R >= 32 && Rk.d_exp_hq != nullptr) {
-          fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
+          fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down_2wg(
               sub_ng, layer_eff, D_lat, atomic_out,
               Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
               m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, Rk.d_exp_hq, layer_eff, down_dst,
               Rk.stream, nullptr, R, sub_cells, /*fuse_relu2=*/true, clamp_c);
+          if (!fused_dn_done) {
+            fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
+                sub_ng, layer_eff, D_lat, atomic_out,
+                Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, Rk.d_exp_hq, layer_eff, down_dst,
+                Rk.stream, nullptr, R, sub_cells, /*fuse_relu2=*/true, clamp_c);
+          }
         }
 #endif
         if (!fused_dn_done) {
@@ -9245,14 +9554,21 @@ struct Mistral5Engine::Impl {
               next_sb = enqueue_par_gguf_chunk(r, next_o0, std::min(gr.eff_cap, gr.n_off - next_o0), gr.buf_idx ^ 1);
             }
             VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.copy_done[gr.buf_idx], 0));
+            if (m.h_dn_is_nm && !gr.cur_sb.nm_src.empty()) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
-            if (m.h_dn_is_nm) {
-              for (size_t k = 0; k < gr.cur_sb.nm_src.size(); ++k) {
-                vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
-                    gr.cur_sb.nm_src[k], gr.cur_sb.nm_ff[k], D_lat, gr.cur_sb.nm_dst[k], nullptr, Rk.stream);
+              if (Rk.cc_major >= 10) {
+                for (size_t k = 0; k < gr.cur_sb.nm_src.size(); ++k) {
+                  vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
+                      gr.cur_sb.nm_src[k], gr.cur_sb.nm_ff[k], D_lat, gr.cur_sb.nm_dst[k], nullptr, Rk.stream);
+                }
+              } else
+#endif
+              {
+                kern::launch_m5_mxfp4_transpose_nm_batch(
+                    gr.cur_sb.nm_src.data(), gr.cur_sb.nm_dst.data(), gr.cur_sb.nm_ff.data(),
+                    D_lat, static_cast<int>(gr.cur_sb.nm_src.size()), Rk.stream);
               }
             }
-#endif
             exec_exp_batch(Rk, m, gr.cur_sb.up, gr.cur_sb.dn, gr.cur_sb.starts, gr.cur_sb.row, gr.cur_sb.w,
                            static_cast<int>(gr.cur_sb.up.size()), static_cast<int>(gr.cur_sb.row.size()),
                            m.is_ragged ? &gr.cur_sb.eff : nullptr, gr.off_ftype_up, gr.cur_sb.dn_is_nm);
@@ -10488,14 +10804,21 @@ struct Mistral5Engine::Impl {
             next_sb = enqueue_gguf_chunk(next_o0, std::min(eff_cap, n_off - next_o0), buf_idx ^ 1);
           }
           VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.copy_done[buf_idx], 0));
+          if (m.h_dn_is_nm && !cur_sb.nm_src.empty()) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
-          if (m.h_dn_is_nm) {
-            for (size_t k = 0; k < cur_sb.nm_src.size(); ++k) {
-              vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
-                  cur_sb.nm_src[k], cur_sb.nm_ff[k], D_lat, cur_sb.nm_dst[k], nullptr, Rk.stream);
+            if (Rk.cc_major >= 10) {
+              for (size_t k = 0; k < cur_sb.nm_src.size(); ++k) {
+                vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
+                    cur_sb.nm_src[k], cur_sb.nm_ff[k], D_lat, cur_sb.nm_dst[k], nullptr, Rk.stream);
+              }
+            } else
+#endif
+            {
+              kern::launch_m5_mxfp4_transpose_nm_batch(
+                  cur_sb.nm_src.data(), cur_sb.nm_dst.data(), cur_sb.nm_ff.data(),
+                  D_lat, static_cast<int>(cur_sb.nm_src.size()), Rk.stream);
             }
           }
-#endif
           exec_exp_batch(Rk, m, cur_sb.up, cur_sb.dn, cur_sb.starts, cur_sb.row, cur_sb.w,
                          static_cast<int>(cur_sb.up.size()), static_cast<int>(cur_sb.row.size()),
                          m.is_ragged ? &cur_sb.eff : nullptr, off_ftype_up, cur_sb.dn_is_nm);
@@ -10614,11 +10937,18 @@ struct Mistral5Engine::Impl {
 #if defined(CX_ARCH_PACK_HOPPER)
         if (kern::m5_moe_tc_enabled() &&
             eff_ftype_up == static_cast<uint32_t>(GgmlType::MXFP4) && S >= 32 && Rk.d_super_z_xq != nullptr) {
-          hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+          hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up_2wg(
               sub_ng, D_lat, lay_ff,
               Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
               m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_super_z_in, Rk.d_super_z_xq, Rk.d_exp_h, lay_ff,
               Rk.stream, nullptr, S, sub_cells);
+          if (!hop_up_done) {
+            hop_up_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_up(
+                sub_ng, D_lat, lay_ff,
+                Rk.d_exp_ptrs_up, Rk.d_exp_starts, Rk.d_exp_cell_row,
+                m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_super_z_in, Rk.d_super_z_xq, Rk.d_exp_h, lay_ff,
+                Rk.stream, nullptr, S, sub_cells);
+          }
         }
 #endif
         if (!hop_up_done) {
@@ -10644,11 +10974,18 @@ struct Mistral5Engine::Impl {
 #if defined(CX_ARCH_PACK_HOPPER)
         if (!fused_dn_done && kern::m5_moe_tc_enabled() &&
             m.ftype_down == static_cast<uint32_t>(GgmlType::MXFP4) && S >= 32 && Rk.d_exp_hq != nullptr) {
-          fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
+          fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down_2wg(
               sub_ng, lay_ff, D_lat, true,
               Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
               m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, Rk.d_exp_hq, lay_ff, Rk.d_super_z_out,
               Rk.stream, nullptr, S, sub_cells, /*fuse_relu2=*/true, clamp_c);
+          if (!fused_dn_done) {
+            fused_dn_done = vx::arch::hopper::hopper_launch_m5_moe_mxfp4_down(
+                sub_ng, lay_ff, D_lat, true,
+                Rk.d_exp_ptrs_down, Rk.d_exp_starts, Rk.d_exp_cell_row, Rk.d_exp_cell_w,
+                m.is_ragged ? Rk.d_exp_ff_active : nullptr, Rk.d_exp_h, Rk.d_exp_hq, lay_ff, Rk.d_super_z_out,
+                Rk.stream, nullptr, S, sub_cells, /*fuse_relu2=*/true, clamp_c);
+          }
         }
 #endif
         if (fused_dn_done) {
@@ -11003,14 +11340,21 @@ struct Mistral5Engine::Impl {
             next_sb = enqueue_super_chunk(r, next_o0, std::min(gsr.cap, gsr.n_off - next_o0), gsr.buf_idx ^ 1);
           }
           VX_CK(cudaStreamWaitEvent(Rk.stream, Rk.copy_done[gsr.buf_idx], 0));
+          if (m.h_dn_is_nm && !gsr.cur_sb.nm_src.empty()) {
 #if defined(CX_ARCH_PACK_BLACKWELL)
-          if (m.h_dn_is_nm) {
-            for (size_t k = 0; k < gsr.cur_sb.nm_src.size(); ++k) {
-              vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
-                  gsr.cur_sb.nm_src[k], gsr.cur_sb.nm_ff[k], D_lat, gsr.cur_sb.nm_dst[k], nullptr, Rk.stream);
+            if (Rk.cc_major >= 10) {
+              for (size_t k = 0; k < gsr.cur_sb.nm_src.size(); ++k) {
+                vx::arch::blackwell::bw_m5_mxfp4_transpose_nm(
+                    gsr.cur_sb.nm_src[k], gsr.cur_sb.nm_ff[k], D_lat, gsr.cur_sb.nm_dst[k], nullptr, Rk.stream);
+              }
+            } else
+#endif
+            {
+              kern::launch_m5_mxfp4_transpose_nm_batch(
+                  gsr.cur_sb.nm_src.data(), gsr.cur_sb.nm_dst.data(), gsr.cur_sb.nm_ff.data(),
+                  D_lat, static_cast<int>(gsr.cur_sb.nm_src.size()), Rk.stream);
             }
           }
-#endif
           exec_gguf_super_batch(Rk, m, gsr.cur_sb.up, gsr.cur_sb.dn, gsr.cur_sb.st, gsr.cur_sb.crow, gsr.cur_sb.cw,
                                 static_cast<int>(gsr.cur_sb.up.size()), static_cast<int>(gsr.cur_sb.crow.size()),
                                 m.is_ragged ? &gsr.cur_sb.eff : nullptr, gsr.off_ftype_up);
@@ -11838,30 +12182,68 @@ struct Mistral5Engine::Impl {
   // Emits WideResWrite(wr, u1, u2) fused with next_l's input [Dual]Read_RMSNorm (or final readout if next_l == n_layer).
   void enqueue_wide_res_write_and_next(RankCtx& Rk, const WideResWeights& wr,
                                        const float* u1, const float* u2,
-                                       int next_l, int R) {
+                                       int next_l, int R, bool* out_next_q8_ready = nullptr) {
+    if (out_next_q8_ready) *out_next_q8_ready = false;
+    const bool allow_fuse_q8 = (out_next_q8_ready != nullptr) && !det_mode() && !cfg.exact_mode &&
+                               kern::m5_q8_dp4a_active_for_r(R) && ((D & 31) == 0) && (D <= 8192) &&
+                               (Rk.d_q8_x != nullptr) && kern::m5_hopper_fuse_q8_enabled();
     if (next_l < hp.n_layer) {
       const LayerWeights& nlw = Rk.layers[static_cast<size_t>(next_l)];
       const float* next_anorm = nlw.is_gdp ? nlw.gdp.attn_norm : nlw.mqa.attn_norm;
+      const DevMatrix& next_first = nlw.is_gdp ? (nlw.gdp.qkv_gate_fused || nlw.gdp.qkv_fused ? nlw.gdp.qkv_w : nlw.gdp.attn_q)
+                                               : nlw.mqa.attn_q;
+      const bool next_is_q8 = allow_fuse_q8 && next_first.fitq1_kind == 0 &&
+                              next_first.type == static_cast<uint32_t>(GgmlType::Q8_0);
       if (nlw.ffn_kind == model::FfnKind::MoE) {
-        kern::launch_m5_wide_res_write_dual_read_rmsnorm(
+        if (next_is_q8) {
+          kern::launch_m5_wide_res_write_dual_read_rmsnorm_q8(
+              Rk.d_streams, wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+              wr.write_w[0], wr.write_w[1], wr.write_w[2], u1, u2,
+              nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm,
+              nlw.sc_read_w[0], nlw.sc_read_w[1], nlw.sc_read_w[2], nlw.moe.sc_norm,
+              rms_eps, Rk.d_x_mix, Rk.d_x_sc, Rk.d_q8_x, R, D, Rk.stream);
+          *out_next_q8_ready = true;
+        } else {
+          kern::launch_m5_wide_res_write_dual_read_rmsnorm(
+              Rk.d_streams, wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+              wr.write_w[0], wr.write_w[1], wr.write_w[2], u1, u2,
+              nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm,
+              nlw.sc_read_w[0], nlw.sc_read_w[1], nlw.sc_read_w[2], nlw.moe.sc_norm,
+              rms_eps, Rk.d_x_mix, Rk.d_x_sc, R, D, Rk.stream);
+        }
+      } else {
+        if (next_is_q8) {
+          kern::launch_m5_wide_res_write_read_rmsnorm_q8(
+              Rk.d_streams, wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+              wr.write_w[0], wr.write_w[1], wr.write_w[2], u1, u2,
+              nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm,
+              rms_eps, Rk.d_x_mix, Rk.d_q8_x, R, D, Rk.stream);
+          *out_next_q8_ready = true;
+        } else {
+          kern::launch_m5_wide_res_write_read_rmsnorm(
+              Rk.d_streams, wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
+              wr.write_w[0], wr.write_w[1], wr.write_w[2], u1, u2,
+              nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm,
+              rms_eps, Rk.d_x_mix, R, D, Rk.stream);
+        }
+      }
+    } else {
+      const bool lm_is_q8 = allow_fuse_q8 && Rk.lm_head.fitq1_kind == 0 &&
+                            Rk.lm_head.type == static_cast<uint32_t>(GgmlType::Q8_0);
+      if (lm_is_q8) {
+        kern::launch_m5_wide_res_write_read_rmsnorm_q8(
             Rk.d_streams, wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
             wr.write_w[0], wr.write_w[1], wr.write_w[2], u1, u2,
-            nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm,
-            nlw.sc_read_w[0], nlw.sc_read_w[1], nlw.sc_read_w[2], nlw.moe.sc_norm,
-            rms_eps, Rk.d_x_mix, Rk.d_x_sc, R, D, Rk.stream);
+            Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2], Rk.output_norm,
+            rms_eps, Rk.d_h_final, Rk.d_q8_x, R, D, Rk.stream);
+        *out_next_q8_ready = true;
       } else {
         kern::launch_m5_wide_res_write_read_rmsnorm(
             Rk.d_streams, wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
             wr.write_w[0], wr.write_w[1], wr.write_w[2], u1, u2,
-            nlw.attn_wr.read_w[0], nlw.attn_wr.read_w[1], nlw.attn_wr.read_w[2], next_anorm,
-            rms_eps, Rk.d_x_mix, R, D, Rk.stream);
+            Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2], Rk.output_norm,
+            rms_eps, Rk.d_h_final, R, D, Rk.stream);
       }
-    } else {
-      kern::launch_m5_wide_res_write_read_rmsnorm(
-          Rk.d_streams, wr.ret_w[0], wr.ret_w[1], wr.ret_w[2],
-          wr.write_w[0], wr.write_w[1], wr.write_w[2], u1, u2,
-          Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2], Rk.output_norm,
-          rms_eps, Rk.d_h_final, R, D, Rk.stream);
     }
   }
 
@@ -12963,7 +13345,8 @@ struct Mistral5Engine::Impl {
   }
 
   // ---- Per-Rank Full Fast Forward Pass (ZERO Host Syncs, 100% CUDA-Graph Capturable!) ----
-  void enqueue_mqa_dsa_rank(int r, int R, bool need_sparse, int n_kv_layers, int kv_l, bool is_mtp) {
+  void enqueue_mqa_dsa_rank(int r, int R, bool need_sparse, int n_kv_layers, int kv_l, bool is_mtp,
+                            bool x_q8_ready = false) {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     const MqaLayerWeights& m = is_mtp ? Rk.mtp.mqa : Rk.layers[static_cast<size_t>(kv_l)].mqa;
     const int eff_kv_l = is_mtp ? 0 : Rk.layers[static_cast<size_t>(kv_l)].mixer_idx;
@@ -12975,16 +13358,28 @@ struct Mistral5Engine::Impl {
 
     const bool det = det_mode();
     const DevMatrix* last_in = nullptr;
-    run_linear_mat(Rk, m.attn_q, Rk.d_x_mix, Rk.d_q_mqa, R, Rk.Q_l * 256, D, D, Rk.Q_l * 256, false, det, false);
+    const bool r_q8_ok = kern::m5_q8_dp4a_active_for_r(R);
+    bool q8_mix_ready = x_q8_ready && !det && !cfg.exact_mode && r_q8_ok && (Rk.d_q8_x != nullptr);
+    auto mark_q8 = [&](const DevMatrix& mat) {
+      if (!det && !cfg.exact_mode && r_q8_ok && Rk.d_q8_x != nullptr &&
+          mat.fitq1_kind == 0 && mat.type == static_cast<uint32_t>(GgmlType::Q8_0) &&
+          !(mat.f16_ptr != nullptr && R >= 8)) {
+        q8_mix_ready = true;
+      }
+    };
+    run_linear_mat(Rk, m.attn_q, Rk.d_x_mix, Rk.d_q_mqa, R, Rk.Q_l * 256, D, D, Rk.Q_l * 256, false, det, false, true, q8_mix_ready);
+    mark_q8(m.attn_q);
     if (m.attn_q.fitq1_kind != 0) last_in = &m.attn_q;
     const bool rk = last_in && same_fitq1_input(*last_in, m.attn_k);
-    run_linear_mat(Rk, m.attn_k, Rk.d_x_mix, Rk.d_k_mqa, R, 256, D, D, 256, false, det, rk);
+    run_linear_mat(Rk, m.attn_k, Rk.d_x_mix, Rk.d_k_mqa, R, 256, D, D, 256, false, det, rk, true, q8_mix_ready);
+    mark_q8(m.attn_k);
     if (m.attn_k.fitq1_kind != 0) last_in = &m.attn_k;
     const bool rv = last_in && same_fitq1_input(*last_in, m.attn_v);
-    run_linear_mat(Rk, m.attn_v, Rk.d_x_mix, Rk.d_v_mqa, R, 256, D, D, 256, false, det, rv);
+    run_linear_mat(Rk, m.attn_v, Rk.d_x_mix, Rk.d_v_mqa, R, 256, D, D, 256, false, det, rv, true, q8_mix_ready);
+    mark_q8(m.attn_v);
     if (m.attn_v.fitq1_kind != 0) last_in = &m.attn_v;
     const bool rix = last_in && same_fitq1_input(*last_in, m.idx_k);
-    run_linear_mat(Rk, m.idx_k, Rk.d_x_mix, Rk.d_k_idx_raw, R, idx_D, D, D, idx_D, false, det, rix);
+    run_linear_mat(Rk, m.idx_k, Rk.d_x_mix, Rk.d_k_idx_raw, R, idx_D, D, D, idx_D, false, det, rix, true, q8_mix_ready);
     kern::launch_m5_layernorm(Rk.d_k_idx_raw, m.idx_k_norm_w, m.idx_k_norm_b, ln_eps,
                               Rk.d_k_idx, R, idx_D, Rk.stream);
     const KvMode eff_kv_mode = is_mtp ? mtp_kv_mode : cfg.kv_mode;
@@ -13019,7 +13414,8 @@ struct Mistral5Engine::Impl {
     RankCtx& Rk = ranks[static_cast<size_t>(r)];
     const bool det = det_mode();
     int sync_id = 0;
-    if (W > 1) kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+    bool final_q8_ready = false;
+    if (W > 1) kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
 
     if (kind == FastPassKind::MtpTrunk || kind == FastPassKind::MtpSelf) {
       const float* h_pool = (kind == FastPassKind::MtpTrunk) ? Rk.d_slot_h_final : Rk.d_slot_h_mtp;
@@ -13035,7 +13431,7 @@ struct Mistral5Engine::Impl {
           (W > 1) ? plan_fused_ar(M5CollectiveOp::MtpAdd2RmsNorm, R) : M5CollectivePlan{};
       if (W > 1 && Rk.mtp.moe.sc_norm != nullptr && mtp_ar_plan.is_fused()) {
         if (sync_id >= 256) {
-          kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+          kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
           sync_id = 0;
         }
         const int sid = sync_id++;
@@ -13048,7 +13444,7 @@ struct Mistral5Engine::Impl {
       } else {
         if (W > 1) {
           if (sync_id >= 256) {
-            kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+            kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
             sync_id = 0;
           }
           const int sid = sync_id++;
@@ -13074,10 +13470,13 @@ struct Mistral5Engine::Impl {
       kern::launch_m5_scatter_rows(Rk.d_h_final, Rk.d_slot_ids, Rk.d_slot_h_mtp, R, D, Rk.stream);
     } else {
       const bool is_verify = (kind == FastPassKind::Verify);
+      const bool fuse_q8_ok = !det && !cfg.exact_mode && kern::m5_q8_dp4a_active_for_r(R) && ((D & 31) == 0) && (D <= 8192) &&
+                              (Rk.d_q8_x != nullptr) && kern::m5_hopper_fuse_q8_enabled();
       kern::launch_m5_init_streams(Rk.d_emb, Rk.d_streams, R, D, Rk.stream);
 
       bool next_attn_ready = false;
       bool final_ready = false;
+      bool mix_q8_ready = false;
       for (int l = 0; l < hp.n_layer; ++l) {
         const LayerWeights& lw = Rk.layers[static_cast<size_t>(l)];
         const bool is_gdp = lw.is_gdp;
@@ -13085,6 +13484,7 @@ struct Mistral5Engine::Impl {
         const float* anorm = is_gdp ? lw.gdp.attn_norm : lw.mqa.attn_norm;
 
         if (!next_attn_ready) {
+          mix_q8_ready = false;
           if (fk == model::FfnKind::MoE) {
             kern::launch_m5_wide_res_dual_read_rmsnorm(
                 Rk.d_streams,
@@ -13092,10 +13492,20 @@ struct Mistral5Engine::Impl {
                 lw.sc_read_w[0], lw.sc_read_w[1], lw.sc_read_w[2], lw.moe.sc_norm,
                 rms_eps, Rk.d_x_mix, Rk.d_x_sc, R, D, Rk.stream);
           } else {
-            kern::launch_m5_wide_res_read_rmsnorm(
-                Rk.d_streams,
-                lw.attn_wr.read_w[0], lw.attn_wr.read_w[1], lw.attn_wr.read_w[2], anorm,
-                rms_eps, Rk.d_x_mix, R, D, Rk.stream);
+            const DevMatrix& first_mat = is_gdp ? (lw.gdp.qkv_gate_fused || lw.gdp.qkv_fused ? lw.gdp.qkv_w : lw.gdp.attn_q)
+                                                : lw.mqa.attn_q;
+            if (fuse_q8_ok && first_mat.fitq1_kind == 0 && first_mat.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+              kern::launch_m5_wide_res_read_rmsnorm_q8(
+                  Rk.d_streams,
+                  lw.attn_wr.read_w[0], lw.attn_wr.read_w[1], lw.attn_wr.read_w[2], anorm,
+                  rms_eps, Rk.d_x_mix, Rk.d_q8_x, R, D, Rk.stream);
+              mix_q8_ready = true;
+            } else {
+              kern::launch_m5_wide_res_read_rmsnorm(
+                  Rk.d_streams,
+                  lw.attn_wr.read_w[0], lw.attn_wr.read_w[1], lw.attn_wr.read_w[2], anorm,
+                  rms_eps, Rk.d_x_mix, R, D, Rk.stream);
+            }
           }
         }
         next_attn_ready = false;
@@ -13103,38 +13513,60 @@ struct Mistral5Engine::Impl {
         if (is_gdp) {
           const GdpLayerWeights& g = lw.gdp;
           const int conv_C = Rk.H_l * 704;
-          run_gdp_projs(Rk, g, R, conv_C, det);
+          run_gdp_projs(Rk, g, R, conv_C, det, mix_q8_ready);
+          bool ssm_out_q8_ready = false;
+          const bool want_gdp_q8 = fuse_q8_ok && g.ssm_out.fitq1_kind == 0 &&
+                                   g.ssm_out.type == static_cast<uint32_t>(GgmlType::Q8_0);
           if (!is_verify) {
             kern::launch_m5_gdp_conv_decode(Rk.d_qkv, g.conv_w, Rk.d_gdp_conv, Rk.d_slot_ids,
                                             n_gdp, lw.mixer_idx, R, conv_C, Rk.d_qkv_conv, Rk.stream);
-            kern::launch_m5_gdp_chain_fused(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
-                                            g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
-                                            Rk.d_gdp_S, nullptr, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
-                                            n_chains, 1, n_gdp, lw.mixer_idx, true, Rk.d_u_gdp, Rk.stream, R);
+            if (want_gdp_q8) {
+              kern::launch_m5_gdp_chain_fused_q8(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
+                                                 g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
+                                                 Rk.d_gdp_S, nullptr, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
+                                                 n_chains, 1, n_gdp, lw.mixer_idx, true, Rk.d_u_gdp, Rk.d_q8_x, Rk.stream, R);
+              ssm_out_q8_ready = true;
+            } else {
+              kern::launch_m5_gdp_chain_fused(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
+                                              g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
+                                              Rk.d_gdp_S, nullptr, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
+                                              n_chains, 1, n_gdp, lw.mixer_idx, true, Rk.d_u_gdp, Rk.stream, R);
+            }
           } else {
             kern::launch_m5_gdp_conv_verify(Rk.d_qkv, g.conv_w, Rk.d_gdp_conv, Rk.d_gdp_qkv_ver,
                                             Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
                                             n_chains, kMaxVerifyChain, n_gdp, lw.mixer_idx, conv_C,
                                             Rk.d_qkv_conv, Rk.stream);
-            kern::launch_m5_gdp_chain_fused(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
-                                            g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
-                                            Rk.d_gdp_S, Rk.d_gdp_ver_replay, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
-                                            n_chains, kMaxVerifyChain, n_gdp, lw.mixer_idx, false, Rk.d_u_gdp, Rk.stream, R);
+            if (want_gdp_q8) {
+              kern::launch_m5_gdp_chain_fused_q8(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
+                                                 g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
+                                                 Rk.d_gdp_S, Rk.d_gdp_ver_replay, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
+                                                 n_chains, kMaxVerifyChain, n_gdp, lw.mixer_idx, false, Rk.d_u_gdp, Rk.d_q8_x, Rk.stream, R);
+              ssm_out_q8_ready = true;
+            } else {
+              kern::launch_m5_gdp_chain_fused(Rk.d_qkv_conv, Rk.d_z_gate, Rk.d_a_buf, Rk.d_b_buf,
+                                              g.ssm_a, g.dt_bias, g.ssm_norm, rms_eps, decay_min, Rk.H_l,
+                                              Rk.d_gdp_S, Rk.d_gdp_ver_replay, Rk.d_chain_slots, Rk.d_chain_offs, Rk.d_chain_lens,
+                                              n_chains, kMaxVerifyChain, n_gdp, lw.mixer_idx, false, Rk.d_u_gdp, Rk.stream, R);
+            }
           }
-          run_linear_mat(Rk, g.ssm_out, Rk.d_u_gdp, Rk.d_ar_buf, R, D, Rk.H_l * 64, Rk.H_l * 64, D, false, det);
+          run_linear_mat(Rk, g.ssm_out, Rk.d_u_gdp, Rk.d_ar_buf, R, D, Rk.H_l * 64, Rk.H_l * 64, D, false, det,
+                         false, true, ssm_out_q8_ready);
         } else {
-          enqueue_mqa_dsa_rank(r, R, need_sparse, n_mqa, l, false);
+          enqueue_mqa_dsa_rank(r, R, need_sparse, n_mqa, l, false, mix_q8_ready);
         }
+        mix_q8_ready = false;
 
         // Pillar 2C: Full Fused LL16/LL8-BF16 AR + WideResWrite + [Dual]ReadRMSNorm (or fallback LL8)!
         bool ffn_in_ready = false;
+        bool ffn_q8_ready = false;
         if (W > 1) {
           if (fk == model::FfnKind::DenseReLU2 || fk == model::FfnKind::MoE) {
             if (enqueue_rank_fused_ar_wide_res_to_ffn(r, Rk, lw, R, sync_id)) {
               ffn_in_ready = true;
             } else {
               if (sync_id >= 256) {
-                kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+                kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
                 sync_id = 0;
               }
               const int sid = sync_id++;
@@ -13151,7 +13583,7 @@ struct Mistral5Engine::Impl {
               else final_ready = true;
             } else {
               if (sync_id >= 256) {
-                kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+                kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
                 sync_id = 0;
               }
               const int sid = sync_id++;
@@ -13164,25 +13596,50 @@ struct Mistral5Engine::Impl {
             }
           }
         } else if (fk == model::FfnKind::DenseReLU2) {
-          kern::launch_m5_wide_res_write_read_rmsnorm(
-              Rk.d_streams,
-              lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
-              lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
-              Rk.d_ar_buf, nullptr,
-              lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
-              lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
+          if (fuse_q8_ok && lw.dense.ffn_up.fitq1_kind == 0 &&
+              lw.dense.ffn_up.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+            kern::launch_m5_wide_res_write_read_rmsnorm_q8(
+                Rk.d_streams,
+                lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+                lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+                Rk.d_ar_buf, nullptr,
+                lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+                lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, Rk.d_q8_x, R, D, Rk.stream);
+            ffn_q8_ready = true;
+          } else {
+            kern::launch_m5_wide_res_write_read_rmsnorm(
+                Rk.d_streams,
+                lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+                lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+                Rk.d_ar_buf, nullptr,
+                lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+                lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
+          }
           ffn_in_ready = true;
         } else if (fk == model::FfnKind::MoE) {
-          kern::launch_m5_wide_res_write_read_rmsnorm(
-              Rk.d_streams,
-              lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
-              lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
-              Rk.d_ar_buf, nullptr,
-              lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
-              lw.moe.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
+          if (fuse_q8_ok && lw.moe.sh_up.fitq1_kind == 0 &&
+              lw.moe.sh_up.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+            kern::launch_m5_wide_res_write_read_rmsnorm_q8(
+                Rk.d_streams,
+                lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+                lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+                Rk.d_ar_buf, nullptr,
+                lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+                lw.moe.ffn_norm, rms_eps, Rk.d_x_ffn, Rk.d_q8_x, R, D, Rk.stream);
+            ffn_q8_ready = true;
+          } else {
+            kern::launch_m5_wide_res_write_read_rmsnorm(
+                Rk.d_streams,
+                lw.attn_wr.ret_w[0], lw.attn_wr.ret_w[1], lw.attn_wr.ret_w[2],
+                lw.attn_wr.write_w[0], lw.attn_wr.write_w[1], lw.attn_wr.write_w[2],
+                Rk.d_ar_buf, nullptr,
+                lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
+                lw.moe.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
+          }
           ffn_in_ready = true;
         } else {
-          enqueue_wide_res_write_and_next(Rk, lw.attn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
+          enqueue_wide_res_write_and_next(Rk, lw.attn_wr, Rk.d_ar_buf, nullptr, l + 1, R,
+                                          (l + 1 < hp.n_layer) ? &mix_q8_ready : &final_q8_ready);
           if (l + 1 < hp.n_layer) next_attn_ready = true;
           else final_ready = true;
         }
@@ -13193,14 +13650,14 @@ struct Mistral5Engine::Impl {
                                                   lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
                                                   lw.dense.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
           }
-          run_clamped_mlp(Rk, lw.dense.ffn_up, lw.dense.ffn_down, Rk.d_x_ffn, Rk.d_ar_buf, R, Rk.F_l, det);
+          run_clamped_mlp(Rk, lw.dense.ffn_up, lw.dense.ffn_down, Rk.d_x_ffn, Rk.d_ar_buf, R, Rk.F_l, det, ffn_q8_ready);
           if (W > 1) {
             if (enqueue_rank_fused_ar_wide_res_to_next(r, Rk, lw.ffn_wr, l + 1, R, sync_id)) {
               if (l + 1 < hp.n_layer) next_attn_ready = true;
               else final_ready = true;
             } else {
               if (sync_id >= 256) {
-                kern::launch_m5_bump_epoch(Rk.d_ll8_epoch, Rk.stream);
+                kern::launch_m5_bump_ll8_epoch(ll8_peers, r, W, ll8_is_host, Rk.d_ll8_epoch, ll8_stride, Rk.stream);
                 sync_id = 0;
               }
               const int sid = sync_id++;
@@ -13212,7 +13669,8 @@ struct Mistral5Engine::Impl {
                   R, D, Rk.stream, ll8_use_f16, ll8_use_fp8);
             }
           } else {
-            enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_ar_buf, nullptr, l + 1, R);
+            enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_ar_buf, nullptr, l + 1, R,
+                                            (l + 1 < hp.n_layer) ? &mix_q8_ready : &final_q8_ready);
             if (l + 1 < hp.n_layer) next_attn_ready = true;
             else final_ready = true;
           }
@@ -13222,18 +13680,26 @@ struct Mistral5Engine::Impl {
                                                   lw.ffn_wr.read_w[0], lw.ffn_wr.read_w[1], lw.ffn_wr.read_w[2],
                                                   lw.moe.ffn_norm, rms_eps, Rk.d_x_ffn, R, D, Rk.stream);
           }
-          enqueue_resident_moe_rank(r, R, l, false, true, sync_id);
+          enqueue_resident_moe_rank(r, R, l, false, true, sync_id, ffn_q8_ready);
           const float* u_sh = Rk.d_ar_buf + static_cast<size_t>(R) * D_lat;
-          enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_u_routed, u_sh, l + 1, R);
+          enqueue_wide_res_write_and_next(Rk, lw.ffn_wr, Rk.d_u_routed, u_sh, l + 1, R,
+                                          (l + 1 < hp.n_layer) ? &mix_q8_ready : &final_q8_ready);
           if (l + 1 < hp.n_layer) next_attn_ready = true;
           else final_ready = true;
         }
       }
 
       if (!final_ready) {
-        kern::launch_m5_wide_res_read_rmsnorm(Rk.d_streams,
-                                              Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2],
-                                              Rk.output_norm, rms_eps, Rk.d_h_final, R, D, Rk.stream);
+        if (fuse_q8_ok && Rk.lm_head.fitq1_kind == 0 && Rk.lm_head.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
+          kern::launch_m5_wide_res_read_rmsnorm_q8(Rk.d_streams,
+                                                   Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2],
+                                                   Rk.output_norm, rms_eps, Rk.d_h_final, Rk.d_q8_x, R, D, Rk.stream);
+          final_q8_ready = true;
+        } else {
+          kern::launch_m5_wide_res_read_rmsnorm(Rk.d_streams,
+                                                Rk.readout_w[0], Rk.readout_w[1], Rk.readout_w[2],
+                                                Rk.output_norm, rms_eps, Rk.d_h_final, R, D, Rk.stream);
+        }
       }
       if (is_verify) {
         VX_CK(cudaMemcpyAsync(Rk.d_h_final_ver, Rk.d_h_final, static_cast<size_t>(R) * D * sizeof(float),
@@ -13249,6 +13715,7 @@ struct Mistral5Engine::Impl {
     const bool is_mtp_pass = (kind == FastPassKind::MtpTrunk || kind == FastPassKind::MtpSelf);
     float* blk_se = is_mtp_pass ? Rk.d_lm_blk_se : nullptr;
     float* arg_se = is_mtp_pass ? Rk.d_argmax_se : nullptr;
+    const bool lm_preq8_ok = final_q8_ready;
     bool fused_lm_ok = false;
     bool used_draft_lm = false;
     if (use_draft_q4) {
@@ -13272,10 +13739,17 @@ struct Mistral5Engine::Impl {
     }
     if (!fused_lm_ok && can_use_fused_lm_argmax(R, want_logits)) {
       if (Rk.lm_head.fitq1_kind == 0 && Rk.lm_head.type == static_cast<uint32_t>(GgmlType::Q8_0)) {
-        fused_lm_ok = kern::launch_m5_lm_head_q8_0_argmax(
-            Rk.lm_head.ptr, Rk.d_h_final, R, Rk.V_l, Rk.v0, D, cfg.exact_mode, Rk.d_q8_x,
-            Rk.d_lm_blk_val, Rk.d_lm_blk_idx, Rk.d_argmax_val, Rk.d_argmax_idx, Rk.stream,
-            mw, ms, blk_se, arg_se);
+        if (lm_preq8_ok) {
+          fused_lm_ok = kern::launch_m5_lm_head_q8_0_argmax_preq8(
+              Rk.lm_head.ptr, Rk.d_h_final, R, Rk.V_l, Rk.v0, D, cfg.exact_mode, Rk.d_q8_x,
+              Rk.d_lm_blk_val, Rk.d_lm_blk_idx, Rk.d_argmax_val, Rk.d_argmax_idx, Rk.stream,
+              mw, ms, blk_se, arg_se);
+        } else {
+          fused_lm_ok = kern::launch_m5_lm_head_q8_0_argmax(
+              Rk.lm_head.ptr, Rk.d_h_final, R, Rk.V_l, Rk.v0, D, cfg.exact_mode, Rk.d_q8_x,
+              Rk.d_lm_blk_val, Rk.d_lm_blk_idx, Rk.d_argmax_val, Rk.d_argmax_idx, Rk.stream,
+              mw, ms, blk_se, arg_se);
+        }
       } else if (Rk.lm_head.fitq1_kind == 2 && Rk.lm_head.fitq1_rot_out == 1 && (D & 15) == 0) {
         prepare_fitq1_input(Rk, Rk.lm_head, Rk.d_h_final, R, false);
         const bool lm_a16 = fitq1_mat_uses_a16(Rk.lm_head);

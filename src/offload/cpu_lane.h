@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/ggml_types.h"
 #include "offload/cpu_kernels.h"
 #include "offload/defer_queue.h"
 #include "offload/shared.h"
@@ -118,9 +119,10 @@ inline bool fitq_cpu_i8_env_on() {
 }
 inline bool fitq_q8_layer(uint32_t base_gu, uint32_t t_down, int d_model, bool fitq_env_on = fitq_cpu_i8_env_on()) {
   if (!fitq_env_on) return false;
-  const bool gu_ok = quant::fitq::is_fitq(static_cast<int>(base_gu)) && d_model > 0 && (d_model % 128) == 0;
-  const bool dn_ok = quant::fitq::is_fitq(static_cast<int>(t_down));
-  return gu_ok || dn_ok;
+  const bool gu_is = quant::fitq::is_fitq(static_cast<int>(base_gu)) || ggml_is_vxq2(base_gu) || ggml_is_atxq(base_gu);
+  const bool dn_is = quant::fitq::is_fitq(static_cast<int>(t_down)) || ggml_is_vxq2(t_down) || ggml_is_atxq(t_down);
+  const bool gu_ok = gu_is && d_model > 0 && (d_model % 128) == 0;
+  return gu_ok || dn_is;
 }
 struct CpuActQ8Policy {
   bool e2 = false;

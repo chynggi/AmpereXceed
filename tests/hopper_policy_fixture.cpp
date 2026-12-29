@@ -373,6 +373,96 @@ int main() {
           "T7.7: FP8-E4M3-KV FA3 (117 KiB) & MLA (133 KiB) 3-stage TMA rings fit Hopper 228 KiB SMEM");
   }
 
+  // =========================================================================
+  // 8) Cycle 6+ Persistent 132-CTA / 2x1 Cluster GEMM & Split-KV FA3 (D=128) Planners
+  // =========================================================================
+  {
+    HopperEnvConfig env{};
+    // T8.1: Muse-30B 4096-chunk GateUp (M=4096, N=39936, K=6656) on H100 SXM5 (132 SMs):
+    //       m_tiles=32 (even), group_m=16, persistent 132 CTAs, 2x1 Cluster TMA Multicast enabled!
+    const auto p_gu = plan_hopper_persistent_gemm(4096, 39936, 6656, 132, env);
+    check(p_gu.use_persistent && p_gu.use_cluster_2x1 && p_gu.m_tiles == 32 && p_gu.n_tiles == 312 &&
+              p_gu.group_m == 16 && p_gu.launch_ctas == 132,
+          "T8.1: Muse-30B 4096 GateUp selects 132-CTA persistent + 2x1 cluster + group_m=16");
+
+    // T8.2: Odd m_tiles (M=384 -> m_tiles=3) gracefully disables 2x1 cluster and uses 1-CTA persistent.
+    const auto p_odd = plan_hopper_persistent_gemm(384, 8704, 6656, 132, env);
+    check(p_odd.use_persistent && !p_odd.use_cluster_2x1 && p_odd.m_tiles == 3 && p_odd.launch_ctas == 132,
+          "T8.2: Odd m_tiles falls back cleanly to 1-CTA persistent without 2x1 cluster");
+
+    // T8.3: Env overrides VX_HOPPER_CLUSTER=0 and VX_HOPPER_PERSISTENT=0 work deterministically.
+    HopperEnvConfig env_nocl = env;
+    env_nocl.enable_cluster_multicast = HopperTriState::Off;
+    const auto p_nocl = plan_hopper_persistent_gemm(4096, 8704, 6656, 132, env_nocl);
+    check(p_nocl.use_persistent && !p_nocl.use_cluster_2x1 && p_nocl.launch_ctas == 132,
+          "T8.3a: VX_HOPPER_CLUSTER=0 keeps 132-CTA persistent without cluster multicast");
+    HopperEnvConfig env_nopers = env;
+    env_nopers.enable_persistent_gemm = HopperTriState::Off;
+    const auto p_nopers = plan_hopper_persistent_gemm(4096, 8704, 6656, 132, env_nopers);
+    check(!p_nopers.use_persistent && !p_nopers.use_cluster_2x1 && p_nopers.launch_ctas == 32 * 68,
+          "T8.3b: VX_HOPPER_PERSISTENT=0 reverts to full non-persistent tile grid");
+
+    // T8.4: 2x1 Cluster pair swizzle is an exact bijection across all (m_tiles * n_tiles) AND
+    //       guarantees identical `nt` and adjacent `mt = 2*k, 2*k+1` for every cluster pair!
+    {
+      const int mt_tot = 18, nt_tot = 11, gm = 16;  // tests partial last M-group (18 = 16 + 2)
+      const int total_pairs = (mt_tot / 2) * nt_tot;
+      std::array<int, 18 * 11> hits{};
+      bool pair_ok = true;
+      for (int p = 0; p < total_pairs; ++p) {
+        int m0 = -1, n0 = -1, m1 = -1, n1 = -1;
+        hopper_swizzle_cluster_pair_128x128(p, 0, mt_tot, nt_tot, gm, m0, n0);
+        hopper_swizzle_cluster_pair_128x128(p, 1, mt_tot, nt_tot, gm, m1, n1);
+        if (n0 != n1 || m1 != m0 + 1 || (m0 & 1) != 0 || m0 < 0 || m1 >= mt_tot || n0 < 0 || n0 >= nt_tot) {
+          pair_ok = false;
+        } else {
+          hits[static_cast<size_t>(m0) * nt_tot + n0]++;
+          hits[static_cast<size_t>(m1) * nt_tot + n1]++;
+        }
+      }
+      for (int h : hits) {
+        if (h != 1) pair_ok = false;
+      }
+      check(pair_ok, "T8.4: 2x1 cluster swizzle is an exact bijection with identical nt per pair");
+    }
+
+    // T8.5: 1-CTA tile swizzle is an exact bijection for non-multiple m_tiles & group_m.
+    {
+      const int mt_tot = 19, nt_tot = 7, gm = 8;
+      std::array<int, 19 * 7> hits{};
+      bool sw_ok = true;
+      for (int id = 0; id < mt_tot * nt_tot; ++id) {
+        int mt = -1, nt = -1;
+        hopper_swizzle_tile_128x128(id, mt_tot, nt_tot, gm, mt, nt);
+        if (mt < 0 || mt >= mt_tot || nt < 0 || nt >= nt_tot) {
+          sw_ok = false;
+        } else {
+          hits[static_cast<size_t>(mt) * nt_tot + nt]++;
+        }
+      }
+      for (int h : hits) {
+        if (h != 1) sw_ok = false;
+      }
+      check(sw_ok, "T8.5: 1-CTA tile swizzle is an exact bijection with partial M-group tail");
+    }
+
+    // T8.6: FA3 D=128 Split-KV planner saturates >= 132 SMs on low-CTA grids (e.g. GQA=8 n_head_kv=2 M=512 -> 64 CTAs)
+    //       and stays n_splits=1 when base_ctas already saturates H100 (Muse-30B M=4096 gqa=16 -> 1024 CTAs).
+    const auto sp_low = plan_hopper_fa3_d128_splitkv(512, 4096, 16, 2, false, 0, 132, 16, -1);
+    const auto sp_muse4k = plan_hopper_fa3_d128_splitkv(4096, 12288, 32, 2, false, 0, 132, 16, -1);
+    const auto sp_muse256 = plan_hopper_fa3_d128_splitkv(256, 8192, 32, 2, false, 0, 132, 16, -1);
+    const auto sp_ovr1 = plan_hopper_fa3_d128_splitkv(512, 4096, 16, 2, false, 0, 132, 16, 1);
+    const auto sp_ovr4 = plan_hopper_fa3_d128_splitkv(512, 4096, 16, 2, false, 0, 132, 16, 4);
+    check(sp_low.base_ctas == 64 && sp_low.n_splits == 3 && sp_low.total_ctas == 192,
+          "T8.6a: FA3 Split-KV lifts 64-CTA GQA=8 grid to 3 splits (192 CTAs >= 132 SMs)");
+    check(sp_muse4k.base_ctas == 1024 && sp_muse4k.n_splits == 1,
+          "T8.6b: FA3 Split-KV stays n_splits=1 when M=4096 already has 1024 CTAs");
+    check(sp_muse256.base_ctas == 64 && sp_muse256.n_splits == 3 && sp_muse256.total_ctas == 192,
+          "T8.6c: FA3 Split-KV lifts M=256 Muse-30B warmup (64 CTAs) to 192 CTAs on 8K prefix");
+    check(sp_ovr1.n_splits == 1 && sp_ovr4.n_splits == 4,
+          "T8.6d: VX_HOPPER_FA3_SPLITKV override forces exact split count");
+  }
+
   std::printf("hopper_policy_fixture: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

@@ -228,11 +228,42 @@ void apply_mask_and_penalties(std::vector<float>& z, const SamplerConfig& cfg, c
     }
   }
   if (cfg.dry_multiplier > 0.f) apply_dry(z, cfg, st);
+  bool has_neg_inf_bias = false;
+  for (const auto& [t, b] : cfg.logit_bias) {
+    (void)t;
+    if (std::isinf(b) && b < 0.f) {
+      has_neg_inf_bias = true;
+      break;
+    }
+  }
+  bool apply_neg_inf_bias = has_neg_inf_bias;
+  if (has_neg_inf_bias) {
+    bool any_survives = false;
+    for (int32_t t = 0; t < n; ++t) {
+      if (!std::isfinite(z[static_cast<size_t>(t)])) continue;
+      bool banned = false;
+      for (const auto& [bt, bb] : cfg.logit_bias) {
+        if (bt == t && std::isinf(bb) && bb < 0.f) {
+          banned = true;
+          break;
+        }
+      }
+      if (!banned) {
+        any_survives = true;
+        break;
+      }
+    }
+    apply_neg_inf_bias = any_survives;
+  }
   for (const auto& [t, b] : cfg.logit_bias) {
     if (t >= 0 && t < n && std::isfinite(z[static_cast<size_t>(t)])) {
       if (std::isnan(b)) continue;
-      if (std::isinf(b)) z[static_cast<size_t>(t)] = (b > 0.f) ? 1e30f : kNeg;
-      else z[static_cast<size_t>(t)] += b;
+      if (std::isinf(b)) {
+        if (b > 0.f) z[static_cast<size_t>(t)] = 1e30f;
+        else if (apply_neg_inf_bias) z[static_cast<size_t>(t)] = kNeg;
+      } else {
+        z[static_cast<size_t>(t)] += b;
+      }
     }
   }
 }

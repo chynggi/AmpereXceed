@@ -959,7 +959,7 @@ void tc2_maybe_autotune(cudaStream_t st, Registry* reg, const CardKey* card, uin
 inline bool tc2_fuse_segs_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("VX_TC2_FUSE_SEGS");
-#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING) || defined(CX_ARCH_PACK_HOPPER)
     return !(e && e[0] == '0');
 #else
     return e && *e && std::atoi(e) != 0;

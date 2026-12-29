@@ -33,6 +33,7 @@
 #include "offload/memcpy_batch.h"   // CUDA 13.0+ cudaMemcpyBatchAsync + CUDA 12.x coalesced fallback
 #include "offload/router_seed.h"    // zero-calibration router-bias / router-norm VRAM seeding
 #include "platform/ram_probe.h"
+#include "quant/vtq.h"
 #include <cctype>
 #include <cerrno>
 #include <condition_variable>
@@ -775,6 +776,17 @@ namespace vx::offload {
       cfg.pred = PredMode::Off;
       D.pf_slots = 0;
       if (!ssd_pf_on) D.pred_mode = 0;
+      if (cfg.fitq_sp_allowed && !cfg.uma_zerocopy) {
+        int n_gu = 0, n_dn = 0;
+        for (auto& lw : L) {
+          lw.fitq_sp_gu = !lw.lane_from_canon && quant::vtq::is_vtq(static_cast<int>(lw.t_gu)) && (FF % 8) == 0 &&
+                          (H % 128) == 0 && (lw.slab_gu % 8) == 0;
+          lw.fitq_sp_dn = quant::vtq::is_vtq(static_cast<int>(lw.t_down)) && (H % 8) == 0 && (FF % 128) == 0 &&
+                          (lw.slab_gu % 8) == 0;
+          n_gu += lw.fitq_sp_gu ? 1 : 0, n_dn += lw.fitq_sp_dn ? 1 : 0;
+        }
+        if (n_gu || n_dn) place_note += std::format("fitq_sp: VTQ quadpair layout in {} gate/up + {} down layers; ", n_gu, n_dn);
+      }
     } else if (vx_s7_opt_on() && !cfg.tier &&
                (cfg.force == PathForce::None || cfg.force == PathForce::Gpu) && !cfg.in_place) {
       const int total_model_layers = cfg.n_model_layers > 0 ? cfg.n_model_layers : NL;
@@ -2461,6 +2473,27 @@ namespace vx::offload {
     VX_CK(cudaMemcpy(D.vram_ptr, vp.data(), vp.size() * 8, cudaMemcpyHostToDevice));
   }
 
+  // One expert's [gate | up | down] from the model file into dst, in the layout this stage's VRAM copy uses.
+  void pack_vram_expert(const LayerBind& w, int expert, uint8_t* dst) const {
+    const uint8_t* const g = w.gate_host + static_cast<int64_t>(expert) * w.slab_gu;
+    const uint8_t* const u = w.up_host + static_cast<int64_t>(expert) * w.slab_gu;
+    const uint8_t* const d = w.down_host + static_cast<int64_t>(expert) * w.slab_down;
+    if (w.lane_from_canon) {
+      const int bt = kern::lane::base(static_cast<int>(w.t_gu));
+      kern::lane::to_lane_matrix(bt, g, dst, FF, w.gu_row);
+      kern::lane::to_lane_matrix(bt, u, dst + w.slab_gu, FF, w.gu_row);
+    } else if (w.fitq_sp_gu) {
+      quant::vtq::pack_vtq_matrix_qp(static_cast<int>(w.t_gu), g, w.gu_row, dst, FF, H >> 7);
+      quant::vtq::pack_vtq_matrix_qp(static_cast<int>(w.t_gu), u, w.gu_row, dst + w.slab_gu, FF, H >> 7);
+    } else {
+      std::memcpy(dst, g, w.slab_gu);
+      std::memcpy(dst + w.slab_gu, u, w.slab_gu);
+    }
+    if (w.fitq_sp_dn)
+      quant::vtq::pack_vtq_matrix_qp(static_cast<int>(w.t_down), d, w.down_row, dst + 2 * w.slab_gu, H, FF >> 7);
+    else
+      std::memcpy(dst + 2 * w.slab_gu, d, w.slab_down);
+  }
   // the seeded VRAM set: direct DMA from registered host pool when already packed, else parallelized double-buffered bounce
   void copy_to_vram(const std::vector<Landing>& landed) {
     if (landed.empty()) return;
@@ -2493,7 +2526,9 @@ namespace vx::offload {
       const LayerBind& w = L[d.layer];
       const size_t b = static_cast<size_t>(w.blob);
       const size_t it = static_cast<size_t>(d.layer) * static_cast<size_t>(E) + static_cast<size_t>(d.expert);
-      const bool can_dma_pool = pool_pinned_ok && it < hex.size() && hex[it].blob != nullptr;
+      // Pinned host blobs use canonical order. Quadpair layers must pass through the packing bounce buffer.
+      const bool can_dma_pool = pool_pinned_ok && !w.fitq_sp_gu && !w.fitq_sp_dn &&
+                                it < hex.size() && hex[it].blob != nullptr;
       if (can_dma_pool) {
         pool_batch.add(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), hex[it].blob, b);
       } else {
@@ -2572,16 +2607,7 @@ namespace vx::offload {
                 if (qi >= batch_jobs.size()) break;
                 const PackJob& pj = batch_jobs[qi];
                 const LayerBind& w = L[pj.layer];
-                uint8_t* dst_h = batch_buf + pj.offset;
-                if (w.lane_from_canon) {
-                  const int bt = kern::lane::base(static_cast<int>(w.t_gu));
-                  kern::lane::to_lane_matrix(bt, w.gate_host + static_cast<int64_t>(pj.expert) * w.slab_gu, dst_h, FF, w.gu_row);
-                  kern::lane::to_lane_matrix(bt, w.up_host + static_cast<int64_t>(pj.expert) * w.slab_gu, dst_h + w.slab_gu, FF, w.gu_row);
-                } else {
-                  std::memcpy(dst_h, w.gate_host + static_cast<int64_t>(pj.expert) * w.slab_gu, w.slab_gu);
-                  std::memcpy(dst_h + w.slab_gu, w.up_host + static_cast<int64_t>(pj.expert) * w.slab_gu, w.slab_gu);
-                }
-                std::memcpy(dst_h + 2 * w.slab_gu, w.down_host + static_cast<int64_t>(pj.expert) * w.slab_down, w.slab_down);
+                pack_vram_expert(w, pj.expert, batch_buf + pj.offset);
               }
               {
                 std::lock_guard<std::mutex> lk(pack_mu);
@@ -2615,16 +2641,7 @@ namespace vx::offload {
               if (qi >= batch_jobs.size()) break;
               const PackJob& pj = batch_jobs[qi];
               const LayerBind& w = L[pj.layer];
-              uint8_t* dst_h = batch_buf + pj.offset;
-              if (w.lane_from_canon) {
-                const int bt = kern::lane::base(static_cast<int>(w.t_gu));
-                kern::lane::to_lane_matrix(bt, w.gate_host + static_cast<int64_t>(pj.expert) * w.slab_gu, dst_h, FF, w.gu_row);
-                kern::lane::to_lane_matrix(bt, w.up_host + static_cast<int64_t>(pj.expert) * w.slab_gu, dst_h + w.slab_gu, FF, w.gu_row);
-              } else {
-                std::memcpy(dst_h, w.gate_host + static_cast<int64_t>(pj.expert) * w.slab_gu, w.slab_gu);
-                std::memcpy(dst_h + w.slab_gu, w.up_host + static_cast<int64_t>(pj.expert) * w.slab_gu, w.slab_gu);
-              }
-              std::memcpy(dst_h + 2 * w.slab_gu, w.down_host + static_cast<int64_t>(pj.expert) * w.slab_down, w.slab_down);
+              pack_vram_expert(w, pj.expert, batch_buf + pj.offset);
             }
             {
               std::unique_lock<std::mutex> lk(pack_mu);
@@ -2634,16 +2651,7 @@ namespace vx::offload {
           } else {
             for (const PackJob& pj : cur_jobs) {
               const LayerBind& w = L[pj.layer];
-              uint8_t* dst_h = hb[cur] + pj.offset;
-              if (w.lane_from_canon) {
-                const int bt = kern::lane::base(static_cast<int>(w.t_gu));
-                kern::lane::to_lane_matrix(bt, w.gate_host + static_cast<int64_t>(pj.expert) * w.slab_gu, dst_h, FF, w.gu_row);
-                kern::lane::to_lane_matrix(bt, w.up_host + static_cast<int64_t>(pj.expert) * w.slab_gu, dst_h + w.slab_gu, FF, w.gu_row);
-              } else {
-                std::memcpy(dst_h, w.gate_host + static_cast<int64_t>(pj.expert) * w.slab_gu, w.slab_gu);
-                std::memcpy(dst_h + w.slab_gu, w.up_host + static_cast<int64_t>(pj.expert) * w.slab_gu, w.slab_gu);
-              }
-              std::memcpy(dst_h + 2 * w.slab_gu, w.down_host + static_cast<int64_t>(pj.expert) * w.slab_down, w.slab_down);
+              pack_vram_expert(w, pj.expert, hb[cur] + pj.offset);
             }
           }
         }
@@ -2993,9 +3001,9 @@ namespace vx::offload {
       }
       VX_CK(cudaGetLastError());
       vx::kern::launch_expert_gate_up(static_cast<int>(L[l].t_gu), hdr, cp, L[l].slab_gu, D.xdef + static_cast<int64_t>(sl) * MR * H,
-                                      def_dims, def_hbuf, R * NU, def_st, &def_canon);
+                                      def_dims, def_hbuf, R * NU, def_st, &def_canon, L[l].fitq_sp_gu);
       vx::kern::launch_expert_down(static_cast<int>(L[l].t_down), hdr, cp, L[l].slab_gu, L[l].down_row, def_hbuf, def_dims,
-                                   D.dc + sl * cells * H, R * NU, def_st);
+                                   D.dc + sl * cells * H, R * NU, def_st, L[l].fitq_sp_dn);
       VX_CK(cudaEventRecord(ev_def[static_cast<size_t>(sl)], def_st));
     }
   }

@@ -24,10 +24,14 @@ struct CublasCtx {
   size_t w_cap = 0;  // in 16-bit elements
   __half* x_f16 = nullptr;
   size_t x_cap = 0;  // in 16-bit elements (reused as __half or __nv_bfloat16)
+  __half* x_f16_graph = nullptr;
+  size_t x_graph_cap = 0;  // fixed non-resizable FP16 activation staging for CUDA-Graph-safe F16 cuBLAS
 };
 
 void cublas_init(CublasCtx& ctx, int dev, cudaStream_t s);
+void cublas_alloc_graph_x(CublasCtx& ctx, size_t elems);
 void cublas_destroy(CublasCtx& ctx);
+void launch_m5_deq_q8_0_to_f16(const void* W_q8, __half* dst_f16, int M, int K, cudaStream_t s);
 
 // ---- Dense Linear Projections (Q8_0, BF16, F16, F32 + all universal GGML quants) ----
 // Single source of truth for all GGML weight types natively supported by Mistral 5 CUDA linear & MoE kernels.
@@ -276,7 +280,15 @@ struct Ll8Peers8 {
   uint2* ptr[8] = {};
 };
 
+constexpr size_t kM5Ll8WrapBarBytes = 256ULL;  // trailing [arrive[8], cleared[8], wrap_gen] barrier block
+
 void launch_m5_bump_epoch(uint32_t* d_epoch, cudaStream_t s);
+
+// Increments *d_ll8_epoch by 1 (CUDA-Graph-safe) and on every 255-epoch LL16 ep8 wrap boundary
+// (255->256, 510->511, ..., 0x00FFFFFF->1) runs a 2-phase all-rank barrier + full LL16 upper-ring
+// zeroing pass before publishing the wrapped epoch.
+void launch_m5_bump_ll8_epoch(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
+                              uint32_t* d_epoch, size_t ll8_stride, cudaStream_t s);
 
 void launch_m5_ll8_allreduce(Ll8Peers8 peers, int rank, int world, bool is_host_ring,
                              const uint32_t* d_epoch, int sync_id, size_t ll8_stride,
@@ -379,6 +391,14 @@ void launch_m5_logits_topk(const float* logits, int R, int V_local, int v0, int 
                            cudaStream_t s, const int32_t* id_map = nullptr);
 
 void launch_m5_stream_trace(const float* streams, int D, float* out7, cudaStream_t s);
+
+// Portable on-GPU MXFP4 Row-Major <-> Neuron-Major Transpose + optional per-column L2 sum-of-squares (0 B spill).
+void launch_m5_mxfp4_transpose_nm(const uint8_t* d_src, int rows, int cols, uint8_t* d_dst,
+                                  float* d_out_col_ss, cudaStream_t s);
+
+// Batched portable on-GPU MXFP4 Row-Major <-> Neuron-Major Transpose (fuses up to 16 experts per full-GPU wave).
+void launch_m5_mxfp4_transpose_nm_batch(const uint8_t* const* d_srcs, uint8_t* const* d_dsts,
+                                        const int* rows_arr, int cols, int count, cudaStream_t s);
 
 // Synthetic GPU kernel self-check for Ampere Mistral 5 kernels (FITQ-128 T2..T5 exact/dp4a/IMMA,
 // Q8_0/BF16 routed experts, Ampere mma.m16n8k16 WY GDP prefill vs FP32 chain, Q8_0 LM head argmax, DSA top-k).

@@ -41,6 +41,9 @@
 
 #include "gpu/arch_policy.cuh"
 #include "kern/dense_tc2_v3.cuh"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_pdl.cuh"
+#endif
 
 namespace vx::kern::dense::tc2_16816 {
 
@@ -67,12 +70,12 @@ bool r16_enabled() {
 
 // VX_TC2_1LIMB: 1-limb FP16 activation packing for R=5..16 (packs 8 tokens into 1 m16n8k16 pass -> NP=1 for R=8,
 // NP=2 for R=16: 2x fewer MMAs, 2x smaller xsm, higher occupancy; R<=4 stays exact 2-limb since 4x2=8 fills N=8 for free).
-// Default ON on Ampere (CX_ARCH_PACK_AMPERE) in Default non-invariant mode (gated by gemv2_sm61_dp4a_flag() != 0).
+// Default ON on Ampere/Turing/Hopper in Default non-invariant mode (gated by gemv2_sm61_dp4a_flag() != 0).
 bool hi_only_enabled() {
   static const bool on = [] {
     const char* e = std::getenv("VX_TC2_1LIMB");
     if (e && *e) return std::atoi(e) != 0;
-#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING) || defined(CX_ARCH_PACK_HOPPER)
     return true;
 #else
     return false;
@@ -103,6 +106,59 @@ inline int device_cc() {
   const int cc = ::vx::gpu::device_arch_traits(dev).cc;
   devs.push_back({dev, cc});
   return cc;
+}
+
+inline bool hopper_w3_decode_v2_enabled() {
+  static const int env = [] {
+    const char* e = std::getenv("VX_HOPPER_W3_DECODE_V2");
+    return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 1;
+  }();
+  if (!env) return false;
+#if defined(CX_ARCH_PACK_HOPPER)
+  return ::vx::arch::hopper::is_hopper_sm90(device_cc());
+#else
+  return false;
+#endif
+}
+
+inline bool hopper_tc2_pdl_enabled() {
+#if defined(CX_ARCH_PACK_HOPPER)
+  return hopper_w3_decode_v2_enabled() && ::vx::arch::hopper::hopper_pdl_enabled();
+#else
+  return false;
+#endif
+}
+
+__device__ __forceinline__ void tc2_pdl_wait() {
+#if defined(CX_ARCH_PACK_HOPPER)
+  ::vx::arch::hopper::pdl_wait();
+#endif
+}
+
+__device__ __forceinline__ void tc2_pdl_launch_dependents() {
+#if defined(CX_ARCH_PACK_HOPPER)
+  ::vx::arch::hopper::pdl_launch_dependents();
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ T tc2_ld_act(const T* p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  return *p;  // Coherent load after Hopper pdl_wait() (never __ldg / LDG.NC on producer-written activations).
+#else
+  return __ldg(p);
+#endif
+}
+
+template <typename KernelFn, typename... Args>
+inline void tc2_launch_kernel(KernelFn kernel, dim3 grid, dim3 block, size_t smem, cudaStream_t st, Args&&... args) {
+#if defined(CX_ARCH_PACK_HOPPER)
+  if (hopper_tc2_pdl_enabled()) {
+    VX_CK(::vx::arch::hopper::launch_kernel_pdl(kernel, grid, block, smem, st, true, std::forward<Args>(args)...));
+    return;
+  }
+#endif
+  kernel<<<grid, block, smem, st>>>(std::forward<Args>(args)...);
 }
 
 __device__ __forceinline__ uint8_t srow_u8(const uint32_t* srow, int off) {
@@ -778,22 +834,14 @@ __global__ void __launch_bounds__(kThreads, (R_CAP <= 8) ? 4 : 3)
   const int sb0 = (s * nb) / S, sb1 = ((s + 1) * nb) / S, nsb = sb1 - sb0;
   const int nt_b = tb < ntiles ? (ntiles - 1 - tb) / tstep + 1 : 0;
   const int ni = nt_b * nsb;
-  if (ni <= 0 || nsb <= 0) return;
+  if (ni <= 0 || nsb <= 0) {
+    tc2_pdl_launch_dependents();
+    return;
+  }
 
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
   const int group_id = lane >> 2, t4 = lane & 3;
-  const int n = active_rows(a.hdr, a.rows, R_CAP);
-  if (n <= 0) return;
-
-  if (n < R_CAP) {
-    for (int i = static_cast<int>(threadIdx.x); i < (R_CAP - n) * kNB; i += kThreads) {
-      const int t = n + i / kNB;
-      const int b = i % kNB;
-      sm_d1[t][b] = 0.f;
-      sm_d2[t][b] = 0.f;
-    }
-  }
 
   uint32_t* wsm_warp = reinterpret_cast<uint32_t*>(tc2_sm) + warp * 16 * D::RS;
   struct Grp {
@@ -819,7 +867,24 @@ __global__ void __launch_bounds__(kThreads, (R_CAP <= 8) ? 4 : 3)
       if (lt < ntiles) lg = grp(lt);
     }
   };
+  // Issue static cold HBM3 weight loads BEFORE pdl_wait() to hide 346ns latency behind producer!
   load_next();
+  tc2_pdl_wait();
+
+  const int n = active_rows(a.hdr, a.rows, R_CAP);
+  if (n <= 0) {
+    tc2_pdl_launch_dependents();
+    return;
+  }
+
+  if (n < R_CAP) {
+    for (int i = static_cast<int>(threadIdx.x); i < (R_CAP - n) * kNB; i += kThreads) {
+      const int t = n + i / kNB;
+      const int b = i % kNB;
+      sm_d1[t][b] = 0.f;
+      sm_d2[t][b] = 0.f;
+    }
+  }
 
   const float* xs0 = a.x + static_cast<int64_t>(sb0) * D::QK;
   float* ws = tc2v3::g_tc2_ws[slot];
@@ -836,7 +901,7 @@ __global__ void __launch_bounds__(kThreads, (R_CAP <= 8) ? 4 : 3)
       for (int bt = warp; bt < n * kNB; bt += kWarps) {
         const int t = bt / kNB;
         const int b = bt - t * kNB;
-        const float y = __ldg(xb + static_cast<int64_t>(t) * a.ldx + b * 32 + lane);
+        const float y = tc2_ld_act(xb + static_cast<int64_t>(t) * a.ldx + b * 32 + lane);
         float d1 = 0.f, d2 = 0.f;
         tc2_quant32_2limb_warp(y, lane, &sm_q1[t][b * 8], &sm_q2[t][b * 8], d1, d2);
         if (lane == 0) {
@@ -961,6 +1026,7 @@ __global__ void __launch_bounds__(kThreads, (R_CAP <= 8) ? 4 : 3)
     ct += tstep;
     if (ct < ntiles) cg = grp(ct);
   }
+  tc2_pdl_launch_dependents();
 #else
   (void)a; (void)ep; (void)S; (void)slot;
   __trap();
@@ -1018,15 +1084,19 @@ static __device__ float g_tc2_xscl[kPrepXSlots][kPrepXMaxR];
 // Pre-convert [n, ncols] FP32 activations once into L2-resident scaled FP16 for wide persistent GEMVs (e.g. lm_head),
 // eliminating 3,880x redundant FP32->FP16 conversions + per-CTA full-K amax scans while keeping 0 extra SMEM.
 __global__ void __launch_bounds__(256) tc2_prep_xf16_kernel(
-    const WindowHeader* hdr, int rows, const float* __restrict__ x, int ldx, int ncols, int slot) {
+    const WindowHeader* hdr, int rows, const float* x, int ldx, int ncols, int slot) {
+  tc2_pdl_wait();
   const int n = active_rows(hdr, rows, kPrepXMaxR);
   const int t = static_cast<int>(blockIdx.x);
-  if (t >= n) return;
+  if (t >= n) {
+    tc2_pdl_launch_dependents();
+    return;
+  }
   const float* xr = x + static_cast<int64_t>(t) * ldx;
   const int n4 = ncols >> 2;
   float am = 0.f;
   for (int k4 = static_cast<int>(threadIdx.x); k4 < n4; k4 += 256) {
-    const float4 v = __ldg(reinterpret_cast<const float4*>(xr) + k4);
+    const float4 v = tc2_ld_act(reinterpret_cast<const float4*>(xr) + k4);
     am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
   }
   am = warp_max_pos_f32(am);
@@ -1050,7 +1120,7 @@ __global__ void __launch_bounds__(256) tc2_prep_xf16_kernel(
   const float inv = s_inv;
   __half* dst = g_tc2_xf16[slot] + static_cast<int64_t>(t) * ncols;
   for (int k4 = static_cast<int>(threadIdx.x); k4 < n4; k4 += 256) {
-    const float4 v = __ldg(reinterpret_cast<const float4*>(xr) + k4);
+    const float4 v = tc2_ld_act(reinterpret_cast<const float4*>(xr) + k4);
     const __half2 h0 = __floats2half2_rn(v.x * inv, v.y * inv);
     const __half2 h1 = __floats2half2_rn(v.z * inv, v.w * inv);
     uint2 uh;
@@ -1058,6 +1128,7 @@ __global__ void __launch_bounds__(256) tc2_prep_xf16_kernel(
     uh.y = *reinterpret_cast<const uint32_t*>(&h1);
     *reinterpret_cast<uint2*>(dst + 4 * k4) = uh;
   }
+  tc2_pdl_launch_dependents();
 }
 
 template <int F, int NP, class EP, bool HI_ONLY = false, bool FUSED_AM = false>
@@ -1090,12 +1161,14 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
   const int sb0 = (s * nb) / S, sb1 = ((s + 1) * nb) / S, nsb = sb1 - sb0;
   const int nt_b = tb < ntiles ? (ntiles - 1 - tb) / tstep + 1 : 0;
   const int ni = nt_b * nsb;
-  if (ni <= 0 || nsb <= 0) return;
+  if (ni <= 0 || nsb <= 0) {
+    tc2_pdl_launch_dependents();
+    return;
+  }
 
   const int KR = nsb * D::QK;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int group_id = lane >> 2, t4 = lane & 3;
-  const int n = active_rows(a.hdr, a.rows, kRowCap);
   if constexpr (kFusedAm) {
     if (am_v && lane < kRowCap) {
       s_amv[warp][lane] = -INFINITY;
@@ -1129,7 +1202,11 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
       if (lt < ntiles) lg = grp(lt);
     }
   };
+  // Issue read-only cold weight prefetch BEFORE pdl_wait() so Hopper overlaps HBM3 weight fetch with producer!
   load_next();
+  tc2_pdl_wait();
+
+  const int n = active_rows(a.hdr, a.rows, kRowCap);
 
   // 1. Per-token power-of-two activation scale across the CTA's K-slice [sb0 * QK, sb1 * QK).
   const float* xs0 = a.x + static_cast<int64_t>(sb0) * D::QK;
@@ -1159,7 +1236,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
 #pragma unroll
       for (int t = 0; t < kRowCap; ++t) {
         if (t < n) {
-          const float4 v = __ldg(reinterpret_cast<const float4*>(xs0 + static_cast<int64_t>(t) * a.ldx) + k4);
+          const float4 v = tc2_ld_act(reinterpret_cast<const float4*>(xs0 + static_cast<int64_t>(t) * a.ldx) + k4);
           am[t] = fmaxf(am[t], fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
         }
       }
@@ -1217,7 +1294,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
               for (int m = 0; m < 2 * NP; ++m) {
                 const int t = 4 * m + t_q;
                 uint2 uh = make_uint2(0u, 0u);
-                if (t < n) uh = __ldg(reinterpret_cast<const uint2*>(xh_sb + static_cast<int64_t>(t) * a.ncols) + k4_128);
+                if (t < n) uh = tc2_ld_act(reinterpret_cast<const uint2*>(xh_sb + static_cast<int64_t>(t) * a.ncols) + k4_128);
                 *reinterpret_cast<uint2*>(xsm + t * kXStride + 4 * k4_128) = uh;
               }
             } else {
@@ -1225,7 +1302,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
               for (int m = 0; m < 2 * NP; ++m) {
                 const int t = 4 * m + t_q;
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (t < n) v = __ldg(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_128);
+                if (t < n) v = tc2_ld_act(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_128);
                 const float inv = tc2_inv[t];
                 const __half2 h0 = __floats2half2_rn(v.x * inv, v.y * inv);
                 const __half2 h1 = __floats2half2_rn(v.z * inv, v.w * inv);
@@ -1240,7 +1317,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
             for (int m = 0; m < 2 * NP; ++m) {
               const int t = 4 * m + t_q;
               float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-              if (t < n) v = __ldg(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_128);
+              if (t < n) v = tc2_ld_act(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_128);
               const float inv = tc2_inv[t];
               const __half2 h0 = __floats2half2_rn(v.x * inv, v.y * inv);
               const __half2 h1 = __floats2half2_rn(v.z * inv, v.w * inv);
@@ -1256,7 +1333,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
           for (int m = 0; m < NP; ++m) {
             const int t = 4 * m + t_q;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (t < n) v = __ldg(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_128);
+            if (t < n) v = tc2_ld_act(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_128);
             const __nv_bfloat162 h0 = __floats2bfloat162_rn(v.x, v.y), h1 = __floats2bfloat162_rn(v.z, v.w);
             const float2 f0 = __bfloat1622float2(h0), f1 = __bfloat1622float2(h1);
             const __nv_bfloat162 l0 = __floats2bfloat162_rn(v.x - f0.x, v.y - f0.y);
@@ -1276,7 +1353,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
           for (int m = 0; m < NP; ++m) {
             const int t = 4 * m + t_q;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (t < n) v = __ldg(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_128);
+            if (t < n) v = tc2_ld_act(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_128);
             const float inv = tc2_inv[t];
             const float y0 = v.x * inv, y1 = v.y * inv, y2 = v.z * inv, y3 = v.w * inv;
             const __half2 h0 = __floats2half2_rn(y0, y1), h1 = __floats2half2_rn(y2, y3);
@@ -1300,7 +1377,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
           for (int m = 0; m < 2 * NP; ++m) {
             const int t = 2 * m + t_half;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (t < n) v = __ldg(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_lane);
+            if (t < n) v = tc2_ld_act(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_lane);
             const float inv = tc2_inv[t];
             const float y0 = v.x * inv, y1 = v.y * inv, y2 = v.z * inv, y3 = v.w * inv;
             float am_hi = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
@@ -1363,7 +1440,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
                 for (int m = 0; m < 4 * NP; ++m) {
                   const int t = 2 * m + t_half;
                   uint2 uh = make_uint2(0u, 0u);
-                  if (t < n) uh = __ldg(reinterpret_cast<const uint2*>(xh_sb + static_cast<int64_t>(t) * a.ncols) + k4_lane);
+                  if (t < n) uh = tc2_ld_act(reinterpret_cast<const uint2*>(xh_sb + static_cast<int64_t>(t) * a.ncols) + k4_lane);
                   *reinterpret_cast<uint2*>(xsm + t * kXStride + 4 * k4_lane) = uh;
                 }
               } else {
@@ -1371,7 +1448,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
                 for (int m = 0; m < 4 * NP; ++m) {
                   const int t = 2 * m + t_half;
                   float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                  if (t < n) v = __ldg(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_lane);
+                  if (t < n) v = tc2_ld_act(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_lane);
                   const float inv = tc2_inv[t];
                   const __half2 h0 = __floats2half2_rn(v.x * inv, v.y * inv);
                   const __half2 h1 = __floats2half2_rn(v.z * inv, v.w * inv);
@@ -1386,7 +1463,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
               for (int m = 0; m < 4 * NP; ++m) {
                 const int t = 2 * m + t_half;
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (t < n) v = __ldg(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_lane);
+                if (t < n) v = tc2_ld_act(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_lane);
                 const float inv = tc2_inv[t];
                 const __half2 h0 = __floats2half2_rn(v.x * inv, v.y * inv);
                 const __half2 h1 = __floats2half2_rn(v.z * inv, v.w * inv);
@@ -1410,7 +1487,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
             for (int m = 0; m < 2 * NP; ++m) {
               const int t = 2 * m + t_half;
               float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-              if (t < n) v = __ldg(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_lane);
+              if (t < n) v = tc2_ld_act(reinterpret_cast<const float4*>(xb + static_cast<int64_t>(t) * a.ldx) + k4_lane);
               const float inv = tc2_inv[t];
               const float y0 = v.x * inv, y1 = v.y * inv, y2 = v.z * inv, y3 = v.w * inv;
               const __half2 h0 = __floats2half2_rn(y0, y1), h1 = __floats2half2_rn(y2, y3);
@@ -2126,6 +2203,7 @@ __global__ void __launch_bounds__(kThreads, (NP >= 4) ? 2 : ((NP == 2) ? 3 : 4))
       }
     }
   }
+  tc2_pdl_launch_dependents();
 #else
   (void)a;
   (void)ep;
@@ -2148,19 +2226,22 @@ inline constexpr size_t smem_bytes(int np) {
 inline int splits(int ncols, int total_rows, int qk = 256, int row_cap = 8, int np_override = 0) {
   const int nb = ncols / qk;
   const int ntiles = (total_rows + kRows - 1) / kRows;
-  if (nb <= 1 || (nb <= 5 && ntiles >= 16) || ntiles <= 0 || ntiles > tc2v3::kTc2MaxTiles || total_rows > 24576)
-    return 1;
   const int sms = ::vx::kern::dense::tc2_sms();
+  const bool hop_short_k_split = hopper_w3_decode_v2_enabled() && sms >= 100 && nb >= 2 && ntiles < sms;
+  if (nb <= 1 || (!hop_short_k_split && nb <= 5 && ntiles >= 16) || ntiles <= 0 || ntiles > tc2v3::kTc2MaxTiles ||
+      total_rows > 24576)
+    return 1;
   const int bps_est = (np_override > 0) ? ((np_override >= 4) ? 2 : (np_override == 2 ? 3 : 4))
                                         : ((row_cap > 8) ? 2 : (row_cap > 4 ? 3 : 4));
   const int slots = std::max(1, bps_est * sms);
   if (ntiles >= slots) return 1;
   const int64_t rc = static_cast<int64_t>(std::max(1, row_cap));
   const int ws_cap = static_cast<int>(tc2v3::kTc2WsFloats / (rc * std::max(1, total_rows)));
-  const int max_s = std::min(8, std::min(std::max(1, nb / 2), std::max(1, ws_cap)));
-#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
-  // Wave-aware Split-K optimizer for 108-SM GA100 / Ampere:
-  // Eliminates tail-wave quantization (e.g. 2560x10240 R=8 picks S=2 -> 320<=324 CTAs in 1 wave instead of S=3 -> 2 waves).
+  const int k_cap = (hop_short_k_split && ntiles * 2 <= sms) ? nb : std::max(1, nb / 2);
+  const int max_s = std::min(8, std::min(k_cap, std::max(1, ws_cap)));
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING) || defined(CX_ARCH_PACK_HOPPER)
+  // Wave-aware Split-K optimizer for 108-SM GA100 / 132-SM Hopper:
+  // Eliminates tail-wave quantization and saturates all 132 H100 SMs on short-K projections (e.g. w.down_sh nb=4, ntiles=32 -> S=4, 128 CTAs).
   int best_s = 1;
   double best_cost = static_cast<double>(nb);
   int prev_ceil = nb;
@@ -2309,15 +2390,15 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
                                 ? ::vx::kern::dense::tc2_bps_cap_tls()
                                 : bps;
         const int max_per_s = std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S);
-#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING) || defined(CX_ARCH_PACK_HOPPER)
         const int per_s = (ntiles <= 2 * max_per_s) ? ntiles : max_per_s;
 #else
         const int per_s = std::min(ntiles, max_per_s);
 #endif
         const int grid = per_s * S;
-        if (r_cap == 4) tc2_q8_imma16832_kernel<F, 4, EP><<<grid, kThreads, smem, st>>>(a, ep, S, slot);
-        else if (r_cap == 8) tc2_q8_imma16832_kernel<F, 8, EP><<<grid, kThreads, smem, st>>>(a, ep, S, slot);
-        else tc2_q8_imma16832_kernel<F, 16, EP><<<grid, kThreads, smem, st>>>(a, ep, S, slot);
+        if (r_cap == 4) tc2_launch_kernel(tc2_q8_imma16832_kernel<F, 4, EP>, dim3(grid), dim3(kThreads), smem, st, a, ep, S, slot);
+        else if (r_cap == 8) tc2_launch_kernel(tc2_q8_imma16832_kernel<F, 8, EP>, dim3(grid), dim3(kThreads), smem, st, a, ep, S, slot);
+        else tc2_launch_kernel(tc2_q8_imma16832_kernel<F, 16, EP>, dim3(grid), dim3(kThreads), smem, st, a, ep, S, slot);
         return grid;
       }
     }
@@ -2339,7 +2420,7 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
                                 ? ::vx::kern::dense::tc2_bps_cap_tls()
                                 : bps;
         const int max_per_s = std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S);
-#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING) || defined(CX_ARCH_PACK_HOPPER)
         int per_s = (ntiles <= 2 * max_per_s) ? ntiles : max_per_s;
 #else
         int per_s = std::min(ntiles, max_per_s);
@@ -2347,13 +2428,13 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
         if (am_v && S == 1 && max_parts > 0) per_s = std::min(per_s, max_parts);
         const int grid = per_s * S;
         if (do_prep_x) {
-          tc2_prep_xf16_kernel<<<row_cap, 256, 0, st>>>(a.hdr, a.rows, a.x, a.ldx, a.ncols, slot);
+          tc2_launch_kernel(tc2_prep_xf16_kernel, dim3(row_cap), dim3(256), 0, st, a.hdr, a.rows, a.x, a.ldx, a.ncols, slot);
         }
         const int fp4_mode = (fp4_mode_override >= 0) ? fp4_mode_override : sm120_fp4_tc_mode();
         float* const pass_amv = (S == 1) ? am_v : nullptr;
         int32_t* const pass_ami = (S == 1) ? am_i : nullptr;
-        if (np == 1) tc2_16816_kernel<F, 1, EP, true, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, do_prep_x, pass_amv, pass_ami);
-        else tc2_16816_kernel<F, 2, EP, true, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, do_prep_x, pass_amv, pass_ami);
+        if (np == 1) tc2_launch_kernel(tc2_16816_kernel<F, 1, EP, true, FUSED_AM>, dim3(grid), dim3(kThreads), smem, st, a, ep, S, slot, fp4_mode, do_prep_x, pass_amv, pass_ami);
+        else tc2_launch_kernel(tc2_16816_kernel<F, 2, EP, true, FUSED_AM>, dim3(grid), dim3(kThreads), smem, st, a, ep, S, slot, fp4_mode, do_prep_x, pass_amv, pass_ami);
         return grid;
       }
     }
@@ -2374,7 +2455,7 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
                             ? ::vx::kern::dense::tc2_bps_cap_tls()
                             : bps;
     const int max_per_s = std::max(1, bps_run * ::vx::kern::dense::tc2_sms() / S);
-#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING)
+#if defined(CX_ARCH_PACK_AMPERE) || defined(CX_ARCH_PACK_TURING) || defined(CX_ARCH_PACK_HOPPER)
     // Avoid static 2x tail-chaining when ntiles slightly exceeds max_per_s (e.g. 2560x12288 R=8: 192 vs 162 ->
     // launching all 192*2=384 CTAs lets hardware dynamically schedule the 60 tail CTAs instead of 2x serializing 30 CTAs).
     int per_s = (ntiles <= 2 * max_per_s) ? ntiles : max_per_s;
@@ -2386,9 +2467,9 @@ inline int launch_f_ret_grid(const GemvArgs& a, int T, cudaStream_t st, const EP
     const int fp4_mode = (fp4_mode_override >= 0) ? fp4_mode_override : sm120_fp4_tc_mode();
     float* const pass_amv = (S == 1) ? am_v : nullptr;
     int32_t* const pass_ami = (S == 1) ? am_i : nullptr;
-    if (np == 1) tc2_16816_kernel<F, 1, EP, false, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
-    else if (np == 2) tc2_16816_kernel<F, 2, EP, false, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
-    else if constexpr (Ok16816R16<F>::value) tc2_16816_kernel<F, 4, EP, false, FUSED_AM><<<grid, kThreads, smem, st>>>(a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
+    if (np == 1) tc2_launch_kernel(tc2_16816_kernel<F, 1, EP, false, FUSED_AM>, dim3(grid), dim3(kThreads), smem, st, a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
+    else if (np == 2) tc2_launch_kernel(tc2_16816_kernel<F, 2, EP, false, FUSED_AM>, dim3(grid), dim3(kThreads), smem, st, a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
+    else if constexpr (Ok16816R16<F>::value) tc2_launch_kernel(tc2_16816_kernel<F, 4, EP, false, FUSED_AM>, dim3(grid), dim3(kThreads), smem, st, a, ep, S, slot, fp4_mode, false, pass_amv, pass_ami);
     return grid;
   }
   return 0;

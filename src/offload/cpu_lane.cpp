@@ -598,7 +598,9 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
   const bool fitq_i8_allowed =
       cfg_.act_q8_fitq && fitq_cpu_i8_env_on() && cfg_.accum == cpu::Accum::F32 && cpu::is_x86_simd(isa_);
   const bool use_fitq_i8_gu =
-      fitq_i8_allowed && !gw.r4 && quant::fitq::is_fitq(static_cast<int>(base_gu)) && (H_ % 128) == 0;
+      fitq_i8_allowed && !gw.r4 &&
+      (quant::fitq::is_fitq(static_cast<int>(base_gu)) || ggml_is_vxq2(base_gu) || ggml_is_atxq(base_gu)) &&
+      (H_ % 128) == 0;
   if (use_fitq_i8_gu) {
     path |= kPathQ8;
     cpu::chunk_gate_up_q8(isa_, gw, nn, H_, x, ldx, T, hbuf, nn);
@@ -633,7 +635,9 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
   }
 #endif
   const bool use_fitq_i8_dn =
-      fitq_i8_allowed && quant::fitq::is_fitq(static_cast<int>(f.t_down)) && (nn % 128) == 0;
+      fitq_i8_allowed &&
+      (quant::fitq::is_fitq(static_cast<int>(f.t_down)) || ggml_is_vxq2(f.t_down) || ggml_is_atxq(f.t_down)) &&
+      (nn % 128) == 0;
   if (use_fitq_i8_dn) {
     path |= kPathQ8;
     cpu::chunk_down_q8(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo);

@@ -2153,6 +2153,11 @@
         ep.max_nodes = std::min<int32_t>(ep.max_nodes, ctx_room);
         if (ep.burst_max_nodes > ctx_room) ep.burst_max_nodes = ctx_room <= 3 ? 0 : ctx_room;
       }
+      if (ep.hard_max_draft >= 0) {
+        ep.max_depth = std::min<int32_t>(ep.max_depth, ep.hard_max_draft);
+        ep.max_nodes = std::min<int32_t>(ep.max_nodes, ep.hard_max_draft);
+        if (ep.burst_max_nodes > ep.hard_max_draft) ep.burst_max_nodes = ep.hard_max_draft;
+      }
     }
     if (pw_overlap()) {  // L1: the accepted successor's chain is already in flight
       if (N != 1) pw_require_idle();
@@ -6852,8 +6857,25 @@ uint64_t SpecEngine::prefix_compat_hash() const {
         mix_u64(dh);
       }
     }
+    // Packed weights can select different reductions. Hash actual placement,
+    // including partial QP coverage, since the environment alone cannot predict it.
+#if defined(CX_ARCH_PACK_VOLTA)
+    if (E.dense_q8s_active) mix_u64(0x5138530000000001ULL);
+    for (size_t l = 0; l < E.L.size(); ++l) {
+      const auto& w = E.L[l];
+      if (!w.fitq_sp_gu && !w.fitq_sp_dn) continue;
+      mix_u64(0x5654515100000000ULL | (static_cast<uint64_t>(l) << 2) |
+              (w.fitq_sp_gu ? 1ULL : 0ULL) | (w.fitq_sp_dn ? 2ULL : 0ULL));
+    }
+#endif
     // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill/Dense-R/Far settings
     mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
+#if defined(CX_ARCH_PACK_VOLTA)
+    // Keep persisted prefixes from the lossy VTQ activation path separate.
+    if (kern::hc3::volta_vtq_hc3_allowed(E.cfg.card, E.cfg.sel) && vx::kern::hc3::env_on()) {
+      mix_u64(0x5654514843330001ULL);
+    }
+#endif
     const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, E.cfg.card.cc_major, E.cfg.card.cc_minor, /*throw_on_invalid=*/false);
     mix_u64(gpu::pf_compute_env_compat_hash(E.cfg.sel, E.pf_r_gemm_on, E.pf_r_max_rows, pf_hi_dense64,
                                             E.cfg.card.cc_major, E.cfg.card.cc_minor));
