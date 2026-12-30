@@ -12,6 +12,7 @@
 #include "kern/dense_expert.cuh"
 #include "kern/expert_lane_layout.h"
 #include "kern/ops.cuh"
+#include "kern/skinny_moe_policy.h"
 #include "quant/fitq.h"
 
 namespace vx::kern::hc3 {
@@ -64,6 +65,12 @@ inline Scratch make_scratch(Alloc&& alloc, int max_rows, const Dims& d) {
   sc.hq2 = static_cast<block_q8_1*>(alloc(max_cells * d.ff / 32 * sizeof(block_q8_1)));
   return sc;
 }
+
+#if defined(CX_ARCH_PACK_VOLTA)
+bool launch_volta_vtq_qp(int gu, int dn, const exec::WindowHeader* hdr, const uint64_t* ptr,
+                         int64_t slab, const float* x, const Dims& d, float* out, int cells,
+                         const Scratch& sc, cudaStream_t stream, int sm_count = 0);
+#endif
 
 extern int g_expert_hc3;
 

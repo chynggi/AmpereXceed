@@ -854,8 +854,8 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
 #undef XPVQ
       default: break;
     }
-    if (av.fitq_prerot != 0)
-      fail("prefill: fitq_prerot set without active VTQ T64 kernel for {}", ggml_type_name(type));
+    if (av.fitq_prerot != 0 || av.fitq_sp != 0)
+      fail("prefill: fitq_prerot / fitq_sp set without active VTQ T64 kernel for {}", ggml_type_name(type));
   }
   if (lane::is_nl3(static_cast<int>(type)) || lane::is_nl4(static_cast<int>(type))) {
     if (a.K != quant::nl3::kCols || a.M <= 0 || a.M % 4)

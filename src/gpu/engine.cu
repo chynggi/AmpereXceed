@@ -74,6 +74,7 @@ namespace vx::gpu {
 void pf_init_gemm_tables();
 void pf_prepare_smem_for_capture();
 void pf_launch(uint32_t type, const kern::PfGemmArgs& a, dim3 grid, cudaStream_t s);
+void pf_launch_hc_q8s(const kern::PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s);
 void kcheck_init_device_tables();
 void engine_set_fast_fp32_math(bool enable) { vx::kern::set_fast_fp32_math_device(enable); }
 void engine_init_device_tables() {
@@ -784,6 +785,18 @@ void engine_kcheck_pack_hc_q8s(const uint8_t* dn_q8, uint8_t* dn_q8s, const uint
   const int M = H / 8;
   kern::dense::p15::pack_q8_to_q8s_down(dn_q8, dn_q8s, M, K);
   kern::dense::p15::pack_q8_to_q8s_up(up_q8, up_q8s, K, M);
+}
+
+// the Volta Tensor Core GEMV of T_Q8S matrices at any R <= 16 (below l1x_q8s_min_r too); false on other cards
+bool engine_kcheck_launch_l1x_q8s(const kern::GemvArgs& a, int R, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_VOLTA)
+  if (kern::dense::p15::current_device_cc() == 70) {
+    kern::dense::p15::volta::l1x_launch_q8s(a, R, st);
+    return true;
+  }
+#endif
+  (void)a; (void)R; (void)st;
+  return false;
 }
 
 bool engine_kcheck_launch_hc_q8s(

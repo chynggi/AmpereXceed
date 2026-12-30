@@ -26,6 +26,9 @@
 
 #include "ds41/ds41_cpu_moe.h"
 #include "ds41/ds41_kernels.cuh"
+#if defined(CX_ARCH_PACK_HOPPER)
+#include "arch/hopper/hopper_ds41_sm90.h"
+#endif
 #include "platform/ram_probe.h"
 #include "quant/nvfp4.h"
 #include "quant/vtq.h"
@@ -2251,10 +2254,9 @@ bool GpuExpertPool::init(int device_id, int l_begin, int l_end, const VxdsShard&
             }
           }
         }
-        // Pack #DS2B: Parallelize CPU-heavy Vtq3Fast packing (up to 12 threads/NUMA shard) while keeping lockstep
-        // strided file-order access (cuts 2-NUMA EPYC 9554 cold startup from ~6 min down to ~20 s!).
-        const int per_shard_th =
-            (use_vtq3_fast || use_vtq2_fast) ? std::clamp(cpu_moe_num_threads() / std::max(1, n_numa), 1, 12) : 1;
+        // Parallelize BOTH VtqFast packing AND canonical cold-arena memcpy/first-touch page faults across
+        // up to 12 threads/NUMA shard (cuts 1-NUMA H100 140 GiB cold startup from ~232 s down to ~25-35 s!).
+        const int per_shard_th = std::clamp(cpu_moe_num_threads() / std::max(1, n_numa), 1, 12);
         const size_t kCopyWave = incr_evict_src ? 512ULL : cold_idxs.size();
         for (size_t c0 = 0; c0 < cold_idxs.size(); c0 += kCopyWave) {
           const size_t c1 = std::min(cold_idxs.size(), c0 + kCopyWave);
@@ -2622,19 +2624,23 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
   cpu_cold.clear();
   gpu_cold.clear();
 
-  const bool is_ada_or_newer = (cc_major_ >= 12) || (cc_major_ == 8 && cc_minor_ >= 9);
-  const double gpu_pf_ref_ms = (cc_major_ >= 12) ? bw_gpu_pf_ms : ((std::getenv("VXDS_BW_GPU_MS") != nullptr) ? bw_gpu_pf_ms : 0.55);
-  const double gpu_dec_ref_ms = (cc_major_ >= 12) ? bw_gpu_dec_ms : ((std::getenv("VXDS_BW_GPU_DEC_MS") != nullptr) ? bw_gpu_dec_ms : 0.55);
+  const bool is_ada_or_newer = (cc_major_ >= 9) || (cc_major_ == 8 && cc_minor_ >= 9);
+  const double gpu_pf_ref_ms = (cc_major_ >= 12) ? bw_gpu_pf_ms : ((std::getenv("VXDS_BW_GPU_MS") != nullptr) ? bw_gpu_pf_ms : ((cc_major_ >= 9) ? 0.48 : 0.55));
+  const double gpu_dec_ref_ms = (cc_major_ >= 12) ? bw_gpu_dec_ms : ((std::getenv("VXDS_BW_GPU_DEC_MS") != nullptr) ? bw_gpu_dec_ms : ((cc_major_ >= 9) ? 0.68 : 0.55));
 
   const bool use_bw_pf_balance =
       (cc_major_ >= 8) && defer_gpu_cold && !skip_cpu_cold_dispatch && (max_cpu_nt > 0) &&
       (M >= 128) && !cpu_nt_explicit && (pf_cpu_nt_env < 0) && (override_cpu_max_nt < 0);
-  // Decode GPU steal defaults OFF on single-GPU Blackwell (bouncing 13.8 MB through memcpy+H2D burns 3x DRAM
-  // bandwidth vs CPU Vtq3Fast VNNI's 1x read); still opt-in via VXDS_DECODE_GPU_COLD=1 for high-nt sweeps.
+  // Decode GPU steal defaults OFF on high-core Vtq3Fast hosts (where CPU VNNI reads 1x DRAM vs 3x for copy+H2D),
+  // but auto-activates on single-GPU Hopper+ (`cc_major >= 9`) for DSpark/multi-slot (`M >= 3`) when CPU runs
+  // canonical VTQ on <=32 threads so PCIe Gen4/Gen5 overlaps concurrently with CPU cold execution.
+  const bool auto_hopper_dec_steal =
+      (dec_gpu_cold_env < 0) && (cc_major_ >= 9) && (M >= 3) &&
+      !has_vtq3_fast_ && (cpu_moe_num_threads() <= 32);
   const bool use_bw_dec_balance =
       is_ada_or_newer && defer_gpu_cold && !skip_cpu_cold_dispatch && (max_cpu_nt > 0) &&
       (M <= Config::kMaxSpecWindow) && !cpu_nt_explicit && (ep_size_ == 1) &&
-      (dec_gpu_cold_env > 0);
+      ((dec_gpu_cold_env > 0) || auto_hopper_dec_steal);
 
   if (use_bw_pf_balance || use_bw_dec_balance) {
     thread_local std::vector<Group*> active_cold;
@@ -2656,9 +2662,17 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
         }
         return has_host_copy(idx);
       };
+      static const bool bw_cpu_base_explicit = (std::getenv("VXDS_BW_CPU_MS") != nullptr);
+      static const bool bw_cpu_slope_explicit = (std::getenv("VXDS_BW_CPU_SLOPE_MS") != nullptr);
+      const int bal_cpu_thr = std::max(1, cpu_moe_num_threads());
+      const double bal_thr_sc = (bal_cpu_thr < 64) ? std::min(3.0, 64.0 / static_cast<double>(bal_cpu_thr)) : 1.0;
       auto est_cpu = [&](int idx, int nt) -> double {
         const double sc = std::max(0.4, static_cast<double>(expert_slabs_[static_cast<size_t>(idx)]) / 13824000.0);
-        return (bw_cpu_base_ms + bw_cpu_slope_ms * static_cast<double>(nt)) * sc;
+        const auto& st_e = striped_slabs_[static_cast<size_t>(idx)];
+        const bool is_fast = st_e.vtq3_fast || st_e.vtq2_fast;
+        const double c_base = bw_cpu_base_explicit ? bw_cpu_base_ms : (is_fast ? bw_cpu_base_ms : (0.190 * bal_thr_sc));
+        const double c_slope = bw_cpu_slope_explicit ? bw_cpu_slope_ms : (is_fast ? bw_cpu_slope_ms : (0.028 * bal_thr_sc));
+        return (c_base + c_slope * static_cast<double>(nt)) * sc;
       };
       auto est_gpu = [&](int idx, int nt) -> double {
         const double sc = std::max(0.4, static_cast<double>(expert_slabs_[static_cast<size_t>(idx)]) / 13824000.0);
@@ -2848,9 +2862,17 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     max_tok_pairs_ = new_pairs;
   }
 
-  // Wave D Zero-OOM Bounded Intermediate Scratch: soft-cap scratch_inter_dev_ at 2048 rows (~18 MiB) so
-  // super-chunk prefill (M=4096) NEVER OOMs even at 100.0% VRAM residency, sub-batching hot experts cleanly!
-  constexpr int kScratchInterSoftCap = 2048;
+  // Wave D Zero-OOM Bounded Intermediate Scratch: soft-cap scratch_inter_dev_ at 2048 rows (~18 MiB) on
+  // small/medium GPUs so super-chunk prefill NEVER OOMs at 100% VRAM; on Hopper sm_90a with native VTQ
+  // WGMMA active (80-141 GiB), raise soft-cap to 8192 rows (~64 MiB, with automatic halving fallback on OOM)
+  // so 16K prefill launches large 132-SM-saturating batched WGMMA grids instead of fragmenting sub-batches.
+  const bool hop_wgmma_vtq_active =
+#if defined(CX_ARCH_PACK_HOPPER)
+      !strict_lossless_ && vx::arch::hopper::hopper_ds41_wgmma_moe_active(dev_);
+#else
+      false;
+#endif
+  const int kScratchInterSoftCap = hop_wgmma_vtq_active ? 8192 : 2048;
   const int want_scratch = std::max(max_ntok, std::min(need_pairs, kScratchInterSoftCap));
   if (want_scratch > max_scratch_toks_) {
     cudaStreamSynchronize(compute_stream);
@@ -3093,7 +3115,15 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     dt_batches[di].clear();
     hot_vtq_cublas[di].clear();
   }
-  const int vtq_cublas_min = kern::vtq_cublas_min_nt();
+  static const bool vtq_cublas_min_explicit = []() {
+    const char* e = std::getenv("VXDS_VTQ_CUBLAS_MIN_NT");
+    return (e != nullptr && *e != '\0');
+  }();
+  // On Hopper sm_90a with native INT8 WGMMA active, keep nt >= 17 hot VTQ experts INSIDE dt_batches so
+  // hopper_ds41_try_vtq_moe_batched launches 132-SM-saturating batched grids instead of 10,000+ single-expert
+  // 32-CTA launches (still respects explicit VXDS_VTQ_CUBLAS_MIN_NT override for A/B).
+  const int vtq_cublas_min =
+      (hop_wgmma_vtq_active && !vtq_cublas_min_explicit) ? 0 : kern::vtq_cublas_min_nt();
   const int scr_cap = std::max(1, max_scratch_toks_);
   int write_i = 0;
   for (int di = 0; di < kNumExpertBuckets; ++di) {
@@ -3132,7 +3162,13 @@ void GpuExpertPool::dispatch_layer_moe(int layer_id, const __half* x_dev,
     if (max_nt_dt >= 2 && max_nt_dt <= merge_cap) {
       emit_sub_batches([](int) { return true; });
     } else if (is_vtq_dt) {
-      auto nt_bucket = [](int nt) -> int {
+      auto nt_bucket = [hop_wgmma_vtq_active](int nt) -> int {
+        if (hop_wgmma_vtq_active) {
+          if (nt <= 1) return 0;
+          if (nt <= 7) return 1;
+          if (nt <= 32) return 2;  // BN=32 Hopper INT8 WGMMA batched
+          return 3;                // BN=64 Hopper INT8 WGMMA batched
+        }
         if (nt <= 1) return 0;
         if (nt <= 8) return 1;
         if (nt <= 16) return 2;

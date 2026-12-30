@@ -1203,34 +1203,47 @@ void test_bundled_asset_and_ds41_plan() {
   require_true(res_large.resident_experts > res_small.resident_experts,
                "P1-08: 8x32 holds strictly more VRAM experts than 2x16");
 
-  // Monotonicity with --ctx and Codex R3/R5 P1-01 --slots (1 active GPU KV + (slots-1) steady host RAM snapshots + 1 swap-in-flight snapshot when slots>1, [1, 8])
+  // Monotonicity with --ctx and multi-slot resident KV + host RAM snapshot billing ([1, 16])
   Ds41PlanRequest req_large_s4 = req_large;
   req_large_s4.slots = 4;
+  req_large_s4.resident_kv_slots_override = 1;
   const Ds41PlanResult res_large_s4 = plan_deepseek_v41(req_large_s4);
   const uint64_t snap_large = ds41_host_kv_snapshot_bytes(req_large.ctx, req_large.max_chunk, false);
-  require_true(res_large_s4.ok && res_large_s4.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes &&
+  require_true(res_large_s4.ok && res_large_s4.resident_kv_slots == 1 &&
+                   res_large_s4.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes &&
                    res_large.ram_kv_snapshot_bytes == 0ULL && res_large.ram_kv_swap_snapshot_bytes == 0ULL &&
                    res_large_s4.ram_kv_snapshot_bytes == 3ULL * snap_large &&
                    res_large_s4.ram_kv_swap_snapshot_bytes == snap_large &&
                    res_large_s4.ram_required_bytes ==
                        res_large.ram_required_bytes + res_large_s4.ram_kv_snapshot_bytes +
                            res_large_s4.ram_kv_swap_snapshot_bytes,
-               "P1-01(R3/R5): --slots 4 keeps 1 active GPU KV and budgets 3 steady + 1 swap host RAM snapshots");
+               "P1-01(R3/R5): --slots 4 with resident_kv_slots=1 budgets 3 steady + 1 swap host RAM snapshots");
   Ds41PlanRequest req_large_s8 = req_large;
   req_large_s8.slots = 8;
+  req_large_s8.resident_kv_slots_override = 1;
   const Ds41PlanResult res_large_s8 = plan_deepseek_v41(req_large_s8);
-  require_true(res_large_s8.ok && res_large_s8.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes &&
+  require_true(res_large_s8.ok && res_large_s8.resident_kv_slots == 1 &&
+                   res_large_s8.gpus[0].kv_bytes == res_large.gpus[0].kv_bytes &&
                    res_large_s8.ram_kv_snapshot_bytes == 7ULL * snap_large &&
                    res_large_s8.ram_kv_swap_snapshot_bytes == snap_large &&
                    res_large_s8.ram_required_bytes ==
                        res_large.ram_required_bytes + res_large_s8.ram_kv_snapshot_bytes +
                            res_large_s8.ram_kv_swap_snapshot_bytes,
-               "P1-01(R3/R5): --slots 8 keeps 1 active GPU KV and budgets 7 steady + 1 swap host RAM snapshots");
-  Ds41PlanRequest req_bad_s9 = req_large;
-  req_bad_s9.slots = 9;
-  const Ds41PlanResult res_bad_s9 = plan_deepseek_v41(req_bad_s9);
-  require_true(!res_bad_s9.ok && res_bad_s9.error.find("[1, 8]") != std::string::npos,
-               "P1-01(R3): --slots 9 must be rejected to match Ds41Backend [1, 8] limit");
+               "P1-01(R3/R5): --slots 8 with resident_kv_slots=1 budgets 7 steady + 1 swap host RAM snapshots");
+  Ds41PlanRequest req_large_s16 = req_large;
+  req_large_s16.slots = 16;
+  req_large_s16.resident_kv_slots_override = 0;
+  const Ds41PlanResult res_large_s16 = plan_deepseek_v41(req_large_s16);
+  require_true(res_large_s16.ok && res_large_s16.resident_kv_slots == 16 &&
+                   res_large_s16.gpus[0].kv_bytes > res_large.gpus[0].kv_bytes &&
+                   res_large_s16.ram_kv_snapshot_bytes == 0ULL &&
+                   res_large_s16.ram_kv_swap_snapshot_bytes == 0ULL,
+               "C11B: --slots 16 is accepted and auto-selects 16 resident KV slots on 8x32 GiB @ 32K");
+  Ds41PlanRequest req_bad_s17 = req_large;
+  req_bad_s17.slots = 17;
+  const Ds41PlanResult res_bad_s17 = plan_deepseek_v41(req_bad_s17);
+  require_true(!res_bad_s17.ok && res_bad_s17.error.find("[1, 16]") != std::string::npos,
+               "C11B: --slots 17 must be rejected to match Ds41Backend [1, 16] limit");
   Ds41PlanRequest req_bad_s0 = req_large;
   req_bad_s0.slots = 0;
   require_true(!plan_deepseek_v41(req_bad_s0).ok, "P1-01(R3): --slots 0 must be rejected");
@@ -1707,6 +1720,7 @@ void test_codex_r3_safety_and_planner_regressions() {
       preq_dup.include_dspark = false;
       preq_dup.ctx = 131072;
       preq_dup.slots = 8;
+      preq_dup.resident_kv_slots_override = 1;
       const Ds41PlanResult r_dup = plan_deepseek_v41(preq_dup);
       const uint64_t single_snap = ds41_host_kv_snapshot_bytes(preq_dup.ctx, preq_dup.max_chunk, false);
       const uint64_t l20_dup_bytes =
@@ -1718,8 +1732,8 @@ void test_codex_r3_safety_and_planner_regressions() {
                    "P1-01(R4/R5): 6x Hybrid Pre+TP4+Post at ctx=131072 slots=8 includes 7x steady + 1x swap duplicated L20 KV source");
     }
 
-    // 7b) Codex R5 P1-01: Peak concurrent swap-in-flight snapshot RAM (N snapshots during swap when slots > 1)
-    //     VXDS_FORCE_PP=1, 8x32 GiB VRAM, 32 GiB RAM, ctx=524288, slots=8, chunk=512, --no-drafter:
+    // 7b) Codex R5 P1-01: Peak concurrent swap-in-flight snapshot RAM (N snapshots during swap when slots > resident_kv_slots)
+    //     VXDS_FORCE_PP=1, 8x32 GiB VRAM, 32 GiB RAM, ctx=524288, slots=8, chunk=512, --no-drafter, resident_kv_slots=1:
     //     7 steady snapshots (~30.79 GiB) + 1 GiB staging fits 32 GiB, but peak swap holds 8 snapshots (~35.19 GiB) -> INFEASIBLE!
     {
       Ds41PlanRequest preq_swap{};
@@ -1733,6 +1747,7 @@ void test_codex_r3_safety_and_planner_regressions() {
       preq_swap.include_dspark = false;
       preq_swap.what_if_cards = true;
       preq_swap.force_pp_override = 1;
+      preq_swap.resident_kv_slots_override = 1;
       const Ds41PlanResult r_swap = plan_deepseek_v41(preq_swap);
       require_true(r_swap.ok && r_swap.topology_kind == Ds41TopologyKind::Pp &&
                        r_swap.ram_cold_experts == 0 &&
@@ -6612,6 +6627,113 @@ void test_wave6c_regressions() {
   std::printf("[PASS] Wave 6C + 6C.2 regressions (MB=1024 gate, 32K pp_pipe_window, 3-GPU sharded FP16 lm_head, zero-evict FP8 drafter head, Q8P blockdiag wo_a parity + group tiling, stage graph VRAM guard) verified\n");
 }
 
+void test_ds41_resident_kv_slots_and_batching_plan() {
+  using namespace vx::ds41;
+  constexpr uint64_t kMiB = 1ULL << 20;
+  constexpr uint64_t kGiB = 1ULL << 30;
+
+  // 1) kDs41MaxSlots raised to 16 (Config::kMaxSpecWindow)
+  require_true(kDs41MaxSlots == 16 && kDs41MaxSlots == Config::kMaxSpecWindow,
+               "C11B: kDs41MaxSlots matches Config::kMaxSpecWindow (16)");
+  std::string err;
+  require_true(ds41_validate_slots(1, &err) && ds41_validate_slots(16, &err),
+               "C11B: ds41_validate_slots accepts [1, 16]");
+  require_true(!ds41_validate_slots(0, &err) && !ds41_validate_slots(17, &err) &&
+                   err.find("[1, 16]") != std::string::npos,
+               "C11B: ds41_validate_slots rejects 0 and 17");
+
+  // 2) Exact per-slot vs shared KV sizing (win_backup_kv is shared, not multiplied by slots)
+  const uint64_t per_4k = ds41_csa2_per_slot_kv_bytes_for_range(0, Config::kNumLayers, 4096);
+  const uint64_t shared_40 = ds41_csa2_shared_kv_bytes_for_range(0, Config::kNumLayers);
+  const uint64_t kv_1 = ds41_csa2_kv_bytes_for_range(0, Config::kNumLayers, 4096, 1);
+  const uint64_t kv_16 = ds41_csa2_kv_bytes_for_range(0, Config::kNumLayers, 4096, 16);
+  // 40L: win_kv_cache = 40 * 128 * 512 * 2 = 5 MiB; 3 r=2 carryover = 3 * 8 KiB; 3*(2048+16)+(4096+16) = 10304 rows * 1280 B
+  const uint64_t expected_per_4k =
+      (3ULL * (2048ULL + 16ULL) + (4096ULL + 16ULL)) * 640ULL * 2ULL +
+      40ULL * 128ULL * 512ULL * 2ULL +
+      3ULL * 2ULL * 2ULL * 512ULL * 4ULL;
+  const uint64_t expected_shared_40 = 40ULL * 16ULL * 512ULL * 2ULL;
+  require_true(per_4k == expected_per_4k && shared_40 == expected_shared_40 &&
+                   kv_1 == per_4k + shared_40 && kv_16 == 16ULL * per_4k + shared_40,
+               "C11B: ds41_csa2_kv_bytes_for_range bills per-slot win_kv+r2_state and shared win_backup_kv");
+
+  // 3) Pure helper ds41_select_resident_kv_slots
+  const uint64_t per_32k = ds41_csa2_per_slot_kv_bytes_for_range(0, Config::kNumLayers, 32768);
+  require_true(ds41_select_resident_kv_slots(1, per_32k, 100ULL * kGiB, 40ULL * kGiB) == 1,
+               "C11B: requested_slots=1 returns 1");
+  require_true(ds41_select_resident_kv_slots(16, per_32k, 100ULL * kGiB, 40ULL * kGiB, /*env_override=*/4) == 4,
+               "C11B: env_override clamps resident slots");
+  require_true(ds41_select_resident_kv_slots(8, per_32k, 100ULL * kGiB, 40ULL * kGiB, /*env_override=*/32) == 8,
+               "C11B: env_override never exceeds requested_slots");
+
+  // 100% VRAM 2x H200 (141 GiB/GPU, ~125 GiB free, ~103 GiB experts/GPU @ 32K) -> all 16 slots resident
+  require_true(ds41_select_resident_kv_slots(16, per_32k, 125ULL * kGiB, 103ULL * kGiB) == 16,
+               "C11B: 100% VRAM 2x H200 @ 32K gets all 16 resident KV slots");
+
+  // 1x H100 80 GiB @ 4K (offload: ~60 GiB free, ~207 GiB all experts, per_slot ~17.6 MiB) -> 8 & 16 slots all resident
+  require_true(ds41_select_resident_kv_slots(8, per_4k, 60ULL * kGiB, 207ULL * kGiB) == 8 &&
+                   ds41_select_resident_kv_slots(16, per_4k, 60ULL * kGiB, 207ULL * kGiB) == 16,
+               "C11B: 1x H100 80GB @ 4K gets 8..16 resident KV slots without starving experts");
+
+  // Tight 16 GiB GPU @ 32K (~4 GiB free after dense/scratch, per_slot ~105 MiB) -> capped gracefully (< 16)
+  const int tight_s = ds41_select_resident_kv_slots(16, per_32k, 4ULL * kGiB, 207ULL * kGiB);
+  require_true(tight_s >= 2 && tight_s < 16 &&
+                   static_cast<uint64_t>(tight_s - 1) * per_32k <= (4ULL * kGiB) / 12ULL,
+               "C11B: tight 16 GiB GPU @ 32K caps resident KV slots to <= ~8% VRAM without starving experts");
+
+  // Ultra-tight VRAM (< 2 * per_slot) -> stays at 1 without overflowing free VRAM
+  require_true(ds41_select_resident_kv_slots(16, per_32k, per_32k + 32ULL * kMiB, 207ULL * kGiB) == 1,
+               "C11B: ultra-tight VRAM stays at 1 resident slot without overflowing");
+
+  // 4) End-to-end plan_deepseek_v41 integration checks
+  Ds41PlanRequest req_h200{};
+  req_h200.paths.format = SourceFormat::VtqGguf;
+  req_h200.cards = {{141ULL * kGiB, "H200-141GB", false}, {141ULL * kGiB, "H200-141GB", false}};
+  req_h200.ram_total_bytes = 512ULL * kGiB;
+  req_h200.ram_avail_bytes = 512ULL * kGiB;
+  req_h200.ctx = 32768;
+  req_h200.slots = 16;
+  req_h200.resident_kv_slots_override = 0;
+  req_h200.what_if_cards = true;
+  const Ds41PlanResult res_h200 = plan_deepseek_v41(req_h200);
+  require_true(res_h200.ok && res_h200.feasible && res_h200.resident_kv_slots == 16 &&
+                   res_h200.ram_kv_snapshot_bytes == 0ULL && res_h200.ram_kv_swap_snapshot_bytes == 0ULL,
+               "C11B: 2x H200 141GB @ 32K --slots 16 keeps all 16 KV slots resident with 0 host snapshots");
+
+  Ds41PlanRequest req_h100_4k{};
+  req_h100_4k.paths.format = SourceFormat::VtqGguf;
+  req_h100_4k.cards = {{80ULL * kGiB, "H100-80GB", false}};
+  req_h100_4k.ram_total_bytes = 512ULL * kGiB;
+  req_h100_4k.ram_avail_bytes = 512ULL * kGiB;
+  req_h100_4k.ctx = 4096;
+  req_h100_4k.slots = 16;
+  req_h100_4k.resident_kv_slots_override = 0;
+  req_h100_4k.what_if_cards = true;
+  const Ds41PlanResult res_h100_4k = plan_deepseek_v41(req_h100_4k);
+  require_true(res_h100_4k.ok && res_h100_4k.feasible && res_h100_4k.resident_kv_slots == 16 &&
+                   res_h100_4k.ram_kv_snapshot_bytes == 0ULL,
+               "C11B: 1x H100 80GB @ 4K --slots 16 keeps all 16 KV slots resident");
+
+  Ds41PlanRequest req_16g_32k{};
+  req_16g_32k.paths.format = SourceFormat::VtqGguf;
+  req_16g_32k.cards = {{16ULL * kGiB, "V100-16GB", false}};
+  req_16g_32k.ram_total_bytes = 512ULL * kGiB;
+  req_16g_32k.ram_avail_bytes = 512ULL * kGiB;
+  req_16g_32k.ctx = 32768;
+  req_16g_32k.slots = 16;
+  req_16g_32k.resident_kv_slots_override = 0;
+  req_16g_32k.include_dspark = false;
+  req_16g_32k.what_if_cards = true;
+  const Ds41PlanResult res_16g_32k = plan_deepseek_v41(req_16g_32k);
+  require_true(res_16g_32k.ok && res_16g_32k.resident_kv_slots >= 1 && res_16g_32k.resident_kv_slots < 16 &&
+                   res_16g_32k.ram_kv_swap_snapshot_bytes > 0ULL &&
+                   res_16g_32k.ram_kv_snapshot_bytes ==
+                       static_cast<uint64_t>(16 - res_16g_32k.resident_kv_slots) * res_16g_32k.ram_kv_swap_snapshot_bytes,
+               "C11B: 1x 16GB @ 32K --slots 16 caps resident_kv_slots and bills host RAM snapshots only for inactive slots");
+
+  std::printf("[PASS] C11B multi-slot resident KV planner & ds41_select_resident_kv_slots verified\n");
+}
+
 }  // namespace
 
 int main() {
@@ -6632,6 +6754,7 @@ int main() {
   test_wave6a_regressions();
   test_wave6b_regressions();
   test_wave6c_regressions();
+  test_ds41_resident_kv_slots_and_batching_plan();
   test_codex_r1_extreme_squeeze_regressions();
   test_codex_r2_regressions();
   test_codex_r4_regressions();

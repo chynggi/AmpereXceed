@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <unordered_set>
 #include <utility>
@@ -189,9 +190,33 @@ inline Ds41TokenLogprob compute_ds41_token_logprob_from_logits(
   return out;
 }
 
+struct Ds41GpuKvSlab {
+  int dev = -1;
+  uint8_t* ptr = nullptr;
+  size_t cap_bytes = 0;
+  size_t used_bytes = 0;
+  Ds41GpuKvSlab() = default;
+  ~Ds41GpuKvSlab();
+  Ds41GpuKvSlab(const Ds41GpuKvSlab&) = delete;
+  Ds41GpuKvSlab& operator=(const Ds41GpuKvSlab&) = delete;
+};
+
 struct DsparkKvSnapshot {
   std::vector<uint16_t> win_kv;  // [kNumMtpLayers * kSlidingWindow * kHeadDim] FP16
-  size_t host_bytes() const { return win_kv.size() * sizeof(uint16_t); }
+  std::vector<std::shared_ptr<Ds41GpuKvSlab>> gpu_slabs;
+  size_t host_bytes() const {
+    size_t b = win_kv.size() * sizeof(uint16_t);
+    for (const auto& sl : gpu_slabs) {
+      if (sl) b += sl->used_bytes;
+    }
+    return b;
+  }
+  void clear_preserving_gpu_slabs() {
+    win_kv.clear();
+    for (auto& sl : gpu_slabs) {
+      if (sl) sl->used_bytes = 0;
+    }
+  }
 };
 
 struct Ds41KvSnapshot {
@@ -212,6 +237,20 @@ struct Ds41KvSnapshot {
     int comp_rows[4] = {0, 0, 0, 0};
     std::vector<uint16_t> main_hiddens;  // [main_hiddens_rows * 3 * kDim] FP16
     int main_hiddens_rows = 0;
+    std::vector<std::shared_ptr<Ds41GpuKvSlab>> gpu_slabs;
+    void clear_preserving_gpu_slabs() {
+      layers.clear();
+      for (int i = 0; i < 4; ++i) {
+        compress_kv[i].clear();
+        index_k[i].clear();
+        comp_rows[i] = 0;
+      }
+      main_hiddens.clear();
+      main_hiddens_rows = 0;
+      for (auto& sl : gpu_slabs) {
+        if (sl) sl->used_bytes = 0;
+      }
+    }
   };
 
   int committed_pos = 0;
@@ -267,6 +306,9 @@ struct Ds41KvSnapshot {
         b += ly.win_kv.size() * sizeof(uint16_t);
         b += (ly.comp_kv_state.size() + ly.comp_sc_state.size()) * sizeof(float);
       }
+      for (const auto& sl : s.gpu_slabs) {
+        if (sl) b += sl->used_bytes;
+      }
       return b;
     };
     size_t tot = engram_slot_cache.size() * sizeof(int32_t);
@@ -276,6 +318,21 @@ struct Ds41KvSnapshot {
     for (const auto& s : post_stages) tot += stage_bytes(s);
     if (has_dspark) tot += dspark.host_bytes();
     return tot;
+  }
+
+  void clear_preserving_gpu_slabs() {
+    committed_pos = -1;
+    for (int i = 0; i < 4; ++i) last_kv_len[i] = 0;
+    last_prefill_seqlen = 0;
+    last_prefill_dspark_rows = 0;
+    ced_pruned = false;
+    ced_target_end_pos = 0;
+    engram_slot_cache.clear();
+    for (auto& s : stages) s.clear_preserving_gpu_slabs();
+    pre_tpep_snap.clear_preserving_gpu_slabs();
+    tpep_snap.clear_preserving_gpu_slabs();
+    for (auto& s : post_stages) s.clear_preserving_gpu_slabs();
+    dspark.clear_preserving_gpu_slabs();
   }
 };
 
@@ -571,12 +628,12 @@ struct DenseLayerDev {
   uint8_t* sh_w2_w = nullptr; uint8_t* sh_w2_s = nullptr;
   uint8_t* sh_w3_w = nullptr; uint8_t* sh_w3_s = nullptr;
   // Per-layer sliding window KV cache + optional compressor carryover state + speculative rollback snapshots
-  __half* win_kv_cache = nullptr;  // [128, 512]
-  __half* win_backup_kv = nullptr; // [16, 512] backup of overwritten slots during R<=16 speculative verify
-  int win_kv_valid_pos = 0;        // number of contiguous valid entries currently committed in win_kv_cache (for CED-min)
-  int win_kv_end_pos = 0;          // exclusive end position of the contiguous valid window in win_kv_cache
-  float* comp_kv_state = nullptr;  // [2, 512]
-  float* comp_sc_state = nullptr;  // [2, 512]
+  __half* win_kv_cache = nullptr;  // [resident_kv_slots, 128, 512]
+  __half* win_backup_kv = nullptr; // [16, 512] shared backup of overwritten slots during R<=16 speculative verify
+  int win_kv_valid_pos[Config::kMaxSpecWindow] = {};  // contiguous valid entries per resident slot (for CED-min)
+  int win_kv_end_pos[Config::kMaxSpecWindow] = {};    // exclusive end position of valid window per resident slot
+  float* comp_kv_state = nullptr;  // [resident_kv_slots, 2, 512]
+  float* comp_sc_state = nullptr;  // [resident_kv_slots, 2, 512]
   float* comp_kv_hist = nullptr;   // [17, 2, 512] exact per-step snapshots during R<=16 speculative verify
   float* comp_sc_hist = nullptr;   // [17, 2, 512]
 };
@@ -634,8 +691,10 @@ class DsparkEngine {
   bool is_loaded() const { return loaded_; }
   bool is_tpep4() const { return loaded_ && tp_size_ == 4; }
   bool reset_kv(cudaStream_t single_stream_opt = nullptr);
-  bool snapshot_kv(DsparkKvSnapshot* out, std::string* err = nullptr) const;
-  bool restore_kv(const DsparkKvSnapshot& snap, std::string* err = nullptr);
+  bool snapshot_kv(DsparkKvSnapshot* out, std::string* err = nullptr,
+                   bool prefer_gpu = false, cudaStream_t single_stream_opt = nullptr) const;
+  bool restore_kv(const DsparkKvSnapshot& snap, std::string* err = nullptr,
+                  cudaStream_t single_stream_opt = nullptr);
   void evict_expert_mmap_pages() const { shard_.evict_expert_mmap_pages(); }
   void set_embed_host_f16(const uint16_t* p) { embed_host_f16_ = p; }
   bool has_raw_mmap_cold_refs() const;
@@ -951,11 +1010,33 @@ struct DecoderStepProfile {
   uint32_t worker_graph_misses = 0u;
 };
 
+struct BatchedDecodeDev {
+  int32_t slot_ids[Config::kMaxSpecWindow];
+  int32_t positions[Config::kMaxSpecWindow];
+  int32_t comp_lens_r2[Config::kMaxSpecWindow];
+  int32_t comp_lens_r1[Config::kMaxSpecWindow];
+  int32_t emit_r2[Config::kMaxSpecWindow];
+  int32_t emit_r1[Config::kMaxSpecWindow];
+};
+
+struct BatchedDecodeCtx {
+  int batch_size = 0;
+  int32_t slot_ids[Config::kMaxSpecWindow] = {};
+  int32_t positions[Config::kMaxSpecWindow] = {};
+  int32_t comp_lens_r2[Config::kMaxSpecWindow] = {};
+  int32_t comp_lens_r1[Config::kMaxSpecWindow] = {};
+  int32_t emit_r2[Config::kMaxSpecWindow] = {};
+  int32_t emit_r1[Config::kMaxSpecWindow] = {};
+  int max_comp_len_r2 = 0;
+  int max_comp_len_r1 = 0;
+};
+
 struct PipelineConfig {
   int l_begin = 0;
   int l_end = 40;
   int max_ctx = 32768;
   int max_chunk = 512;
+  int max_slots = 1;
   std::vector<int> gpu_ids;
   std::filesystem::path vxds_path;
   std::filesystem::path extra_vxds_path;
@@ -1007,14 +1088,20 @@ class Ds41StagePipeline {
                         std::string* err = nullptr);
   void shutdown();
   void reset_kv();
-  Ds41SnapshotKvStatus snapshot_kv(Ds41KvSnapshot* out, int committed_pos, std::string* err = nullptr);
+  bool reset_kv_slot(int hw_slot);
+  Ds41SnapshotKvStatus snapshot_kv(Ds41KvSnapshot* out, int committed_pos,
+                                   std::string* err = nullptr, bool prefer_gpu = false);
+  Ds41SnapshotKvStatus snapshot_kv_slot(int hw_slot, Ds41KvSnapshot* out, int committed_pos,
+                                        std::string* err = nullptr, bool prefer_gpu = false);
   bool restore_kv(const Ds41KvSnapshot& snap, std::string* err = nullptr);
+  bool restore_kv_slot(int hw_slot, const Ds41KvSnapshot& snap, std::string* err = nullptr);
   bool compute_embedding(const int32_t* token_ids, int seqlen, std::vector<float>* out_vec,
                          std::string* err = nullptr);
 
-  void commit_spec_window(int start_pos, int seqlen, int n_accepted);
+  void commit_spec_window(int start_pos, int seqlen, int n_accepted, int hw_slot = 0);
   void commit_spec_tree(int start_pos, const SpecTree& tree,
-                        const int8_t* accepted_nodes, const int32_t* accepted_ids, int n_accepted);
+                        const int8_t* accepted_nodes, const int32_t* accepted_ids, int n_accepted,
+                        int hw_slot = 0);
 
   using HostVerifyCallback = std::function<int(
       const float* eval_logits, int n_eval, const SpecTree* in_tree, const int32_t* linear_ids,
@@ -1038,7 +1125,15 @@ class Ds41StagePipeline {
                            std::vector<float>* out_last_logits = nullptr,
                            const HostVerifyCallback* host_verify_cb = nullptr,
                            int prompt_total_end_pos = -1,
-                           const GpuVerifyCallback* gpu_verify_cb = nullptr);
+                           const GpuVerifyCallback* gpu_verify_cb = nullptr,
+                           int hw_slot = 0);
+
+  bool forward_decode_batch(const int32_t* hw_slots, const int32_t* token_ids,
+                            const int32_t* positions, int batch_size,
+                            bool want_logits,
+                            int32_t* out_argmax,
+                            std::vector<std::vector<float>>* out_logits,
+                            std::string* err = nullptr);
 
   bool draft_initial_tree(int32_t first_token_id, int last_prompt_pos,
                           const SamplingParams& samp,
@@ -1118,13 +1213,16 @@ class Ds41StagePipeline {
   int l_end() const { return pp_peer_active_ ? Config::kNumLayers : cfg_.l_end; }
   int max_ctx() const { return cfg_.max_ctx; }
   int max_chunk() const { return cfg_.max_chunk; }
+  int resident_kv_slots() const { return resident_kv_slots_; }
+  uint64_t kv_global_reset_epoch() const { return kv_global_reset_epoch_; }
   bool has_dspark() const { return (dspark_ && dspark_->is_loaded()) || (pp_peer_active_ && pp_remote_has_dspark_); }
   bool actual_exact_head() const { return pp_peer_active_ ? pp_remote_exact_head_ : actual_exact_head_; }
   bool is_remote_pp() const { return pp_peer_active_; }
   int pp_split_layer() const { return pp_split_layer_; }
-  bool would_be_ced_incomplete(int committed_pos) const {
-    if (kv_ced_pruned_ && committed_pos < kv_ced_target_end_pos_) return true;
-    if (cfg_.ced_min && !pf_pending_toks_.empty() &&
+  bool would_be_ced_incomplete(int committed_pos, int hw_slot = 0) const {
+    const int s = (hw_slot >= 0 && hw_slot < Config::kMaxSpecWindow) ? hw_slot : 0;
+    if (kv_ced_pruned_[s] && committed_pos < kv_ced_target_end_pos_[s]) return true;
+    if (s == 0 && cfg_.ced_min && !pf_pending_toks_.empty() &&
         pf_pending_end_pos_ > committed_pos && pf_pending_end_pos_ > Config::kSlidingWindow) {
       return true;
     }
@@ -1213,6 +1311,12 @@ class Ds41StagePipeline {
 
     __half* compress_kv[4] = {};
     __half* index_k[4] = {};
+    size_t comp_kv_cap[4] = {};
+    size_t comp_kv_slot_stride[4] = {};
+    size_t index_k_slot_stride[4] = {};
+    __half* d_ik_tmp = nullptr;
+    BatchedDecodeDev* d_batch_meta = nullptr;
+    int32_t* d_batch_argmax = nullptr;
     int32_t* shared_topk_idxs = nullptr;
     uint8_t* candidate_mask = nullptr;
 
@@ -1234,7 +1338,11 @@ class Ds41StagePipeline {
     __half* d_sh_g = nullptr;
     __half* d_sh_u = nullptr;
     __half* d_sh_m = nullptr;
-    __half* d_eng_in = nullptr;
+    __half* d_eng_in[Config::kNumEngramLayers] = {};
+    cudaEvent_t eng_bcast_ev[Config::kNumEngramLayers] = {};
+    cudaEvent_t eng_bcast_done_ev[Config::kNumEngramLayers] = {};
+    bool eng_bcast_done_pending[Config::kNumEngramLayers] = {};
+    bool strict_lossless_registered = false;
     __half* d_eng_kv = nullptr;
     __half* d_idx_q = nullptr;
     __half* d_comp_lat = nullptr;
@@ -1400,8 +1508,8 @@ class Ds41StagePipeline {
     std::vector<Tp1LayerGraphEntry> tp1_pre_moe_graphs;
     std::vector<Tp1LayerGraphEntry> tp1_moe_post_graphs;
 
-    // Wave 6C Lever 4: Multi-layer Stage-level CUDA Graphs (1 graph for L0..7, 1 for L8..23, 1 for L24..27/L28..31).
-    static constexpr int kMaxStageGraphLayers = 24;
+    // Wave 6C Lever 4 + Hopper Track D: Multi-layer Stage-level CUDA Graphs (up to 48 layers -> 1 single 40L graph on 4x H100!).
+    static constexpr int kMaxStageGraphLayers = 48;
     static constexpr int kStageGraphArgsRing = 8;
     kern::BackboneLayerGraphArgs* d_stage_graph_args = nullptr;      // [kMaxStageGraphLayers] contiguous on device
     kern::BackboneLayerGraphArgs* h_stage_graph_args_ring = nullptr; // [kStageGraphArgsRing * kMaxStageGraphLayers] pinned
@@ -1505,7 +1613,8 @@ class Ds41StagePipeline {
   void commit_spec_tree_subset(int start_pos, const SpecTree& tree,
                                const int8_t* accepted_nodes, const int32_t* accepted_ids,
                                int n_accepted, bool commit_engram,
-                               bool terminal_only, bool non_terminal_only);
+                               bool terminal_only, bool non_terminal_only,
+                               int hw_slot = 0);
   bool run_pp_sharded_lm_head_eval(const __half* term_eval_x, int n_eval, bool need_full_logits,
                                    float* h_full_logits_out, int32_t* out_greedy_toks,
                                    std::string* err);
@@ -1547,17 +1656,21 @@ class Ds41StagePipeline {
   void recover_after_partial_launch_failure();
   void run_l20_kv_proj_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen,
                                 bool allow_cublas_f32 = true, bool* cublas_failed_out = nullptr);
-  cudaError_t run_l20_kv_commit_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
-  cudaError_t run_l20_kv_only_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos);
+  cudaError_t run_l20_kv_commit_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos,
+                                         int hw_slot = 0);
+  cudaError_t run_l20_kv_only_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos,
+                                       int hw_slot = 0);
   template <int TP_N>
   bool run_l20_kv_only_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
-                            int layer_idx, int seqlen, int start_pos, std::string* err = nullptr);
+                            int layer_idx, int seqlen, int start_pos, std::string* err = nullptr,
+                            int hw_slot = 0);
   bool run_layer_on_stage(StageGpu& st, DenseLayerDev& ly, int seqlen, int start_pos,
                           const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                           int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                           const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
                           std::string* err = nullptr,
-                          const uint16_t* pre_gathered_eng_f16 = nullptr);
+                          const uint16_t* pre_gathered_eng_f16 = nullptr,
+                          int hw_slot = 0, const BatchedDecodeCtx* batch = nullptr);
   template <int TP_N>
   bool run_layer_tpep(std::vector<std::unique_ptr<StageGpu>>& group, TpepLaunchPool* pool,
                       bool ar_attn[2], bool ar_ffn[2],
@@ -1566,13 +1679,15 @@ class Ds41StagePipeline {
                       int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                       const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
                       std::string* err = nullptr, bool is_prefill = false,
-                      const uint16_t* pre_gathered_eng_f16 = nullptr);
+                      const uint16_t* pre_gathered_eng_f16 = nullptr,
+                      int hw_slot = 0, const BatchedDecodeCtx* batch = nullptr);
   bool run_layer_tpep4(int layer_idx, int seqlen, int start_pos,
                        const uint8_t* img_mask_host, const int64_t* engram_hashes_host,
                        int* active_kv_slot, int* active_comp_len, int* active_topk_k,
                        const SpecTree* tree = nullptr, CedLayerCtx* ced = nullptr,
                        std::string* err = nullptr, bool is_prefill = false,
-                       const uint16_t* pre_gathered_eng_f16 = nullptr);
+                       const uint16_t* pre_gathered_eng_f16 = nullptr,
+                       int hw_slot = 0, const BatchedDecodeCtx* batch = nullptr);
   bool flush_pending_prefill(std::string* err);
   bool run_super_chunk_prefill(const int32_t* toks, int M_tot, int start_pos, int prompt_end_pos,
                                bool is_final, bool run_dspark, const SamplingParams& samp,
@@ -1683,6 +1798,7 @@ class Ds41StagePipeline {
   bool ll128_enabled_ = false;
   bool lamport_enabled_ = false;
   bool pre_ll16_enabled_ = false;
+  bool pre_lamport_2_ = false;
   Ds41CollectiveMode collective_mode_ = Ds41CollectiveMode::Ll16;
   bool cuda_graph_enabled_ = true;
   bool stage_graph_enabled_ = true;
@@ -1778,11 +1894,14 @@ class Ds41StagePipeline {
   std::vector<uint16_t> h_idx_k_xfer_;
   std::vector<int32_t> h_topk_xfer_;
   std::vector<uint8_t> h_cand_xfer_;
-  int last_kv_len_[4] = {0, 0, 0, 0};
+  int resident_kv_slots_ = 1;
+  uint64_t kv_global_reset_epoch_ = 0;
+  int committed_pos_[Config::kMaxSpecWindow] = {};
+  int last_kv_len_[Config::kMaxSpecWindow][4] = {};
   int last_prefill_seqlen_ = 0;
   int last_prefill_dspark_rows_ = 0;  // Actual row count written into d_main_hiddens by the last prefill chunk (CED-min aware)
-  bool kv_ced_pruned_ = false;
-  int kv_ced_target_end_pos_ = 0;
+  bool kv_ced_pruned_[Config::kMaxSpecWindow] = {};
+  int kv_ced_target_end_pos_[Config::kMaxSpecWindow] = {};
   bool capture_final_hidden_ = false;
   std::vector<uint16_t> last_final_hidden_f16_;
 };

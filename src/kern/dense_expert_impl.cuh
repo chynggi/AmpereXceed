@@ -1214,7 +1214,18 @@ bool expert_gate_up2_accepts(int type) {
   return deq32_rt_supported(type);
 }
 void launch_expert_gate_up2(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x,
-                                   const Dims& d, float* h, int cells, cudaStream_t s, const lane::CanonBuf* canon) {
+                                   const Dims& d, float* h, int cells, cudaStream_t s, const lane::CanonBuf* canon, bool fitq_sp) {
+  if (fitq_sp) {  // VTQ quadpair super-tiles: only the QP kernel reads them, any other kernel would decode garbage
+    if (!quant::vtq::is_vtq(type) || d.H <= 0 || (d.H % 128) != 0 || d.ff <= 0 || (d.ff % 8) != 0 || (slab % d.ff) != 0)
+      vx::fail("launch_expert_gate_up2: no quadpair kernel for type {} (H {}, ff {})", type, d.H, d.ff);
+    const dim3 grid(static_cast<unsigned>((d.ff + 31) / 32), static_cast<unsigned>(cells));
+    switch (type) {
+#define XVQ(T) case T: vtq_k::vtq_expert_gate_up2_qp_kernel<T><<<grid, 128, 0, s>>>(hdr, cell_ptr, slab, x, d, h); return;
+      XVQ(T_VTQ_T2) XVQ(T_VTQ_T2P5) XVQ(T_VTQ_T3) XVQ(T_VTQ_T3P5) XVQ(T_VTQ_T4) XVQ(T_VTQ_T5)
+#undef XVQ
+      default: vx::fail("launch_expert_gate_up2: no quadpair kernel for type {}", type);
+    }
+  }
   if (is_nl3_type(type)) {
     if (d.H != 2560 || d.ff <= 0 || (d.ff & 3) != 0)
       vx::fail("launch_expert_gate_up2: NL3/NL4 type {} requires H == 2560 and ff % 4 == 0 (got H {}, ff {})", type, d.H, d.ff);
@@ -1329,7 +1340,18 @@ bool expert_down2_supported(int type, const Dims& d, int64_t down_row) {
 }
 
 void launch_expert_down2(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab, int64_t down_row,
-                                const float* h, const Dims& d, float* out, int cells, cudaStream_t s) {
+                                const float* h, const Dims& d, float* out, int cells, cudaStream_t s, bool fitq_sp) {
+  if (fitq_sp) {  // VTQ quadpair super-tiles: only the QP kernel reads them, any other kernel would decode garbage
+    if (!quant::vtq::is_vtq(type) || d.ff <= 0 || (d.ff % 128) != 0 || d.H <= 0 || (d.H % 8) != 0)
+      vx::fail("launch_expert_down2: no quadpair kernel for type {} (H {}, ff {})", type, d.H, d.ff);
+    const dim3 grid(static_cast<unsigned>((d.H + 31) / 32), static_cast<unsigned>(cells));
+    switch (type) {
+#define XVD(T) case T: vtq_k::vtq_expert_down2_qp_kernel<T><<<grid, 128, 0, s>>>(hdr, cell_ptr, gu_slab, h, d, out); return;
+      XVD(T_VTQ_T2) XVD(T_VTQ_T2P5) XVD(T_VTQ_T3) XVD(T_VTQ_T3P5) XVD(T_VTQ_T4) XVD(T_VTQ_T5)
+#undef XVD
+      default: vx::fail("launch_expert_down2: no quadpair kernel for type {}", type);
+    }
+  }
   if (quant::fitq::is_fitq(type) && d.ff > 0 && (d.ff % 128) == 0 && d.H > 0) {
     const dim3 grid(static_cast<unsigned>((d.H + 7) / 8), static_cast<unsigned>(cells));
     switch (type) {

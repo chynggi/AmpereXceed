@@ -70,6 +70,8 @@ struct GenRequest {
   std::vector<int32_t> prompt;
   std::vector<vision::VisionSpan> vision_spans;  // optional multimodal vision spans
   int max_tokens = -1;                 // -1: up to the context end
+  bool ignore_eos = false;             // do not stop generation when an EOS token is sampled
+  int min_tokens = 0;                  // minimum generated tokens before EOS/stop_tokens stop is allowed (0 = off)
   spec::SamplerConfig sampler;         // incl. grammar
   uint64_t seed = 0;
   int draft_nodes = -1;                // speculation: -1 = scheduler default, 0 = off

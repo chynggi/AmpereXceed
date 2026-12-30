@@ -362,6 +362,12 @@ class Hy4ServeBackend final : public serve::Backend {
           draft_dist_cfg.temperature = cfg.temperature;
           draft_dist_cfg.top_p = cfg.top_p;
 
+          auto lp_masked = [&](const float* row, int32_t tok, const spec::SamplerState& cur_st) {
+            std::vector<float> z_lp(row, row + V);
+            spec::apply_mask_and_penalties(z_lp, cfg, cur_st);
+            return serve::compute_token_logprob(z_lp.data(), z_lp.size(), tok, it.want_top_logprobs);
+          };
+
           for (int j = 0; j < static_cast<int>(prop.tokens.size()); ++j) {
             const float* trow = target_logits.data() + static_cast<size_t>(j) * V;
             const spec::Dist p = make_dist_fast(trow, V, cfg, st);
@@ -373,14 +379,14 @@ class Hy4ServeBackend final : public serve::Backend {
               if (d_tok == t_best) {
                 it.out.push_back(d_tok);
                 if (it.want_top_logprobs >= 0) {
-                  it.logprobs.push_back(serve::compute_token_logprob(trow, V, d_tok, it.want_top_logprobs));
+                  it.logprobs.push_back(lp_masked(trow, d_tok, st));
                 }
                 st = spec::advance(st, cfg, d_tok);
                 ++n_acc;
               } else {
                 bonus = t_best;
                 if (it.want_top_logprobs >= 0) {
-                  it.logprobs.push_back(serve::compute_token_logprob(trow, V, bonus, it.want_top_logprobs));
+                  it.logprobs.push_back(lp_masked(trow, bonus, st));
                 }
                 break;
               }
@@ -394,7 +400,7 @@ class Hy4ServeBackend final : public serve::Backend {
               if (qd > 0.0 && u_acc * qd < pd) {
                 it.out.push_back(d_tok);
                 if (it.want_top_logprobs >= 0) {
-                  it.logprobs.push_back(serve::compute_token_logprob(trow, V, d_tok, it.want_top_logprobs));
+                  it.logprobs.push_back(lp_masked(trow, d_tok, st));
                 }
                 st = spec::advance(st, cfg, d_tok);
                 ++n_acc;
@@ -403,7 +409,7 @@ class Hy4ServeBackend final : public serve::Backend {
                 const double u_res = spec::uniform(it.seed, pos_j, 0, j, spec::Draw::Residual);
                 bonus = res.empty() ? sample_token_from_dist(p, u_res) : sample_token_from_dist(res, u_res);
                 if (it.want_top_logprobs >= 0) {
-                  it.logprobs.push_back(serve::compute_token_logprob(trow, V, bonus, it.want_top_logprobs));
+                  it.logprobs.push_back(lp_masked(trow, bonus, st));
                 }
                 break;
               }
@@ -423,7 +429,7 @@ class Hy4ServeBackend final : public serve::Backend {
               bonus = sample_token_from_dist(p, u);
             }
             if (it.want_top_logprobs >= 0) {
-              it.logprobs.push_back(serve::compute_token_logprob(trow, V, bonus, it.want_top_logprobs));
+              it.logprobs.push_back(lp_masked(trow, bonus, st));
             }
           }
         }

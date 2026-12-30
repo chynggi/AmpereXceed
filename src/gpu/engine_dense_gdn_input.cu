@@ -46,6 +46,44 @@ __device__ __forceinline__ void wide_piece(const GemvArgs a, int virtual_block, 
     for (int i = 0; i < RW; ++i)
 #pragma unroll
       for (int t = 0; t < T; ++t) acc[i][t] = 0.f;
+    if constexpr (F == T_Q8S) {
+      for (int st = ks; st < nsteps; st += KS) {
+        typename D::Raw raw[RW];
+#pragma unroll
+        for (int i = 0; i < RW; ++i) D::load(wrow[i] + st * D::STEP_BYTES, L, raw[i]);
+        const int col = st * D::SC + L.col[0];
+        float4 x0[T], x1[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+          x0[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + col));
+          x1[t] = __ldg(reinterpret_cast<const float4*>(xr[t] + col + 4));
+        }
+#pragma unroll
+        for (int i = 0; i < RW; ++i) {
+          typename D::Sc sc;
+          D::scales(raw[i], L, sc);
+          const uint32_t v0 = raw[i].q.x ^ 0x80808080u;
+          const uint32_t v1 = raw[i].q.y ^ 0x80808080u;
+          const float w0 = u8f_minus<128>(v0, 0), w1 = u8f_minus<128>(v0, 1);
+          const float w2 = u8f_minus<128>(v0, 2), w3 = u8f_minus<128>(v0, 3);
+          const float w4 = u8f_minus<128>(v1, 0), w5 = u8f_minus<128>(v1, 1);
+          const float w6 = u8f_minus<128>(v1, 2), w7 = u8f_minus<128>(v1, 3);
+#pragma unroll
+          for (int t = 0; t < T; ++t) {
+            float dot = 0.f;
+            dot = fmaf(w0, x0[t].x, dot);
+            dot = fmaf(w1, x0[t].y, dot);
+            dot = fmaf(w2, x0[t].z, dot);
+            dot = fmaf(w3, x0[t].w, dot);
+            dot = fmaf(w4, x1[t].x, dot);
+            dot = fmaf(w5, x1[t].y, dot);
+            dot = fmaf(w6, x1[t].z, dot);
+            dot = fmaf(w7, x1[t].w, dot);
+            acc[i][t] = fmaf(sc.d, dot, acc[i][t]);
+          }
+        }
+      }
+    } else {
     for (int st = ks; st < nsteps; st += KS) {
       typename D::Raw raw[RW];
 #pragma unroll
@@ -111,6 +149,7 @@ __device__ __forceinline__ void wide_piece(const GemvArgs a, int virtual_block, 
         }
       }
     }
+    }  // F != T_Q8S
 #pragma unroll
     for (int i = 0; i < RW; ++i)
 #pragma unroll
@@ -287,14 +326,16 @@ inline bool bucket(const GemvArgs& q, const GemvArgs& z, const GemvArgs& ab, int
 // Return false without launching when the original shape/format family is outside this candidate.
 bool try_launch_gdn_inputs(int tq, int tz, int tab, const GemvArgs& q, const GemvArgs& z,
                                   const GemvArgs& ab, int rows, cudaStream_t stream, int fast_q8) {
-  if (rows < 1 || rows > 8 || (tab != T_BF16 && tab != T_Q8_0 && tab != T_F32) ||
+  if (rows < 1 || rows > 8 || (tab != T_BF16 && tab != T_Q8_0 && tab != T_Q8S && tab != T_F32) ||
       q.nseg != 1 || z.nseg != 1 || ab.nseg != 2 ||
       q.ncols != z.ncols || q.ncols != ab.ncols || q.x != z.x || q.x != ab.x ||
       q.hdr != z.hdr || q.hdr != ab.hdr || q.rows != z.rows || q.rows != ab.rows ||
       q.ldx != z.ldx || q.ldx != ab.ldx) return false;
   for (int i = 0; i < ab.nseg; ++i) if (ab.seg[i].epi != EPI_NONE) return false;
   if (q.seg[0].epi != EPI_NONE || z.seg[0].epi != EPI_NONE) return false;
+  if (tab == T_Q8S) return tq == T_Q8S && tz == T_Q8S && gdn_input::bucket<T_Q8S, T_Q8S, T_Q8S>(q, z, ab, rows, stream, fast_q8);
   if (tab == T_Q8_0) {
+    if (tq == T_Q8S && tz == T_Q8S) return gdn_input::bucket<T_Q8S, T_Q8S, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
     if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
     if (tq == T_Q6_K && tz == T_Q6_K) return gdn_input::bucket<T_Q6_K, T_Q6_K, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
     if (tq == T_Q5_K && tz == T_Q5_K) return gdn_input::bucket<T_Q5_K, T_Q5_K, T_Q8_0>(q, z, ab, rows, stream, fast_q8);
@@ -302,6 +343,7 @@ bool try_launch_gdn_inputs(int tq, int tz, int tab, const GemvArgs& q, const Gem
     return false;
   }
   if (tab == T_F32) {
+    if (tq == T_Q8S && tz == T_Q8S) return gdn_input::bucket<T_Q8S, T_Q8S, T_F32>(q, z, ab, rows, stream, fast_q8);
     if (tq == T_Q8_0 && tz == T_Q8_0) return gdn_input::bucket<T_Q8_0, T_Q8_0, T_F32>(q, z, ab, rows, stream, fast_q8);
     if (tq == T_Q6_K && tz == T_Q6_K) return gdn_input::bucket<T_Q6_K, T_Q6_K, T_F32>(q, z, ab, rows, stream, fast_q8);
     if (tq == T_Q5_K && tz == T_Q5_K) return gdn_input::bucket<T_Q5_K, T_Q5_K, T_F32>(q, z, ab, rows, stream, fast_q8);
@@ -310,6 +352,7 @@ bool try_launch_gdn_inputs(int tq, int tz, int tab, const GemvArgs& q, const Gem
   }
 #define GDN_PAIR(Q, Z) if (tq == Q && tz == Z) return gdn_input::bucket<Q, Z, T_BF16>(q, z, ab, rows, stream, fast_q8);
   GDN_PAIR(T_Q8_0, T_Q8_0)
+  GDN_PAIR(T_Q8S, T_Q8S)
   GDN_PAIR(T_Q6_K, T_Q4_K)
   GDN_PAIR(T_Q5_K, T_Q6_K)
   GDN_PAIR(T_Q6_K, T_IQ4_XS)

@@ -55,6 +55,42 @@ bool configure_dynamic_smem_once(vx::gpu::PerDeviceOnce& guard, int dev, cudaStr
   return false;
 }
 
+// Hopper Cycle 6+ launcher supporting optional PDL + 2x1 Cluster TMA Multicast via cudaLaunchKernelEx.
+template <typename KernelFn, typename... Args>
+inline cudaError_t launch_kernel_pdl_cluster(
+    KernelFn kernel,
+    dim3 grid,
+    dim3 block,
+    size_t smem_bytes,
+    cudaStream_t stream,
+    bool enable_pdl,
+    bool use_cluster_2x1,
+    Args&&... args) {
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem_bytes;
+  cfg.stream = stream;
+
+  cudaLaunchAttribute attrs[2]{};
+  unsigned n_attrs = 0u;
+  if (enable_pdl) {
+    attrs[n_attrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attrs[n_attrs].val.programmaticStreamSerializationAllowed = 1;
+    ++n_attrs;
+  }
+  if (use_cluster_2x1) {
+    attrs[n_attrs].id = cudaLaunchAttributeClusterDimension;
+    attrs[n_attrs].val.clusterDim.x = 2u;
+    attrs[n_attrs].val.clusterDim.y = 1u;
+    attrs[n_attrs].val.clusterDim.z = 1u;
+    ++n_attrs;
+  }
+  cfg.attrs = (n_attrs > 0u) ? attrs : nullptr;
+  cfg.numAttrs = n_attrs;
+  return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+}
+
 // Synthetic PDL producer/consumer test kernels used by `run_hopper_sm90_kcheck`.
 __global__ void __launch_bounds__(128, 4) k_hopper_pdl_producer_kcheck(
     const float* __restrict__ in_buf,
@@ -215,14 +251,52 @@ HopperStripBuf get_hopper_strip_scratch(int dev, cudaStream_t stream) {
   return sl.buf;
 }
 
+HopperStripBuf get_hopper_fa3_splitkv_scratch(int dev, cudaStream_t stream) {
+  if (dev < 0 || dev >= vx::gpu::kMaxDeviceContexts) return {};
+  struct Slot {
+    std::mutex mu;
+    HopperStripBuf buf{};
+    bool owner_bound = false;
+    cudaStream_t owner_stream = nullptr;
+  };
+  static Slot slots[vx::gpu::kMaxDeviceContexts]{};
+  auto& sl = slots[dev];
+  std::lock_guard<std::mutex> lk(sl.mu);
+  if (sl.buf.ptr) {
+    return (sl.owner_bound && sl.owner_stream == stream) ? sl.buf : HopperStripBuf{};
+  }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+    (void)cudaGetLastError();
+    return {};
+  }
+  size_t free_b = 0, tot_b = 0;
+  if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return {};
+  }
+  size_t want = (free_b >= (2ull << 30)) ? (64ull << 20) : (16ull << 20);
+  if (free_b < (256ull << 20)) return {};
+  uint8_t* p = nullptr;
+  if (cudaMalloc(&p, want) != cudaSuccess || !p) {
+    (void)cudaGetLastError();
+    return {};
+  }
+  sl.buf.ptr = p;
+  sl.buf.bytes = want;
+  sl.owner_bound = true;
+  sl.owner_stream = stream;
+  return sl.buf;
+}
+
 template <uint8_t CODE_U8>
 bool dispatch_fitq2_unpack_strip(
     const uint32_t* streams, int NT_total, int nt_offset, int nt_strip, int K,
-    int8_t* d_w_s8, cudaStream_t stream) {
+    int8_t* d_w_s8, bool use_pdl, bool wait_pdl, cudaStream_t stream) {
   const dim3 grid(static_cast<unsigned>((nt_strip + 3) >> 2), static_cast<unsigned>(K >> 7));
-  k_hopper_fitq2_unpack_strip_s8_sm90<CODE_U8><<<grid, 128u, 0u, stream>>>(
-      streams, NT_total, nt_offset, nt_strip, K, d_w_s8);
-  return cudaPeekAtLastError() == cudaSuccess;
+  return launch_kernel_pdl(
+             k_hopper_fitq2_unpack_strip_s8_sm90<CODE_U8>, grid, dim3(256u), 0u, stream, use_pdl,
+             streams, NT_total, nt_offset, nt_strip, K, d_w_s8, wait_pdl) == cudaSuccess;
 }
 
 template <uint8_t CODE_U8>
@@ -340,7 +414,86 @@ bool hopper_launch_fitq2_prefill_wgmma(
   }
 }
 
-bool hopper_launch_fitq2_prefill_wgmma_ex(
+namespace {
+
+inline int hopper_env_v2_mode(const char* name) {
+  const char* s = std::getenv(name);
+  if (!s || !*s) return 1;  // 1 = auto V2 (128x256 on large grids, 128x128 V2 on small grids)
+  if (s[0] == '0' || s[0] == 'f' || s[0] == 'F' || s[0] == 'n' || s[0] == 'N') return 0;  // Cycle 7
+  if (s[0] == '2') return 2;  // Force 128x256 V2
+  return 1;
+}
+
+inline int cached_hopper_fp8_v2_mode() {
+  static const int kMode = hopper_env_v2_mode("VX_HOPPER_FP8_WGMMA_V2");
+  return kMode;
+}
+
+inline int cached_hopper_fitq2_v2_mode() {
+  static const int kMode = hopper_env_v2_mode("VX_HOPPER_FITQ2_WGMMA_V2");
+  return kMode;
+}
+
+inline bool hopper_env_bool_default_on(const char* name) {
+  const char* s = std::getenv(name);
+  if (!s || !*s) return true;
+  if (s[0] == '0' || s[0] == 'f' || s[0] == 'F' || s[0] == 'n' || s[0] == 'N') return false;
+  return true;
+}
+
+inline bool hopper_env_bool_default_off(const char* name) {
+  const char* s = std::getenv(name);
+  if (!s || !*s) return false;
+  if (s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y') return true;
+  return false;
+}
+
+inline bool cached_hopper_mxfp8_wgmma_enabled() {
+  static const bool kEnabled = hopper_env_bool_default_on("VX_HOPPER_MXFP8_WGMMA");
+  return kEnabled;
+}
+
+inline bool cached_hopper_skip_f16_cast_enabled() {
+  // H100 SXM5 A/B proved reusing L2-resident F16 activations beats reading 2x F32 bytes (10,977 vs 10,818 tok/s).
+  static const bool kEnabled = hopper_env_bool_default_off("VX_HOPPER_SKIP_F16_CAST");
+  return kEnabled;
+}
+
+inline HopperPersistentGemmPlan plan_hopper_persistent_gemm_bn256(
+    int M, int N, int K, int sm_count, const HopperEnvConfig& env) {
+  HopperPersistentGemmPlan p{};
+  if (M <= 0 || N <= 0 || K <= 0) return p;
+  p.m_tiles = (M + 127) >> 7;
+  p.n_tiles = (N + 255) >> 8;
+  p.total_tiles = p.m_tiles * p.n_tiles;
+  const int sms = std::max(1, sm_count);
+  // Keep active A stripe inside H100's 25 MiB local half-L2 (avoids 32 MB latency cliff):
+  p.group_m = (p.m_tiles >= 8) ? 8 : std::max(1, p.m_tiles);
+  p.use_persistent = (env.enable_persistent_gemm != HopperTriState::Off);
+  if (!p.use_persistent) {
+    p.launch_ctas = p.total_tiles;
+    p.use_cluster_2x1 = false;
+    return p;
+  }
+  const bool hw_cluster_ok = (p.m_tiles >= 4) && ((p.m_tiles & 1) == 0) &&
+                             (p.total_tiles >= 64) && (sms >= 2);
+  const bool forced_cluster = (env.enable_cluster_multicast == HopperTriState::On) &&
+                              (p.m_tiles >= 2) && ((p.m_tiles & 1) == 0) && (sms >= 2);
+  p.use_cluster_2x1 = (env.enable_cluster_multicast != HopperTriState::Off) &&
+                      (hw_cluster_ok || forced_cluster);
+  if (p.use_cluster_2x1) {
+    if ((p.group_m & 1) != 0) p.group_m = std::max(2, p.group_m & ~1);
+    const int total_pairs = (p.m_tiles >> 1) * p.n_tiles;
+    const int max_clusters = sms >> 1;
+    const int launch_clusters = std::max(1, std::min(total_pairs, max_clusters));
+    p.launch_ctas = launch_clusters << 1;
+  } else {
+    p.launch_ctas = std::max(1, std::min(p.total_tiles, sms));
+  }
+  return p;
+}
+
+bool hopper_launch_fitq2_prefill_wgmma_ex_impl(
     uint8_t code_v2,
     const uint32_t* streams,
     const float* s_row,
@@ -356,20 +509,26 @@ bool hopper_launch_fitq2_prefill_wgmma_ex(
     int N,
     int K,
     bool add_to_y,
-    cudaStream_t stream) {
+    int cluster_override,
+    cudaStream_t stream,
+    int v2_mode_override = -1) {
   if (!streams || !s_row || !x_i8 || !x_scale || R <= 0 || N <= 0 || K <= 0 || (N & 15) != 0 || (K & 127) != 0) {
     return false;
   }
   if (fuse_rot128 && (N & 127) != 0) return false;
   const int dev = vx::gpu::current_device_ordinal();
   const auto tel = query_hopper_telemetry(dev);
-  const auto& env = cached_hopper_env_config();
+  HopperEnvConfig env = cached_hopper_env_config();
+  if (cluster_override == 0) env.enable_cluster_multicast = HopperTriState::Off;
+  else if (cluster_override == 1) env.enable_cluster_multicast = HopperTriState::On;
   if (!tel.is_hopper_exact()) return false;
   if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_wgmma, true)) return false;
 
+  const int v2_mode = (v2_mode_override >= 0) ? v2_mode_override : cached_hopper_fitq2_v2_mode();
   const auto strip = get_hopper_strip_scratch(dev, stream);
   if (!strip.ptr) return false;
-  const int max_rows = static_cast<int>(strip.bytes / static_cast<size_t>(K)) & ~127;
+  const int max_rows_raw = static_cast<int>(strip.bytes / static_cast<size_t>(K));
+  const int max_rows = (v2_mode > 0 && max_rows_raw >= 256) ? (max_rows_raw & ~255) : (max_rows_raw & ~127);
   if (max_rows < 128) return false;
 
   HopperTensorMap tmap_a{};
@@ -379,11 +538,15 @@ bool hopper_launch_fitq2_prefill_wgmma_ex(
     return false;
   }
 
-  static vx::gpu::PerDeviceOnce s_fq2_128_smem;
-  constexpr size_t kSmem = 4u * (16384u + 16384u) + 2048u;  // 130 KiB (4 stages)
-  if (!configure_dynamic_smem_once(s_fq2_128_smem, dev, stream, k_hopper_fitq2_wgmma_s8_128x128_sm90, kSmem)) {
-    return false;
-  }
+  static vx::gpu::PerDeviceOnce s_fq2_128_smem[2];
+  static vx::gpu::PerDeviceOnce s_fq2_128_v2_smem[2];
+  static vx::gpu::PerDeviceOnce s_fq2_256_v2_smem[2];
+  constexpr size_t kSmemNoRot = 4u * (16384u + 16384u) + 2048u;           // 130 KiB (Cycle 7 4 stages)
+  constexpr size_t kSmemRot = 132u * 1024u + 128u * 128u * sizeof(float); // 196 KiB (Cycle 7 +64 KiB sm_ep)
+  constexpr size_t kSmem128V2NoRot = 162u * 1024u;                        // 162 KiB (V2 5 stages)
+  constexpr size_t kSmem128V2Rot = 162u * 1024u + 32u * 1024u;            // 194 KiB (V2 5 stages +32 KiB warp sm_ep)
+  constexpr size_t kSmem256V2NoRot = 193u * 1024u;                        // 193 KiB (V2 128x256 4 stages)
+  constexpr size_t kSmem256V2Rot = 193u * 1024u + 32u * 1024u;            // 225 KiB (V2 128x256 4 stages +32 KiB sm_ep)
 
   const auto spec = vx::fitq2::fitq2_code_spec_value(static_cast<vx::fitq2::Fitq2Code>(code_v2));
   const float eff_centre = (spec.q_max > 127) ? (spec.centre - 128.0f) : spec.centre;
@@ -395,9 +558,14 @@ bool hopper_launch_fitq2_prefill_wgmma_ex(
     const int n_strip = std::min(max_rows, N - row_off);
     const int nt_off = row_off >> 4;
     const int nt_strip = n_strip >> 4;
+    const bool wait_pdl = (row_off > 0);
     bool up_ok = false;
     switch (static_cast<vx::fitq2::Fitq2Code>(code_v2)) {
-#define VX_HOP_FQ2_UP(C)                                                                         case vx::fitq2::Fitq2Code::C:                                                                    up_ok = dispatch_fitq2_unpack_strip<static_cast<uint8_t>(vx::fitq2::Fitq2Code::C)>(                streams, NT_total, nt_off, nt_strip, K, d_w_s8, stream);                                   break;
+#define VX_HOP_FQ2_UP(C)                                                                         \
+  case vx::fitq2::Fitq2Code::C:                                                                  \
+    up_ok = dispatch_fitq2_unpack_strip<static_cast<uint8_t>(vx::fitq2::Fitq2Code::C)>(          \
+        streams, NT_total, nt_off, nt_strip, K, d_w_s8, use_pdl, wait_pdl, stream);              \
+    break;
       VX_HOP_FQ2_UP(FQ0P5)
       VX_HOP_FQ2_UP(FQ0P75)
       VX_HOP_FQ2_UP(FQ1)
@@ -424,16 +592,117 @@ bool hopper_launch_fitq2_prefill_wgmma_ex(
                              128u, 128u, GmmaSwizzleMode::Swizzle128B)) {
       return false;
     }
-    const dim3 grid(static_cast<unsigned>((n_strip + 127) >> 7), static_cast<unsigned>((R + 127) >> 7));
-    const dim3 block(384u);
-    if (launch_kernel_pdl(
-            k_hopper_fitq2_wgmma_s8_128x128_sm90, grid, block, kSmem, stream, use_pdl,
-            tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
-            R, n_strip, row_off, K, fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
-      return false;
+
+    const auto gplan256 = plan_hopper_persistent_gemm_bn256(R, n_strip, K, tel.sm_count, env);
+    const bool use_256_v2 = (v2_mode >= 2 && n_strip >= 256) ||
+                            (v2_mode == 1 && n_strip >= 256 &&
+                             gplan256.total_tiles >= std::max(1, (tel.sm_count * 3) / 4));
+
+    if (use_256_v2) {
+      const size_t kSmem256 = fuse_rot128 ? kSmem256V2Rot : kSmem256V2NoRot;
+      const dim3 grid(static_cast<unsigned>(gplan256.launch_ctas));
+      const dim3 block(384u);
+      if (gplan256.use_cluster_2x1) {
+        if (!configure_dynamic_smem_once(
+                s_fq2_256_v2_smem[1], dev, stream, k_hopper_fitq2_wgmma_s8_128x256_v2_sm90<true>, kSmem256V2Rot) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fitq2_wgmma_s8_128x256_v2_sm90<true>, grid, block, kSmem256, stream, use_pdl, true,
+                tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
+                R, n_strip, row_off, K, gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m,
+                fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
+          return false;
+        }
+      } else {
+        if (!configure_dynamic_smem_once(
+                s_fq2_256_v2_smem[0], dev, stream, k_hopper_fitq2_wgmma_s8_128x256_v2_sm90<false>, kSmem256V2Rot) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fitq2_wgmma_s8_128x256_v2_sm90<false>, grid, block, kSmem256, stream, use_pdl, false,
+                tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
+                R, n_strip, row_off, K, gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m,
+                fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
+          return false;
+        }
+      }
+    } else if (v2_mode >= 1) {
+      const auto gplan = plan_hopper_persistent_gemm(R, n_strip, K, tel.sm_count, env);
+      const size_t kSmem128 = fuse_rot128 ? kSmem128V2Rot : kSmem128V2NoRot;
+      const dim3 grid(static_cast<unsigned>(gplan.launch_ctas));
+      const dim3 block(384u);
+      if (gplan.use_cluster_2x1) {
+        if (!configure_dynamic_smem_once(
+                s_fq2_128_v2_smem[1], dev, stream, k_hopper_fitq2_wgmma_s8_128x128_v2_sm90<true>, kSmem128V2Rot) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fitq2_wgmma_s8_128x128_v2_sm90<true>, grid, block, kSmem128, stream, use_pdl, true,
+                tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
+                R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
+                fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
+          return false;
+        }
+      } else {
+        if (!configure_dynamic_smem_once(
+                s_fq2_128_v2_smem[0], dev, stream, k_hopper_fitq2_wgmma_s8_128x128_v2_sm90<false>, kSmem128V2Rot) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fitq2_wgmma_s8_128x128_v2_sm90<false>, grid, block, kSmem128, stream, use_pdl, false,
+                tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
+                R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
+                fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
+          return false;
+        }
+      }
+    } else {
+      // Exact Cycle 7 baseline (VX_HOPPER_FITQ2_WGMMA_V2=0)
+      const auto gplan = plan_hopper_persistent_gemm(R, n_strip, K, tel.sm_count, env);
+      const size_t kSmem = fuse_rot128 ? kSmemRot : kSmemNoRot;
+      const dim3 grid(static_cast<unsigned>(gplan.launch_ctas));
+      const dim3 block(384u);
+      if (gplan.use_cluster_2x1) {
+        if (!configure_dynamic_smem_once(
+                s_fq2_128_smem[1], dev, stream, k_hopper_fitq2_wgmma_s8_128x128_sm90<true>, kSmemRot) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fitq2_wgmma_s8_128x128_sm90<true>, grid, block, kSmem, stream, use_pdl, true,
+                tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
+                R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
+                fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
+          return false;
+        }
+      } else {
+        if (!configure_dynamic_smem_once(
+                s_fq2_128_smem[0], dev, stream, k_hopper_fitq2_wgmma_s8_128x128_sm90<false>, kSmemRot) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fitq2_wgmma_s8_128x128_sm90<false>, grid, block, kSmem, stream, use_pdl, false,
+                tmap_a, tmap_b, s_row, out_signs, unit, eff_centre, x_scale, x_sum, x_wsum,
+                R, n_strip, row_off, K, gplan.m_tiles, gplan.n_tiles, gplan.group_m,
+                fuse_rot128, out_segs, add_to_y) != cudaSuccess) {
+          return false;
+        }
+      }
     }
   }
   return true;
+}
+
+}  // namespace
+
+bool hopper_launch_fitq2_prefill_wgmma_ex(
+    uint8_t code_v2,
+    const uint32_t* streams,
+    const float* s_row,
+    const uint32_t* out_signs,
+    float unit,
+    bool fuse_rot128,
+    const int8_t* x_i8,
+    const float* x_scale,
+    const int32_t* x_sum,
+    const float* x_wsum,
+    const HopperOutSeg4& out_segs,
+    int R,
+    int N,
+    int K,
+    bool add_to_y,
+    cudaStream_t stream) {
+  return hopper_launch_fitq2_prefill_wgmma_ex_impl(
+      code_v2, streams, s_row, out_signs, unit, fuse_rot128,
+      x_i8, x_scale, x_sum, x_wsum, out_segs, R, N, K, add_to_y, -1, stream);
 }
 
 bool hopper_launch_fitq2_decode_hbm3(
@@ -506,6 +775,142 @@ bool hopper_launch_fp8_wgmma_gemm(
   if (!tel.is_hopper_exact()) return false;
   if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_wgmma, true)) return false;
 
+  const bool use_pdl = hopper_feature_enabled(env.enable_hopper_pack, env.enable_pdl, true);
+  HopperL2PersistGuard l2_guard(
+      stream, tel, env, HopperWorkloadKind::Prefill,
+      const_cast<uint8_t*>(a_e4m3), static_cast<size_t>(M) * static_cast<size_t>(K));
+
+  // Cycle 10 Persistent 3-WG 128x256 / 128x128 V2 fast path for native FP8 GEMMs (M >= 65, N >= 128).
+  const int v2_mode = cached_hopper_fp8_v2_mode();
+  if (v2_mode >= 1 && M >= 65 && N >= 128) {
+    HopperTensorMap tmap_a128{}, tmap_b128{};
+    if (tma_encode_tiled_2d(tmap_a128, a_e4m3, HopperTmaDataType::Uint8,
+                            static_cast<uint64_t>(K), static_cast<uint64_t>(M), static_cast<uint64_t>(K),
+                            128u, 128u, GmmaSwizzleMode::Swizzle128B) &&
+        tma_encode_tiled_2d(tmap_b128, b_e4m3, HopperTmaDataType::Uint8,
+                            static_cast<uint64_t>(K), static_cast<uint64_t>(N), static_cast<uint64_t>(K),
+                            128u, 128u, GmmaSwizzleMode::Swizzle128B)) {
+      const HopperOutSeg4 seg = HopperOutSeg4::single(c_out, N, ldc, scale_ab);
+      const auto gplan256 = plan_hopper_persistent_gemm_bn256(M, N, K, tel.sm_count, env);
+      const bool use_256 = (v2_mode >= 2 && N >= 256) ||
+                           (N >= 256 && gplan256.total_tiles >= std::max(1, (tel.sm_count * 3) / 4));
+      if (!use_block_scale_128 || sfb_blk128 == nullptr) {
+        if (!use_block_scale_128) {
+          static vx::gpu::PerDeviceOnce s_fp8_ts_256_smem[2];
+          static vx::gpu::PerDeviceOnce s_fp8_ts_128_smem[2];
+          constexpr size_t kSmem256Ts = 4u * (16384u + 32768u) + 2048u;
+          constexpr size_t kSmem128Ts = 5u * (16384u + 16384u) + 2048u;
+          if (use_256) {
+            const dim3 g(static_cast<unsigned>(gplan256.launch_ctas));
+            if (gplan256.use_cluster_2x1) {
+              if (configure_dynamic_smem_once(s_fp8_ts_256_smem[1], dev, stream,
+                                              k_hopper_fp8_wgmma_128x256_v2_sm90<true, false>, kSmem256Ts) &&
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x256_v2_sm90<true, false>, g, dim3(384u), kSmem256Ts, stream,
+                      use_pdl, true, tmap_a128, tmap_b128, nullptr, nullptr, M, N, 0, 0, K,
+                      gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m, seg, false) == cudaSuccess) {
+                return true;
+              }
+            } else {
+              if (configure_dynamic_smem_once(s_fp8_ts_256_smem[0], dev, stream,
+                                              k_hopper_fp8_wgmma_128x256_v2_sm90<false, false>, kSmem256Ts) &&
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x256_v2_sm90<false, false>, g, dim3(384u), kSmem256Ts, stream,
+                      use_pdl, false, tmap_a128, tmap_b128, nullptr, nullptr, M, N, 0, 0, K,
+                      gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m, seg, false) == cudaSuccess) {
+                return true;
+              }
+            }
+          } else {
+            const auto gplan = plan_hopper_persistent_gemm(M, N, K, tel.sm_count, env);
+            const dim3 g(static_cast<unsigned>(gplan.launch_ctas));
+            if (gplan.use_cluster_2x1) {
+              if (configure_dynamic_smem_once(s_fp8_ts_128_smem[1], dev, stream,
+                                              k_hopper_fp8_wgmma_128x128_v2_sm90<true, false>, kSmem128Ts) &&
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x128_v2_sm90<true, false>, g, dim3(384u), kSmem128Ts, stream,
+                      use_pdl, true, tmap_a128, tmap_b128, nullptr, nullptr, M, N, 0, 0, K,
+                      gplan.m_tiles, gplan.n_tiles, gplan.group_m, seg, false) == cudaSuccess) {
+                return true;
+              }
+            } else {
+              if (configure_dynamic_smem_once(s_fp8_ts_128_smem[0], dev, stream,
+                                              k_hopper_fp8_wgmma_128x128_v2_sm90<false, false>, kSmem128Ts) &&
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x128_v2_sm90<false, false>, g, dim3(384u), kSmem128Ts, stream,
+                      use_pdl, false, tmap_a128, tmap_b128, nullptr, nullptr, M, N, 0, 0, K,
+                      gplan.m_tiles, gplan.n_tiles, gplan.group_m, seg, false) == cudaSuccess) {
+                return true;
+              }
+            }
+          }
+        }
+      } else {
+        // Block-128 scaled native FP8: transpose sfb[N, nb128] -> sfb_t[nb128, sfb_stride] in strip scratch!
+        const int nb128 = K >> 7;
+        const int sfb_stride = use_256 ? ((N + 255) & ~255) : ((N + 127) & ~127);
+        const size_t sfb_bytes = static_cast<size_t>(nb128) * static_cast<size_t>(sfb_stride) * sizeof(float);
+        const auto strip = get_hopper_strip_scratch(dev, stream);
+        if (strip.ptr && strip.bytes >= sfb_bytes) {
+          float* d_sfb_t = reinterpret_cast<float*>(strip.ptr);
+          const int t_grid = std::min(4096, (nb128 * sfb_stride + 255) / 256);
+          if (launch_kernel_pdl(k_hopper_transpose_sfb_pad_sm90<0>,
+                                dim3(static_cast<unsigned>(t_grid)), dim3(256u), 0u, stream, use_pdl,
+                                sfb_blk128, d_sfb_t, N, nb128, sfb_stride) == cudaSuccess) {
+            static vx::gpu::PerDeviceOnce s_fp8_bs_256_smem[2];
+            static vx::gpu::PerDeviceOnce s_fp8_bs_128_smem[2];
+            constexpr size_t kSmem256Bs = 4u * (16384u + 32768u) + 8u * 1024u + 2048u;
+            constexpr size_t kSmem128Bs = 5u * (16384u + 16384u) + 10u * 512u + 2048u;
+            if (use_256) {
+              const dim3 g(static_cast<unsigned>(gplan256.launch_ctas));
+              if (gplan256.use_cluster_2x1) {
+                if (configure_dynamic_smem_once(s_fp8_bs_256_smem[1], dev, stream,
+                                                k_hopper_fp8_wgmma_128x256_v2_sm90<true, true>, kSmem256Bs) &&
+                    launch_kernel_pdl_cluster(
+                        k_hopper_fp8_wgmma_128x256_v2_sm90<true, true>, g, dim3(384u), kSmem256Bs, stream,
+                        use_pdl, true, tmap_a128, tmap_b128, sfa_blk128, d_sfb_t, M, N, sfb_stride, 0, K,
+                        gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m, seg, false) == cudaSuccess) {
+                  return true;
+                }
+              } else {
+                if (configure_dynamic_smem_once(s_fp8_bs_256_smem[0], dev, stream,
+                                                k_hopper_fp8_wgmma_128x256_v2_sm90<false, true>, kSmem256Bs) &&
+                    launch_kernel_pdl_cluster(
+                        k_hopper_fp8_wgmma_128x256_v2_sm90<false, true>, g, dim3(384u), kSmem256Bs, stream,
+                        use_pdl, false, tmap_a128, tmap_b128, sfa_blk128, d_sfb_t, M, N, sfb_stride, 0, K,
+                        gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m, seg, false) == cudaSuccess) {
+                  return true;
+                }
+              }
+            } else {
+              const auto gplan = plan_hopper_persistent_gemm(M, N, K, tel.sm_count, env);
+              const dim3 g(static_cast<unsigned>(gplan.launch_ctas));
+              if (gplan.use_cluster_2x1) {
+                if (configure_dynamic_smem_once(s_fp8_bs_128_smem[1], dev, stream,
+                                                k_hopper_fp8_wgmma_128x128_v2_sm90<true, true>, kSmem128Bs) &&
+                    launch_kernel_pdl_cluster(
+                        k_hopper_fp8_wgmma_128x128_v2_sm90<true, true>, g, dim3(384u), kSmem128Bs, stream,
+                        use_pdl, true, tmap_a128, tmap_b128, sfa_blk128, d_sfb_t, M, N, sfb_stride, 0, K,
+                        gplan.m_tiles, gplan.n_tiles, gplan.group_m, seg, false) == cudaSuccess) {
+                  return true;
+                }
+              } else {
+                if (configure_dynamic_smem_once(s_fp8_bs_128_smem[0], dev, stream,
+                                                k_hopper_fp8_wgmma_128x128_v2_sm90<false, true>, kSmem128Bs) &&
+                    launch_kernel_pdl_cluster(
+                        k_hopper_fp8_wgmma_128x128_v2_sm90<false, true>, g, dim3(384u), kSmem128Bs, stream,
+                        use_pdl, false, tmap_a128, tmap_b128, sfa_blk128, d_sfb_t, M, N, sfb_stride, 0, K,
+                        gplan.m_tiles, gplan.n_tiles, gplan.group_m, seg, false) == cudaSuccess) {
+                  return true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   HopperTensorMap tmap_a{};
   HopperTensorMap tmap_b{};
   if (!tma_encode_tiled_2d(tmap_a, a_e4m3, HopperTmaDataType::Uint8,
@@ -518,11 +923,6 @@ bool hopper_launch_fp8_wgmma_gemm(
                            128u, 64u, GmmaSwizzleMode::Swizzle128B)) {
     return false;
   }
-
-  const bool use_pdl = hopper_feature_enabled(env.enable_hopper_pack, env.enable_pdl, true);
-  HopperL2PersistGuard l2_guard(
-      stream, tel, env, HopperWorkloadKind::Prefill,
-      const_cast<uint8_t*>(a_e4m3), static_cast<size_t>(M) * static_cast<size_t>(K));
 
   const dim3 grid(static_cast<unsigned>((N + 63) >> 6), static_cast<unsigned>((M + 63) >> 6));
   const dim3 block(256u);
@@ -812,11 +1212,15 @@ bool hopper_launch_w4a8_linear_impl(
     bool is_sp,
     void* d_scratch,
     size_t scratch_bytes,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int cluster_override = -1,
+    int v2_mode_override = -1) {
   if (!d_w || (!d_x_f32 && !d_x_f16) || N <= 0 || K <= 0 || M <= 0) return false;
   const int dev = vx::gpu::current_device_ordinal();
   const auto tel = query_hopper_telemetry(dev);
-  const auto& env = cached_hopper_env_config();
+  HopperEnvConfig env = cached_hopper_env_config();
+  if (cluster_override == 0) env.enable_cluster_multicast = HopperTriState::Off;
+  else if (cluster_override == 1) env.enable_cluster_multicast = HopperTriState::On;
   const auto plan = plan_hopper_w4a8_dispatch(M, N, K, IS_MXFP4, tel, env);
   if (plan.mode == HopperW4A8Mode::Fallback) return false;
 
@@ -854,8 +1258,8 @@ bool hopper_launch_w4a8_linear_impl(
   uint8_t* d_a_e4m3 = static_cast<uint8_t*>(d_scratch);
   float* d_sfa = reinterpret_cast<float*>(d_a_e4m3 + al256(static_cast<size_t>(M) * static_cast<size_t>(K)));
 
-  // Step 1: Quantize activations -> Block-128 FP8 E4M3 + sfa[M, K/128] (with PDL producer launch).
-  const int q_grid = std::min(4096, (M * nb128 + 7) / 8);
+  // Step 1: Quantize activations -> Block-128 FP8 E4M3 + sfa[M, K/128] (32 blocks/CTA, STG.128 + PDL).
+  const int q_grid = std::min(4096, (M * nb128 + 31) / 32);
   const cudaError_t q_err = (x16 != nullptr)
       ? launch_kernel_pdl(k_hopper_quantize_act_e4m3_128_sm90<true>,
                           dim3(static_cast<unsigned>(q_grid)), dim3(256u), 0u, stream, plan.use_pdl,
@@ -865,30 +1269,62 @@ bool hopper_launch_w4a8_linear_impl(
                           d_x_f32, x16, eff_ldx, M, K, d_a_e4m3, d_sfa);
   if (q_err != cudaSuccess) return false;
 
-  // Step 2a (M >= 65): High-Throughput Strip-Unpack + 3-WG 128x128 FP8 QGMMA (`1,979 TFLOPS`!)
-  // Eliminates 64x per-M-tile weight re-unpacking and SMEM `facc` RMW overhead!
+  // Step 2a (M >= 65): Persistent 132-CTA + Optional 2x1 Cluster TMA Multicast FP8 QGMMA!
   if (M >= 65) {
+    const int v2_mode = (v2_mode_override >= 0) ? v2_mode_override : cached_hopper_fp8_v2_mode();
     const auto strip = get_hopper_strip_scratch(dev, stream);
     const size_t bytes_per_row = static_cast<size_t>(K) + static_cast<size_t>(nb128) * sizeof(float);
-    const int max_rows = strip.ptr ? (static_cast<int>(strip.bytes / bytes_per_row) & ~127) : 0;
+    const size_t sfb_pad_reserve = al256(static_cast<size_t>(nb128) * 256u * sizeof(float)) + 256u;
+    const size_t usable_strip = (strip.ptr && strip.bytes > sfb_pad_reserve) ? (strip.bytes - sfb_pad_reserve) : 0u;
+    const int max_rows_raw = (usable_strip > 0u) ? static_cast<int>(usable_strip / bytes_per_row) : 0;
+    const int max_rows = (v2_mode > 0 && max_rows_raw >= 256) ? (max_rows_raw & ~255) : (max_rows_raw & ~127);
     if (max_rows >= 128) {
       HopperTensorMap tmap_a128{};
-      static vx::gpu::PerDeviceOnce s_fp8_128_smem;
-      constexpr size_t kSmem128 = 4u * (16384u + 16384u + 512u) + 2048u;  // 132 KiB (4 stages + sm.sfb[4][128])
+      static vx::gpu::PerDeviceOnce s_fp8_128_smem[2];
+      static vx::gpu::PerDeviceOnce s_fp8_128_v2_smem[2];
+      static vx::gpu::PerDeviceOnce s_fp8_256_v2_smem[2];
+      constexpr size_t kSmem128 = 4u * (16384u + 16384u) + 8u * 512u + 2048u;        // 134 KiB (Cycle 7)
+      constexpr size_t kSmem128V2 = 5u * (16384u + 16384u) + 10u * 512u + 2048u;     // 167 KiB (V2 5-stage)
+      constexpr size_t kSmem256V2 = 4u * (16384u + 32768u) + 8u * 1024u + 2048u;     // 202 KiB (V2 128x256)
       if (tma_encode_tiled_2d(tmap_a128, d_a_e4m3, HopperTmaDataType::Uint8,
                               static_cast<uint64_t>(K), static_cast<uint64_t>(M),
-                              static_cast<uint64_t>(K), 128u, 128u, GmmaSwizzleMode::Swizzle128B) &&
-          configure_dynamic_smem_once(s_fp8_128_smem, dev, stream, k_hopper_fp8_wgmma_128x128_outseg_sm90, kSmem128)) {
+                              static_cast<uint64_t>(K), 128u, 128u, GmmaSwizzleMode::Swizzle128B)) {
         uint8_t* d_w_e4m3 = strip.ptr;
         bool all_ok = true;
         for (int row_off = 0; row_off < N; row_off += max_rows) {
           const int n_strip = std::min(max_rows, N - row_off);
           const size_t w_bytes = al256(static_cast<size_t>(n_strip) * static_cast<size_t>(K));
           float* d_sfb_t = reinterpret_cast<float*>(d_w_e4m3 + w_bytes);
-          const int total_jobs = ((n_strip + 7) >> 3) * nb128;
-          const int up_grid = std::min(4096, (total_jobs + 7) / 8);
-          k_hopper_unpack_w4_strip_e4m3_sm90<IS_MXFP4><<<up_grid, 256u, 0u, stream>>>(
-              d_w, eff_rb, N, row_off, n_strip, K, is_sp, d_w_e4m3, d_sfb_t);
+
+          const auto gplan256 = plan_hopper_persistent_gemm_bn256(M, n_strip, K, tel.sm_count, env);
+          const bool use_256_v2 = (v2_mode >= 2 && n_strip >= 256) ||
+                                  (v2_mode == 1 && n_strip >= 256 &&
+                                   gplan256.total_tiles >= std::max(1, (tel.sm_count * 3) / 4));
+          const int sfb_stride = use_256_v2 ? ((n_strip + 255) & ~255) : ((n_strip + 127) & ~127);
+
+          if (v2_mode >= 1) {
+            const int total_jobs = ((sfb_stride + 7) >> 3) * nb128;
+            const int up_grid = std::min(4096, (total_jobs + 7) / 8);
+            if (launch_kernel_pdl(
+                    k_hopper_unpack_w4_strip_e4m3_v2_sm90<IS_MXFP4>,
+                    dim3(static_cast<unsigned>(up_grid)), dim3(256u), 0u, stream, plan.use_pdl,
+                    d_w, eff_rb, N, row_off, n_strip, sfb_stride, K, is_sp, d_w_e4m3, d_sfb_t,
+                    /*wait_before_write=*/(row_off > 0)) != cudaSuccess) {
+              all_ok = false;
+              break;
+            }
+          } else {
+            const int total_jobs = ((n_strip + 7) >> 3) * nb128;
+            const int up_grid = std::min(4096, (total_jobs + 7) / 8);
+            if (launch_kernel_pdl(
+                    k_hopper_unpack_w4_strip_e4m3_sm90<IS_MXFP4>,
+                    dim3(static_cast<unsigned>(up_grid)), dim3(256u), 0u, stream, plan.use_pdl,
+                    d_w, eff_rb, N, row_off, n_strip, K, is_sp, d_w_e4m3, d_sfb_t,
+                    /*wait_before_write=*/(row_off > 0)) != cudaSuccess) {
+              all_ok = false;
+              break;
+            }
+          }
 
           HopperTensorMap tmap_b128{};
           if (!tma_encode_tiled_2d(tmap_b128, d_w_e4m3, HopperTmaDataType::Uint8,
@@ -897,13 +1333,85 @@ bool hopper_launch_w4a8_linear_impl(
             all_ok = false;
             break;
           }
-          const dim3 grid128(static_cast<unsigned>((n_strip + 127) >> 7),
-                             static_cast<unsigned>((M + 127) >> 7));
-          if (launch_kernel_pdl(
-                  k_hopper_fp8_wgmma_128x128_outseg_sm90, grid128, dim3(384u), kSmem128, stream, plan.use_pdl,
-                  tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, row_off, K, out_segs, accumulate) != cudaSuccess) {
-            all_ok = false;
-            break;
+
+          if (use_256_v2) {
+            const dim3 grid256(static_cast<unsigned>(gplan256.launch_ctas));
+            if (gplan256.use_cluster_2x1) {
+              if (!configure_dynamic_smem_once(
+                      s_fp8_256_v2_smem[1], dev, stream, k_hopper_fp8_wgmma_128x256_v2_sm90<true, true>, kSmem256V2) ||
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x256_v2_sm90<true, true>, grid256, dim3(384u), kSmem256V2, stream,
+                      plan.use_pdl, true,
+                      tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, sfb_stride, row_off, K,
+                      gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m, out_segs, accumulate) != cudaSuccess) {
+                all_ok = false;
+                break;
+              }
+            } else {
+              if (!configure_dynamic_smem_once(
+                      s_fp8_256_v2_smem[0], dev, stream, k_hopper_fp8_wgmma_128x256_v2_sm90<false, true>, kSmem256V2) ||
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x256_v2_sm90<false, true>, grid256, dim3(384u), kSmem256V2, stream,
+                      plan.use_pdl, false,
+                      tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, sfb_stride, row_off, K,
+                      gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m, out_segs, accumulate) != cudaSuccess) {
+                all_ok = false;
+                break;
+              }
+            }
+          } else if (v2_mode >= 1) {
+            const auto gplan = plan_hopper_persistent_gemm(M, n_strip, K, tel.sm_count, env);
+            const dim3 grid128(static_cast<unsigned>(gplan.launch_ctas));
+            if (gplan.use_cluster_2x1) {
+              if (!configure_dynamic_smem_once(
+                      s_fp8_128_v2_smem[1], dev, stream, k_hopper_fp8_wgmma_128x128_v2_sm90<true, true>, kSmem128V2) ||
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x128_v2_sm90<true, true>, grid128, dim3(384u), kSmem128V2, stream,
+                      plan.use_pdl, true,
+                      tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, sfb_stride, row_off, K,
+                      gplan.m_tiles, gplan.n_tiles, gplan.group_m, out_segs, accumulate) != cudaSuccess) {
+                all_ok = false;
+                break;
+              }
+            } else {
+              if (!configure_dynamic_smem_once(
+                      s_fp8_128_v2_smem[0], dev, stream, k_hopper_fp8_wgmma_128x128_v2_sm90<false, true>, kSmem128V2) ||
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x128_v2_sm90<false, true>, grid128, dim3(384u), kSmem128V2, stream,
+                      plan.use_pdl, false,
+                      tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, sfb_stride, row_off, K,
+                      gplan.m_tiles, gplan.n_tiles, gplan.group_m, out_segs, accumulate) != cudaSuccess) {
+                all_ok = false;
+                break;
+              }
+            }
+          } else {
+            // Exact Cycle 7 baseline (VX_HOPPER_FP8_WGMMA_V2=0)
+            const auto gplan = plan_hopper_persistent_gemm(M, n_strip, K, tel.sm_count, env);
+            const dim3 grid128(static_cast<unsigned>(gplan.launch_ctas));
+            if (gplan.use_cluster_2x1) {
+              if (!configure_dynamic_smem_once(
+                      s_fp8_128_smem[1], dev, stream, k_hopper_fp8_wgmma_128x128_outseg_sm90<true>, kSmem128) ||
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x128_outseg_sm90<true>, grid128, dim3(384u), kSmem128, stream,
+                      plan.use_pdl, true,
+                      tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, row_off, K,
+                      gplan.m_tiles, gplan.n_tiles, gplan.group_m, out_segs, accumulate) != cudaSuccess) {
+                all_ok = false;
+                break;
+              }
+            } else {
+              if (!configure_dynamic_smem_once(
+                      s_fp8_128_smem[0], dev, stream, k_hopper_fp8_wgmma_128x128_outseg_sm90<false>, kSmem128) ||
+                  launch_kernel_pdl_cluster(
+                      k_hopper_fp8_wgmma_128x128_outseg_sm90<false>, grid128, dim3(384u), kSmem128, stream,
+                      plan.use_pdl, false,
+                      tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, row_off, K,
+                      gplan.m_tiles, gplan.n_tiles, gplan.group_m, out_segs, accumulate) != cudaSuccess) {
+                all_ok = false;
+                break;
+              }
+            }
           }
         }
         if (all_ok) return true;
@@ -971,6 +1479,241 @@ bool hopper_launch_mxfp4_w4a8_linear(
   return hopper_launch_w4a8_linear_impl<true>(
       d_w, row_stride_bytes, N, K, d_x_f32, ldx, d_x_f16, M,
       out_segs, accumulate, false, d_scratch, scratch_bytes, stream);
+}
+
+namespace {
+
+bool hopper_launch_mxfp8_linear_impl(
+    const uint8_t* d_w,
+    size_t row_stride_bytes,
+    int N,
+    int K,
+    const float* d_x_f32,
+    int ldx,
+    const void* d_x_f16,
+    int M,
+    const HopperOutSeg4& out_segs,
+    bool accumulate,
+    void* d_scratch,
+    size_t scratch_bytes,
+    cudaStream_t stream,
+    int cluster_override = -1,
+    int v2_mode_override = -1) {
+  if (!d_w || (!d_x_f32 && !d_x_f16) || N <= 0 || K <= 0 || M < 16 || (K & 127) != 0) return false;
+  if (!cached_hopper_mxfp8_wgmma_enabled()) return false;
+
+  const int dev = vx::gpu::current_device_ordinal();
+  const auto tel = query_hopper_telemetry(dev);
+  HopperEnvConfig env = cached_hopper_env_config();
+  if (cluster_override == 0) env.enable_cluster_multicast = HopperTriState::Off;
+  else if (cluster_override == 1) env.enable_cluster_multicast = HopperTriState::On;
+  if (!tel.is_hopper_exact()) return false;
+  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_wgmma, true) ||
+      !hopper_feature_enabled(env.enable_hopper_pack, env.enable_tma, true)) {
+    return false;
+  }
+
+  const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
+  const int nb128 = K >> 7;
+  const size_t a_bytes = al256(static_cast<size_t>(M) * static_cast<size_t>(K));
+  const size_t sfa_bytes = al256(static_cast<size_t>(M) * static_cast<size_t>(nb128) * sizeof(float));
+  const size_t act_scratch_bytes = a_bytes + sfa_bytes;
+  if (!d_scratch || scratch_bytes < act_scratch_bytes) return false;
+
+  const size_t bytes_per_row = static_cast<size_t>(K) + static_cast<size_t>(nb128) * sizeof(float);
+  const size_t sfb_pad_reserve = al256(static_cast<size_t>(nb128) * 256u * sizeof(float)) + 256u;
+  HopperStripBuf strip = get_hopper_strip_scratch(dev, stream);
+  if (!strip.ptr && scratch_bytes > act_scratch_bytes + sfb_pad_reserve) {
+    strip.ptr = static_cast<uint8_t*>(d_scratch) + act_scratch_bytes;
+    strip.bytes = scratch_bytes - act_scratch_bytes;
+  }
+  const size_t usable_strip = (strip.ptr && strip.bytes > sfb_pad_reserve) ? (strip.bytes - sfb_pad_reserve) : 0u;
+  const int max_rows_raw = (usable_strip > 0u) ? static_cast<int>(usable_strip / bytes_per_row) : 0;
+  const int max_rows = (max_rows_raw >= 256) ? (max_rows_raw & ~255) : (max_rows_raw & ~127);
+  if (max_rows < 128) return false;
+
+  uint8_t* d_a_e4m3 = static_cast<uint8_t*>(d_scratch);
+  float* d_sfa = reinterpret_cast<float*>(d_a_e4m3 + a_bytes);
+  HopperTensorMap tmap_a128{};
+  if (!tma_encode_tiled_2d(tmap_a128, d_a_e4m3, HopperTmaDataType::Uint8,
+                           static_cast<uint64_t>(K), static_cast<uint64_t>(M),
+                           static_cast<uint64_t>(K), 128u, 128u, GmmaSwizzleMode::Swizzle128B)) {
+    return false;
+  }
+
+  const size_t eff_rb = (row_stride_bytes > 0)
+                            ? row_stride_bytes
+                            : (static_cast<size_t>(K >> 5) * kHopperMxfp8BlockBytes);
+  const auto* x16 = static_cast<const __half*>(d_x_f16);
+  const int eff_ldx = (ldx > 0) ? ldx : K;
+  const bool use_pdl = hopper_feature_enabled(env.enable_hopper_pack, env.enable_pdl, true);
+
+  // Step 1: Quantize activations -> Block-128 FP8 E4M3 + sfa[M, K/128] (direct from F32 when d_x_f16 == nullptr).
+  const int q_grid = std::min(4096, (M * nb128 + 31) / 32);
+  const cudaError_t q_err = (x16 != nullptr)
+      ? launch_kernel_pdl(k_hopper_quantize_act_e4m3_128_sm90<true>,
+                          dim3(static_cast<unsigned>(q_grid)), dim3(256u), 0u, stream, use_pdl,
+                          d_x_f32, x16, eff_ldx, M, K, d_a_e4m3, d_sfa)
+      : launch_kernel_pdl(k_hopper_quantize_act_e4m3_128_sm90<false>,
+                          dim3(static_cast<unsigned>(q_grid)), dim3(256u), 0u, stream, use_pdl,
+                          d_x_f32, x16, eff_ldx, M, K, d_a_e4m3, d_sfa);
+  if (q_err != cudaSuccess) return false;
+
+  // Step 2: Strip-unpack MXFP8 -> Block-128 E4M3 + sfb_t, then run Persistent 128x256 V2 / 128x128 V2 QGMMA!
+  static vx::gpu::PerDeviceOnce s_mxfp8_128_v2_smem[2];
+  static vx::gpu::PerDeviceOnce s_mxfp8_256_v2_smem[2];
+  constexpr size_t kSmem128V2 = 5u * (16384u + 16384u) + 10u * 512u + 2048u;     // 167 KiB (V2 5-stage)
+  constexpr size_t kSmem256V2 = 4u * (16384u + 32768u) + 8u * 1024u + 2048u;     // 202 KiB (V2 128x256)
+  const int v2_mode = (v2_mode_override >= 0) ? v2_mode_override : cached_hopper_fp8_v2_mode();
+  uint8_t* d_w_e4m3 = strip.ptr;
+
+  for (int row_off = 0; row_off < N; row_off += max_rows) {
+    const int n_strip = std::min(max_rows, N - row_off);
+    const size_t w_bytes = al256(static_cast<size_t>(n_strip) * static_cast<size_t>(K));
+    float* d_sfb_t = reinterpret_cast<float*>(d_w_e4m3 + w_bytes);
+
+    const auto gplan256 = plan_hopper_persistent_gemm_bn256(M, n_strip, K, tel.sm_count, env);
+    const bool use_256_v2 = (v2_mode >= 2 && n_strip >= 256) ||
+                            (v2_mode == 1 && n_strip >= 256 &&
+                             gplan256.total_tiles >= std::max(1, (tel.sm_count * 3) / 4));
+    const int sfb_stride = use_256_v2 ? ((n_strip + 255) & ~255) : ((n_strip + 127) & ~127);
+
+    const int total_jobs = ((sfb_stride + 7) >> 3) * nb128;
+    const int up_grid = std::min(4096, (total_jobs + 7) / 8);
+    if (launch_kernel_pdl(
+            k_hopper_unpack_mxfp8_strip_e4m3_sm90<0>,
+            dim3(static_cast<unsigned>(up_grid)), dim3(256u), 0u, stream, use_pdl,
+            d_w, eff_rb, N, row_off, n_strip, sfb_stride, K, d_w_e4m3, d_sfb_t,
+            /*wait_before_write=*/(row_off > 0)) != cudaSuccess) {
+      return false;
+    }
+
+    HopperTensorMap tmap_b128{};
+    if (!tma_encode_tiled_2d(tmap_b128, d_w_e4m3, HopperTmaDataType::Uint8,
+                             static_cast<uint64_t>(K), static_cast<uint64_t>(n_strip),
+                             static_cast<uint64_t>(K), 128u, 128u, GmmaSwizzleMode::Swizzle128B)) {
+      return false;
+    }
+
+    if (use_256_v2) {
+      const dim3 grid256(static_cast<unsigned>(gplan256.launch_ctas));
+      if (gplan256.use_cluster_2x1) {
+        if (!configure_dynamic_smem_once(
+                s_mxfp8_256_v2_smem[1], dev, stream, k_hopper_fp8_wgmma_128x256_v2_sm90<true, true>, kSmem256V2) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fp8_wgmma_128x256_v2_sm90<true, true>, grid256, dim3(384u), kSmem256V2, stream,
+                use_pdl, true,
+                tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, sfb_stride, row_off, K,
+                gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m, out_segs, accumulate) != cudaSuccess) {
+          return false;
+        }
+      } else {
+        if (!configure_dynamic_smem_once(
+                s_mxfp8_256_v2_smem[0], dev, stream, k_hopper_fp8_wgmma_128x256_v2_sm90<false, true>, kSmem256V2) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fp8_wgmma_128x256_v2_sm90<false, true>, grid256, dim3(384u), kSmem256V2, stream,
+                use_pdl, false,
+                tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, sfb_stride, row_off, K,
+                gplan256.m_tiles, gplan256.n_tiles, gplan256.group_m, out_segs, accumulate) != cudaSuccess) {
+          return false;
+        }
+      }
+    } else {
+      const auto gplan = plan_hopper_persistent_gemm(M, n_strip, K, tel.sm_count, env);
+      const dim3 grid128(static_cast<unsigned>(gplan.launch_ctas));
+      if (gplan.use_cluster_2x1) {
+        if (!configure_dynamic_smem_once(
+                s_mxfp8_128_v2_smem[1], dev, stream, k_hopper_fp8_wgmma_128x128_v2_sm90<true, true>, kSmem128V2) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fp8_wgmma_128x128_v2_sm90<true, true>, grid128, dim3(384u), kSmem128V2, stream,
+                use_pdl, true,
+                tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, sfb_stride, row_off, K,
+                gplan.m_tiles, gplan.n_tiles, gplan.group_m, out_segs, accumulate) != cudaSuccess) {
+          return false;
+        }
+      } else {
+        if (!configure_dynamic_smem_once(
+                s_mxfp8_128_v2_smem[0], dev, stream, k_hopper_fp8_wgmma_128x128_v2_sm90<false, true>, kSmem128V2) ||
+            launch_kernel_pdl_cluster(
+                k_hopper_fp8_wgmma_128x128_v2_sm90<false, true>, grid128, dim3(384u), kSmem128V2, stream,
+                use_pdl, false,
+                tmap_a128, tmap_b128, d_sfa, d_sfb_t, M, n_strip, sfb_stride, row_off, K,
+                gplan.m_tiles, gplan.n_tiles, gplan.group_m, out_segs, accumulate) != cudaSuccess) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool hopper_launch_mxfp8_linear(
+    const uint8_t* d_w,
+    size_t row_stride_bytes,
+    int N,
+    int K,
+    const float* d_x_f32,
+    int ldx,
+    const void* d_x_f16,
+    int M,
+    const HopperOutSeg4& out_segs,
+    bool accumulate,
+    void* d_scratch,
+    size_t scratch_bytes,
+    cudaStream_t stream) {
+  return hopper_launch_mxfp8_linear_impl(
+      d_w, row_stride_bytes, N, K, d_x_f32, ldx, d_x_f16, M,
+      out_segs, accumulate, d_scratch, scratch_bytes, stream);
+}
+
+bool hopper_can_skip_f16_cast(
+    uint32_t ggml_type,
+    int M,
+    int K,
+    size_t scratch_bytes,
+    bool is_sp_known_false,
+    cudaStream_t stream) {
+  if (!cached_hopper_skip_f16_cast_enabled()) return false;
+  if (M < 32 || K <= 0 || (K & 127) != 0) return false;
+  const int dev = vx::gpu::current_device_ordinal();
+  const auto tel = query_hopper_telemetry(dev);
+  if (!tel.is_hopper_exact()) return false;
+  const auto& env = cached_hopper_env_config();
+  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_wgmma, true) ||
+      !hopper_feature_enabled(env.enable_hopper_pack, env.enable_tma, true)) {
+    return false;
+  }
+
+  const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
+  const int nb128 = K >> 7;
+  const size_t act_need = al256(static_cast<size_t>(M) * static_cast<size_t>(K)) +
+                          al256(static_cast<size_t>(M) * static_cast<size_t>(nb128) * sizeof(float));
+  if (scratch_bytes < act_need) return false;
+
+  const int t = static_cast<int>(ggml_type);
+  if (vx::quant::nvfp4::is_nvfp4(t)) {
+    if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_w4a8_fp8, true)) return false;
+    // `dispatch_nvfp4_linear_sm120` only dispatches `NVFP4-SP` to Hopper W4A8 WGMMA for `M >= 65`;
+    // `M = 1..64` runs `k_hopper_nvfp4_sp_m1_sm90` / `k_hopper_nvfp4_sp_tc_sm90`, which REQUIRE `d_x_f16`!
+    return is_sp_known_false ? (M >= 32) : (M >= 65);
+  }
+  if (vx::quant::nvfp4::is_mxfp4(t)) {
+    return hopper_feature_enabled(env.enable_hopper_pack, env.enable_w4a8_fp8, true);
+  }
+  if (vx::quant::nvfp4::is_mxfp8(t)) {
+    if (!cached_hopper_mxfp8_wgmma_enabled()) return false;
+    const size_t bytes_per_row = static_cast<size_t>(K) + static_cast<size_t>(nb128) * sizeof(float);
+    const size_t sfb_pad_reserve = al256(static_cast<size_t>(nb128) * 256u * sizeof(float)) + 256u;
+    const size_t min_strip_bytes = 128u * bytes_per_row + sfb_pad_reserve;
+    const auto strip = get_hopper_strip_scratch(dev, stream);
+    const size_t avail_strip = strip.ptr
+                                   ? strip.bytes
+                                   : ((scratch_bytes > act_need) ? (scratch_bytes - act_need) : 0u);
+    return avail_strip >= min_strip_bytes;
+  }
+  return false;
 }
 
 bool hopper_launch_moe_grouped_w4a8(
@@ -1096,6 +1839,127 @@ bool hopper_launch_moe_decode_w4a8(
 // Guarded to execute on Hopper (`cc == 90`); cleanly skips on non-Hopper GPUs (e.g. V100 sm_70).
 // =================================================================================================
 
+namespace {
+
+bool hopper_launch_fa3_d128_prefill_impl(
+    bool kv_int8,
+    const float* d_q,
+    const void* d_k_cache,
+    const void* d_v_cache,
+    int M, int prefix_len,
+    int n_head, int n_head_kv,
+    float attn_scale, float softcap,
+    bool is_sliding, int sliding_window, int kv_ring_cap,
+    float* d_attn_out,
+    const void* d_k_scale,
+    const void* d_v_scale,
+    const int32_t* d_block_table,
+    int split_override_force,
+    cudaStream_t stream) {
+  if (M <= 0 || n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0 ||
+      !d_q || !d_k_cache || !d_v_cache || !d_attn_out) {
+    return false;
+  }
+  if (kv_int8 && (!d_k_scale || !d_v_scale)) return false;
+  const int dev = vx::gpu::current_device_ordinal();
+  const auto& env = cached_hopper_env_config();
+  const auto tel = query_hopper_telemetry(dev);
+  if (!tel.is_hopper_exact()) return false;
+  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_fa3_dense, true) ||
+      !hopper_feature_enabled(env.enable_hopper_pack, env.enable_fa3_mla, true)) {
+    return false;
+  }
+
+  const int split_ovr = (split_override_force >= 0) ? split_override_force : env.fa3_splitkv_override;
+  auto sp_plan = plan_hopper_fa3_d128_splitkv(
+      M, prefix_len, n_head, n_head_kv, is_sliding, sliding_window, tel.sm_count, 16, split_ovr);
+
+  float* d_part_o = nullptr;
+  float* d_part_m = nullptr;
+  float* d_part_l = nullptr;
+  const size_t n_rows = static_cast<size_t>(M) * static_cast<size_t>(n_head);
+  if (sp_plan.n_splits > 1) {
+    const auto sp_buf = get_hopper_fa3_splitkv_scratch(dev, stream);
+    const auto al256 = [](size_t n) -> size_t { return (n + 255ull) & ~size_t(255ull); };
+    const size_t bytes_per_sp = n_rows * (128u * sizeof(float) + 2u * sizeof(float));
+    int max_cap = 1;
+    if (sp_buf.ptr && sp_buf.bytes > 1024u && bytes_per_sp > 0u) {
+      max_cap = static_cast<int>(std::min<size_t>(16u, (sp_buf.bytes - 1024u) / bytes_per_sp));
+    }
+    sp_plan = plan_hopper_fa3_d128_splitkv(
+        M, prefix_len, n_head, n_head_kv, is_sliding, sliding_window,
+        tel.sm_count, std::max(1, max_cap), split_ovr);
+    if (sp_plan.n_splits > 1 && sp_buf.ptr) {
+      const size_t o_bytes = al256(n_rows * static_cast<size_t>(sp_plan.n_splits) * 128u * sizeof(float));
+      const size_t ml_bytes = al256(n_rows * static_cast<size_t>(sp_plan.n_splits) * sizeof(float));
+      if (o_bytes + 2u * ml_bytes <= sp_buf.bytes) {
+        d_part_o = reinterpret_cast<float*>(sp_buf.ptr);
+        d_part_m = reinterpret_cast<float*>(sp_buf.ptr + o_bytes);
+        d_part_l = reinterpret_cast<float*>(sp_buf.ptr + o_bytes + ml_bytes);
+      } else {
+        sp_plan.n_splits = 1;
+      }
+    } else {
+      sp_plan.n_splits = 1;
+    }
+  }
+
+  constexpr size_t kFa3Smem = 3u * (2u * 16384u) + 1024u;  // 97 KiB (Q[32K]+2*K[32K]+2*V[32K]+slots -> 2 CTAs/SM!)
+  static vx::gpu::PerDeviceOnce s_fa3_d128_smem[8];
+  const dim3 grid(static_cast<unsigned>(n_head_kv),
+                  static_cast<unsigned>(sp_plan.n_qt),
+                  static_cast<unsigned>(sp_plan.n_splits));
+  const bool use_pdl = hopper_feature_enabled(env.enable_hopper_pack, env.enable_pdl, true);
+  const auto* ks = static_cast<const __half*>(d_k_scale);
+  const auto* vs = static_cast<const __half*>(d_v_scale);
+  const bool has_softcap = (softcap > 0.0f);
+  const bool split_kv = (sp_plan.n_splits > 1);
+
+  auto launch_fa3 = [&]<bool I8, bool SC, bool SP>() -> bool {
+    constexpr int kIdx = (I8 ? 4 : 0) | (SC ? 2 : 0) | (SP ? 1 : 0);
+    auto kfn = k_hopper_fa3_d128_wgmma_sm90<I8, SC, SP>;
+    if (!configure_dynamic_smem_once(s_fa3_d128_smem[kIdx], dev, stream, kfn, kFa3Smem)) {
+      return false;
+    }
+    if (launch_kernel_pdl(
+            kfn, grid, dim3(256u), kFa3Smem, stream, use_pdl,
+            d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+            attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+            d_attn_out, ks, vs, d_block_table,
+            sp_plan.n_splits, d_part_o, d_part_m, d_part_l) != cudaSuccess) {
+      return false;
+    }
+    if constexpr (SP) {
+      const dim3 cgrid(static_cast<unsigned>((n_rows + 7u) / 8u));
+      if (launch_kernel_pdl(
+              k_hopper_fa3_splitkv_combine_d128, cgrid, dim3(256u), 0u, stream, use_pdl,
+              d_part_o, d_part_m, d_part_l, static_cast<int>(n_rows), sp_plan.n_splits,
+              d_attn_out) != cudaSuccess) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (kv_int8) {
+    if (has_softcap) {
+      return split_kv ? launch_fa3.template operator()<true, true, true>()
+                      : launch_fa3.template operator()<true, true, false>();
+    }
+    return split_kv ? launch_fa3.template operator()<true, false, true>()
+                    : launch_fa3.template operator()<true, false, false>();
+  } else {
+    if (has_softcap) {
+      return split_kv ? launch_fa3.template operator()<false, true, true>()
+                      : launch_fa3.template operator()<false, true, false>();
+    }
+    return split_kv ? launch_fa3.template operator()<false, false, true>()
+                    : launch_fa3.template operator()<false, false, false>();
+  }
+}
+
+}  // namespace
+
 bool hopper_launch_fa3_d128_prefill(
     bool kv_int8,
     const float* d_q,
@@ -1110,44 +1974,10 @@ bool hopper_launch_fa3_d128_prefill(
     const void* d_v_scale,
     const int32_t* d_block_table,
     cudaStream_t stream) {
-  if (M <= 0 || n_head <= 0 || n_head_kv <= 0 || (n_head % n_head_kv) != 0 ||
-      !d_q || !d_k_cache || !d_v_cache || !d_attn_out) {
-    return false;
-  }
-  if (kv_int8 && (!d_k_scale || !d_v_scale)) return false;
-  const int dev = vx::gpu::current_device_ordinal();
-  const auto& env = cached_hopper_env_config();
-  const auto tel = query_hopper_telemetry(dev);
-  if (!tel.is_hopper_exact()) return false;
-  if (!hopper_feature_enabled(env.enable_hopper_pack, env.enable_fa3_mla, true)) return false;
-
-  constexpr size_t kFa3Smem = 3u * (2u * 8192u + 2u * 8192u) + 2048u;  // 98 KiB (3 stages K+V)
-  static vx::gpu::PerDeviceOnce s_fa3_i8_smem, s_fa3_f16_smem;
-  const int gqa = n_head / n_head_kv;
-  const int total_q = M * gqa;
-  const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((total_q + 127) / 128));
-  const bool use_pdl = hopper_feature_enabled(env.enable_hopper_pack, env.enable_pdl, true);
-  const auto* ks = static_cast<const __half*>(d_k_scale);
-  const auto* vs = static_cast<const __half*>(d_v_scale);
-  if (kv_int8) {
-    if (!configure_dynamic_smem_once(s_fa3_i8_smem, dev, stream, k_hopper_fa3_d128_wgmma_sm90<true>, kFa3Smem)) {
-      return false;
-    }
-    return launch_kernel_pdl(
-               k_hopper_fa3_d128_wgmma_sm90<true>, grid, dim3(384u), kFa3Smem, stream, use_pdl,
-               d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
-               attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-               d_attn_out, ks, vs, d_block_table) == cudaSuccess;
-  } else {
-    if (!configure_dynamic_smem_once(s_fa3_f16_smem, dev, stream, k_hopper_fa3_d128_wgmma_sm90<false>, kFa3Smem)) {
-      return false;
-    }
-    return launch_kernel_pdl(
-               k_hopper_fa3_d128_wgmma_sm90<false>, grid, dim3(384u), kFa3Smem, stream, use_pdl,
-               d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
-               attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
-               d_attn_out, ks, vs, d_block_table) == cudaSuccess;
-  }
+  return hopper_launch_fa3_d128_prefill_impl(
+      kv_int8, d_q, d_k_cache, d_v_cache, M, prefix_len, n_head, n_head_kv,
+      attn_scale, softcap, is_sliding, sliding_window, kv_ring_cap,
+      d_attn_out, d_k_scale, d_v_scale, d_block_table, -1, stream);
 }
 
 bool hopper_launch_m5_moe_mxfp4_up(
@@ -1203,12 +2033,10 @@ bool hopper_launch_m5_moe_mxfp4_down(
     const int* exp_ff_opt, const float* h_f32, void* act_q_scratch, int h_stride, float* z_out,
     cudaStream_t stream, const int* d_counts, int R_hint, int n_cells_hint,
     bool fuse_relu2, float clamp_c) {
-  if (ng_max <= 0 || K <= 0 || M <= 0 || (K & 127) != 0 ||
+  if (ng_max <= 0 || K <= 0 || M <= 0 || (K & 63) != 0 ||
       !ptr_down || !starts || !cell_row || !h_f32 || !act_q_scratch || !z_out) {
     return false;
   }
-  // Fail closed for ragged experts: per-expert widths may be 64-aligned rather than 128-aligned.
-  if (exp_ff_opt != nullptr) return false;
   if (R_hint <= 0 || R_hint < 32 || n_cells_hint <= 0) return false;
   const int dev = vx::gpu::current_device_ordinal();
   const auto& env = cached_hopper_env_config();
@@ -1235,15 +2063,15 @@ bool hopper_launch_m5_moe_mxfp4_down(
   }
 
   auto* act_q = static_cast<HopperE4m3Act128*>(act_q_scratch);
-  const int nb_k = K >> 7;
+  const int nb_k = (K + 127) >> 7;
   const int act_ld = h_stride > 0 ? h_stride : K;
   const int total_blks = n_cells_hint * nb_k;
   if (fuse_relu2) {
     k_hopper_m5_quant_act_e4m3<true><<<(total_blks + 3) >> 2, 128u, 0u, stream>>>(
-        h_f32, act_ld, n_cells_hint, K, clamp_c, d_counts, act_q);
+        h_f32, act_ld, n_cells_hint, K, clamp_c, d_counts, act_q, ng_max, starts, exp_ff_opt);
   } else {
     k_hopper_m5_quant_act_e4m3<false><<<(total_blks + 3) >> 2, 128u, 0u, stream>>>(
-        h_f32, act_ld, n_cells_hint, K, 0.0f, d_counts, act_q);
+        h_f32, act_ld, n_cells_hint, K, 0.0f, d_counts, act_q, ng_max, starts, exp_ff_opt);
   }
 
   const int avg_cells = (n_cells_hint + ng_max - 1) / ng_max;
@@ -1995,8 +2823,8 @@ int run_hopper_sm90_kcheck(int device) {
     std::vector<uint8_t> h_k_dev = h_k;
     std::vector<uint8_t> h_v_dev = h_v;
     if (use_paged) {
-      std::fill(h_k_dev.begin(), h_k_dev.end(), 0u);
-      std::fill(h_v_dev.begin(), h_v_dev.end(), 0u);
+      std::fill(h_k_dev.begin(), h_k_dev.end(), uint8_t{0});
+      std::fill(h_v_dev.begin(), h_v_dev.end(), uint8_t{0});
       for (int lp = 0; lp < 2; ++lp) {
         const int pp = h_pt[lp];
         std::memcpy(h_k_dev.data() + static_cast<size_t>(pp) * page_sz * d_qk,
@@ -2217,6 +3045,190 @@ int run_hopper_sm90_kcheck(int device) {
                 ok ? "PASS" : "FAIL", rel_u, rel_d, rel_d_uc);
   }
 
+  // Test 13: Flash-422B Pruned Ragged MXFP4 MoE (D_lat=1536, exp_ff={7168,4096,1792,64,0}, Low-M R=32 + 2WG/1WG WGMMA R=128)
+  {
+    constexpr int ng = 5;
+    constexpr int D_lat = 1536;
+    constexpr int max_ff = 7168;
+    const int h_exp_ff[ng] = {7168, 4096, 1792, 64, 0};
+    const float clamp_c = 16.0f;
+
+    auto pack_mxfp4_mat = [](int rows, int cols, uint32_t seed, std::vector<float>& ref_f32) {
+      const int nb32 = cols >> 5;
+      const size_t rb = static_cast<size_t>(nb32) * kHopperMxfp4BlockBytes;
+      std::vector<uint8_t> raw(static_cast<size_t>(rows) * rb, 0u);
+      ref_f32.assign(static_cast<size_t>(rows) * cols, 0.0f);
+      std::mt19937 lrng(seed);
+      std::normal_distribution<float> lnd(0.0f, 0.25f);
+      std::vector<float> tmp(cols);
+      for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < cols; ++k) tmp[k] = lnd(lrng);
+        vx::quant::nvfp::quantize_row_mxfp4(tmp.data(), cols, raw.data() + static_cast<size_t>(r) * rb);
+        for (int b = 0; b < nb32; ++b) {
+          vx::quant::nvfp::dequant_block_mxfp4(
+              raw.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * kHopperMxfp4BlockBytes,
+              ref_f32.data() + static_cast<size_t>(r) * cols + b * 32);
+        }
+      }
+      return raw;
+    };
+
+    auto cpu_clamped_relu2 = [](double x, double c) -> double {
+      if (x <= 0.0) return 0.0;
+      if (c > 0.0) {
+        const double y = c * std::tanh(x / c);
+        return y * y;
+      }
+      return x * x;
+    };
+
+    std::vector<uint8_t*> dev_wup(ng, nullptr), dev_wdn(ng, nullptr);
+    std::vector<uint64_t> h_pup(ng, 0ull), h_pdn(ng, 0ull);
+    std::vector<std::vector<float>> ref_wup(ng), ref_wdn(ng);
+    for (int g = 0; g < ng; ++g) {
+      if (h_exp_ff[g] <= 0) continue;
+      auto raw_u = pack_mxfp4_mat(h_exp_ff[g], D_lat, 4221u + g * 31u, ref_wup[g]);
+      auto raw_d = pack_mxfp4_mat(D_lat, h_exp_ff[g], 5223u + g * 43u, ref_wdn[g]);
+      (void)cudaMalloc(&dev_wup[g], raw_u.size());
+      (void)cudaMalloc(&dev_wdn[g], raw_d.size());
+      (void)cudaMemcpy(dev_wup[g], raw_u.data(), raw_u.size(), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(dev_wdn[g], raw_d.data(), raw_d.size(), cudaMemcpyHostToDevice);
+      h_pup[g] = reinterpret_cast<uint64_t>(dev_wup[g]);
+      h_pdn[g] = reinterpret_cast<uint64_t>(dev_wdn[g]);
+    }
+
+    uint64_t *d_pup = nullptr, *d_pdn = nullptr;
+    int* d_eff = nullptr;
+    (void)cudaMalloc(&d_pup, ng * sizeof(uint64_t));
+    (void)cudaMalloc(&d_pdn, ng * sizeof(uint64_t));
+    (void)cudaMalloc(&d_eff, ng * sizeof(int));
+    (void)cudaMemcpy(d_pup, h_pup.data(), ng * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_pdn, h_pdn.data(), ng * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_eff, h_exp_ff, ng * sizeof(int), cudaMemcpyHostToDevice);
+
+    double worst_up_lowm = 1.0, worst_dn_lowm = 1.0;
+    double worst_up_2wg = 1.0, worst_dn_2wg = 1.0, worst_dn_1wg = 1.0;
+    bool all_finite = true;
+
+    // Case A: Low-M (`R=32`, `n_cells=15 <= ng * 4`, hits `lowm_{up,down}_sm90` with `nb=48` SMEM)
+    // Case B: Prefill WGMMA (`R=128`, `n_cells=128 > ng * 4`, hits `wgmma_2wg_sm90` AND `wgmma_sm90`!)
+    for (int mode = 0; mode < 2; ++mode) {
+      const int R = (mode == 0) ? 32 : 128;
+      const std::vector<int> h_starts = (mode == 0) ? std::vector<int>{0, 3, 6, 9, 12, 15}
+                                                    : std::vector<int>{0, 26, 52, 78, 104, 128};
+      const int n_cells = h_starts.back();
+      std::vector<int> h_cell_row(n_cells);
+      std::vector<float> h_cell_w(n_cells);
+      for (int i = 0; i < n_cells; ++i) {
+        h_cell_row[i] = (i * 5 + 3) % R;
+        h_cell_w[i] = 0.2f + 0.07f * static_cast<float>(i % 5);
+      }
+      std::vector<float> h_x(static_cast<size_t>(R) * D_lat);
+      for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = std::sin(static_cast<float>(i) * 0.013f) * 0.8f;
+
+      // Exact FP64 CPU reference for ragged Up + Down (pruned eff_ff == 0 contributes exactly 0).
+      std::vector<double> ref_h(static_cast<size_t>(n_cells) * max_ff, 0.0);
+      std::vector<double> ref_z(static_cast<size_t>(R) * D_lat, 0.0);
+      for (int g = 0; g < ng; ++g) {
+        const int ff = h_exp_ff[g];
+        if (ff <= 0) continue;
+        for (int c = h_starts[g]; c < h_starts[g + 1]; ++c) {
+          const int sr = h_cell_row[c];
+          for (int m = 0; m < ff; ++m) {
+            double acc = 0.0;
+            const float* wp = ref_wup[g].data() + static_cast<size_t>(m) * D_lat;
+            const float* xp = h_x.data() + static_cast<size_t>(sr) * D_lat;
+            for (int k = 0; k < D_lat; ++k) acc += static_cast<double>(xp[k]) * static_cast<double>(wp[k]);
+            ref_h[static_cast<size_t>(c) * max_ff + m] = acc;
+          }
+          for (int m = 0; m < D_lat; ++m) {
+            double acc = 0.0;
+            const float* wp = ref_wdn[g].data() + static_cast<size_t>(m) * ff;
+            for (int k = 0; k < ff; ++k) {
+              acc += cpu_clamped_relu2(ref_h[static_cast<size_t>(c) * max_ff + k], static_cast<double>(clamp_c)) *
+                     static_cast<double>(wp[k]);
+            }
+            ref_z[static_cast<size_t>(sr) * D_lat + m] += acc * static_cast<double>(h_cell_w[c]);
+          }
+        }
+      }
+
+      int *d_st = nullptr, *d_cr = nullptr;
+      float *d_cw = nullptr, *d_x = nullptr, *d_h = nullptr, *d_z = nullptr;
+      void *d_zq = nullptr, *d_hq = nullptr;
+      (void)cudaMalloc(&d_st, h_starts.size() * sizeof(int));
+      (void)cudaMalloc(&d_cr, h_cell_row.size() * sizeof(int));
+      (void)cudaMalloc(&d_cw, h_cell_w.size() * sizeof(float));
+      (void)cudaMalloc(&d_x, h_x.size() * sizeof(float));
+      (void)cudaMalloc(&d_h, static_cast<size_t>(n_cells) * max_ff * sizeof(float));
+      (void)cudaMalloc(&d_z, static_cast<size_t>(R) * D_lat * sizeof(float));
+      (void)cudaMalloc(&d_zq, static_cast<size_t>(R) * (D_lat >> 7) * sizeof(HopperE4m3Act128));
+      (void)cudaMalloc(&d_hq, static_cast<size_t>(n_cells) * ((max_ff + 127) >> 7) * sizeof(HopperE4m3Act128));
+      (void)cudaMemcpy(d_st, h_starts.data(), h_starts.size() * sizeof(int), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_cr, h_cell_row.data(), h_cell_row.size() * sizeof(int), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_cw, h_cell_w.data(), h_cell_w.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+      // Poison ENTIRE d_h with NaN so any OOB read past per-expert eff_k (including 64-aligned eff_k=64 & eff_k=0) fails!
+      std::vector<float> h_nan(static_cast<size_t>(n_cells) * max_ff, std::nanf(""));
+      (void)cudaMemcpy(d_h, h_nan.data(), h_nan.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemset(d_z, 0, static_cast<size_t>(R) * D_lat * sizeof(float));
+
+      if (hopper_launch_m5_moe_mxfp4_up_2wg(ng, D_lat, max_ff, d_pup, d_st, d_cr, d_eff, d_x, d_zq, d_h, max_ff, nullptr, nullptr, R, n_cells) &&
+          hopper_launch_m5_moe_mxfp4_down_2wg(ng, max_ff, D_lat, true, d_pdn, d_st, d_cr, d_cw, d_eff, d_h, d_hq, max_ff, d_z, nullptr, nullptr, R, n_cells, true, clamp_c) &&
+          cudaDeviceSynchronize() == cudaSuccess) {
+        std::vector<float> got_h(static_cast<size_t>(n_cells) * max_ff, 0.0f);
+        std::vector<float> got_z(static_cast<size_t>(R) * D_lat, 0.0f);
+        (void)cudaMemcpy(got_h.data(), d_h, got_h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(got_z.data(), d_z, got_z.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+        double eu2 = 0.0, ru2 = 0.0;
+        for (int g = 0; g < ng; ++g) {
+          const int ff = h_exp_ff[g];
+          for (int c = h_starts[g]; c < h_starts[g + 1]; ++c) {
+            for (int m = 0; m < ff; ++m) {
+              const float v = got_h[static_cast<size_t>(c) * max_ff + m];
+              if (!std::isfinite(v)) all_finite = false;
+              const double d = static_cast<double>(v) - ref_h[static_cast<size_t>(c) * max_ff + m];
+              eu2 += d * d;
+              ru2 += ref_h[static_cast<size_t>(c) * max_ff + m] * ref_h[static_cast<size_t>(c) * max_ff + m];
+            }
+          }
+        }
+        const double ru = (ru2 > 0.0) ? std::sqrt(eu2 / ru2) : std::sqrt(eu2);
+        for (float v : got_z) if (!std::isfinite(v)) all_finite = false;
+        const double rd = eval_rel_l2(ref_z, got_z);
+        if (mode == 0) { worst_up_lowm = ru; worst_dn_lowm = rd; }
+        else { worst_up_2wg = ru; worst_dn_2wg = rd; }
+
+        // On R=128 also verify 1-WG WGMMA Down (`hopper_launch_m5_moe_mxfp4_down`) on the same NaN-tailed d_h!
+        if (mode == 1) {
+          (void)cudaMemset(d_z, 0, static_cast<size_t>(R) * D_lat * sizeof(float));
+          if (hopper_launch_m5_moe_mxfp4_down(ng, max_ff, D_lat, true, d_pdn, d_st, d_cr, d_cw, d_eff, d_h, d_hq, max_ff, d_z, nullptr, nullptr, R, n_cells, true, clamp_c) &&
+              cudaDeviceSynchronize() == cudaSuccess) {
+            (void)cudaMemcpy(got_z.data(), d_z, got_z.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            for (float v : got_z) if (!std::isfinite(v)) all_finite = false;
+            worst_dn_1wg = eval_rel_l2(ref_z, got_z);
+          }
+        }
+      }
+
+      (void)cudaFree(d_st); (void)cudaFree(d_cr); (void)cudaFree(d_cw); (void)cudaFree(d_x);
+      (void)cudaFree(d_h); (void)cudaFree(d_z); (void)cudaFree(d_zq); (void)cudaFree(d_hq);
+    }
+
+    for (int g = 0; g < ng; ++g) {
+      if (dev_wup[g]) (void)cudaFree(dev_wup[g]);
+      if (dev_wdn[g]) (void)cudaFree(dev_wdn[g]);
+    }
+    (void)cudaFree(d_pup); (void)cudaFree(d_pdn); (void)cudaFree(d_eff);
+    const bool ok = all_finite && (worst_up_lowm < 3.5e-2) && (worst_dn_lowm < 7.5e-2) &&
+                    (worst_up_2wg < 3.5e-2) && (worst_dn_2wg < 7.5e-2) && (worst_dn_1wg < 7.5e-2);
+    if (!ok) ++failures;
+    std::printf(" [%s] Hopper sm_90a Test 13 Flash-422B Ragged MXFP4 MoE (D_lat=1536 ff={7168,4096,1792,64,0}, NaN-tail): lowm_up=%.2e lowm_dn=%.2e 2wg_up=%.2e 2wg_dn=%.2e 1wg_dn=%.2e\n",
+                ok ? "PASS" : "FAIL", worst_up_lowm, worst_dn_lowm, worst_up_2wg, worst_dn_2wg, worst_dn_1wg);
+  }
+
   // Test 14: Hopper sm_90a Dense Prefill FA3 D=128 RS WGMMA (KV_INT8 GQA=4 SWA+softcap+paged & KV_F16 causal)
   {
     constexpr int M = 140;
@@ -2231,14 +3243,14 @@ int run_hopper_sm90_kcheck(int device) {
     constexpr int swin = 96;
     constexpr int n_blocks = (total_kv + 15) / 16;
 
-    std::mt19937 rng(424242u);
+    std::mt19937 fa3_rng(424242u);
     std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
     std::vector<float> h_q(static_cast<size_t>(M) * n_head * D);
     std::vector<float> h_kf(static_cast<size_t>(total_kv) * n_head_kv * D);
     std::vector<float> h_vf(static_cast<size_t>(total_kv) * n_head_kv * D);
-    for (auto& v : h_q) v = dist(rng);
-    for (auto& v : h_kf) v = dist(rng);
-    for (auto& v : h_vf) v = dist(rng);
+    for (auto& v : h_q) v = dist(fa3_rng);
+    for (auto& v : h_kf) v = dist(fa3_rng);
+    for (auto& v : h_vf) v = dist(fa3_rng);
 
     // Paged block table (shuffled!) for INT8 KV SWA + softcap test
     std::vector<int32_t> h_bt(n_blocks);
@@ -2343,26 +3355,430 @@ int run_hopper_sm90_kcheck(int device) {
     (void)cudaMemcpy(d_vf16, h_vf16.data(), h_vf16.size() * sizeof(__half), cudaMemcpyHostToDevice);
     (void)cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
 
-    double rel_i8 = 1.0, rel_f16 = 1.0;
+    double rel_i8 = 1.0, rel_f16 = 1.0, rel_i8_sp = 1.0, rel_f16_sp = 1.0;
     std::vector<float> got(h_q.size(), 0.0f);
-    if (hopper_launch_fa3_d128_prefill(true, d_q, d_ki8, d_vi8, M, prefix_len, n_head, n_head_kv,
-                                       scale, softcap, true, swin, n_slots, d_o, d_ks, d_vs, d_bt, nullptr) &&
+    if (hopper_launch_fa3_d128_prefill_impl(true, d_q, d_ki8, d_vi8, M, prefix_len, n_head, n_head_kv,
+                                            scale, softcap, true, swin, n_slots, d_o, d_ks, d_vs, d_bt, 1, nullptr) &&
         cudaDeviceSynchronize() == cudaSuccess) {
       (void)cudaMemcpy(got.data(), d_o, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
       rel_i8 = eval_rel_l2(ref_i8, got);
     }
-    if (hopper_launch_fa3_d128_prefill(false, d_q, d_kf16, d_vf16, M, prefix_len, n_head, n_head_kv,
-                                       scale, 0.0f, false, 0, total_kv, d_o, nullptr, nullptr, nullptr, nullptr) &&
+    if (hopper_launch_fa3_d128_prefill_impl(true, d_q, d_ki8, d_vi8, M, prefix_len, n_head, n_head_kv,
+                                            scale, softcap, true, swin, n_slots, d_o, d_ks, d_vs, d_bt, 4, nullptr) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_o, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      rel_i8_sp = eval_rel_l2(ref_i8, got);
+    }
+    if (hopper_launch_fa3_d128_prefill_impl(false, d_q, d_kf16, d_vf16, M, prefix_len, n_head, n_head_kv,
+                                            scale, 0.0f, false, 0, total_kv, d_o, nullptr, nullptr, nullptr, 1, nullptr) &&
         cudaDeviceSynchronize() == cudaSuccess) {
       (void)cudaMemcpy(got.data(), d_o, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
       rel_f16 = eval_rel_l2(ref_f16, got);
     }
+    if (hopper_launch_fa3_d128_prefill_impl(false, d_q, d_kf16, d_vf16, M, prefix_len, n_head, n_head_kv,
+                                            scale, 0.0f, false, 0, total_kv, d_o, nullptr, nullptr, nullptr, 4, nullptr) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_o, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      rel_f16_sp = eval_rel_l2(ref_f16, got);
+    }
     (void)cudaFree(d_q); (void)cudaFree(d_o); (void)cudaFree(d_ki8); (void)cudaFree(d_vi8);
     (void)cudaFree(d_ks); (void)cudaFree(d_vs); (void)cudaFree(d_kf16); (void)cudaFree(d_vf16); (void)cudaFree(d_bt);
-    const bool ok = (rel_i8 < 5.0e-3) && (rel_f16 < 5.0e-3);
+    const bool ok = (rel_i8 < 5.0e-3) && (rel_f16 < 5.0e-3) && (rel_i8_sp < 5.0e-3) && (rel_f16_sp < 5.0e-3);
     if (!ok) ++failures;
-    std::printf(" [%s] Hopper sm_90a Dense FA3 D=128 RS WGMMA (INT8-KV SWA+Paged+Softcap & FP16-KV): relL2_i8=%.2e relL2_f16=%.2e\n",
-                ok ? "PASS" : "FAIL", rel_i8, rel_f16);
+    std::printf(" [%s] Hopper sm_90a Dense FA3 D=128 Ping-Pong + Split-KV (INT8-SWA+Paged+Cap: sp1=%.2e sp4=%.2e | FP16: sp1=%.2e sp4=%.2e)\n",
+                ok ? "PASS" : "FAIL", rel_i8, rel_i8_sp, rel_f16, rel_f16_sp);
+  }
+
+  // Test 15: Cycle 6 Persistent 132-CTA & 2x1 Cluster TMA Multicast FITQ 2.0 128x128 WGMMA
+  //          (both direct float2 epilogue and fused inv_rot128 + out_signs on disjoint sm_ep!)
+  {
+    const int R_ex = 512, N_ex = 256, K_ex = 256, n_blks = K_ex / 128;
+    const auto code = vx::fitq2::Fitq2Code::FQ2;
+    const auto spec = vx::fitq2::fitq2_code_spec_value(code);
+    const float unit = vx::fitq2::default_unit_f32(spec);
+    const int KT = K_ex / 16, NT = N_ex / 16;
+
+    std::vector<int8_t> h_xi8(static_cast<size_t>(R_ex) * K_ex);
+    std::vector<float> h_xsc(static_cast<size_t>(R_ex) * n_blks);
+    std::vector<int32_t> h_xsum(static_cast<size_t>(R_ex) * n_blks, 0);
+    std::vector<float> h_xwsum(R_ex, 0.0f);
+    for (int r = 0; r < R_ex; ++r) {
+      double ws = 0.0;
+      for (int b = 0; b < n_blks; ++b) {
+        h_xsc[static_cast<size_t>(r) * n_blks + b] = 0.01f + 0.02f * std::fabs(nd(rng));
+        int32_t s = 0;
+        for (int k = 0; k < 128; ++k) {
+          const int8_t q = static_cast<int8_t>(static_cast<int>(rng() % 201u) - 100);
+          h_xi8[static_cast<size_t>(r) * K_ex + b * 128 + k] = q;
+          s += q;
+        }
+        h_xsum[static_cast<size_t>(r) * n_blks + b] = s;
+        ws += static_cast<double>(h_xsc[static_cast<size_t>(r) * n_blks + b]) * static_cast<double>(s);
+      }
+      h_xwsum[r] = static_cast<float>(ws);
+    }
+    std::vector<float> h_srow(N_ex);
+    for (float& s : h_srow) s = 0.05f + 0.1f * std::fabs(nd(rng));
+    std::vector<uint32_t> h_streams(static_cast<size_t>(KT) * NT * spec.W);
+    for (uint32_t& w : h_streams) w = rng();
+    std::vector<uint32_t> h_signs(N_ex / 32);
+    for (uint32_t& s : h_signs) s = rng();
+
+    std::vector<float> h_w(static_cast<size_t>(N_ex) * K_ex, 0.0f);
+    uint8_t tile_q[256];
+    for (int kt = 0; kt < KT; ++kt) {
+      for (int nt = 0; nt < NT; ++nt) {
+        vx::fitq2::decode_ring(
+            h_streams.data() + (static_cast<size_t>(kt) * NT + nt) * spec.W, 256, spec, tile_q);
+        for (int lr = 0; lr < 16; ++lr) {
+          for (int lc = 0; lc < 16; ++lc) {
+            h_w[static_cast<size_t>(nt * 16 + lr) * K_ex + kt * 16 + lc] =
+                vx::fitq2::dequant_q_f32(tile_q[lr * 16 + lc], spec, unit, h_srow[nt * 16 + lr]);
+          }
+        }
+      }
+    }
+
+    std::vector<double> ref_plain(static_cast<size_t>(R_ex) * N_ex, 0.0);
+    std::vector<double> ref_rot(static_cast<size_t>(R_ex) * N_ex, 0.0);
+    for (int r = 0; r < R_ex; ++r) {
+      for (int n = 0; n < N_ex; ++n) {
+        double acc = 0.0;
+        for (int b = 0; b < n_blks; ++b) {
+          const double sc = h_xsc[static_cast<size_t>(r) * n_blks + b];
+          for (int k = b * 128; k < (b + 1) * 128; ++k) {
+            acc += (static_cast<double>(h_xi8[static_cast<size_t>(r) * K_ex + k]) * sc) *
+                   static_cast<double>(h_w[static_cast<size_t>(n) * K_ex + k]);
+          }
+        }
+        ref_plain[static_cast<size_t>(r) * N_ex + n] = acc;
+      }
+      // Golden inv_rot128 (FWHT-128 / sqrt(128)) + out_signs
+      for (int blk = 0; blk < N_ex; blk += 128) {
+        double buf[128];
+        for (int i = 0; i < 128; ++i) buf[i] = ref_plain[static_cast<size_t>(r) * N_ex + blk + i];
+        for (int len = 1; len < 128; len <<= 1) {
+          for (int i = 0; i < 128; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+              const double u = buf[i + j], v = buf[i + j + len];
+              buf[i + j] = u + v;
+              buf[i + j + len] = u - v;
+            }
+          }
+        }
+        const double inv_s = 1.0 / std::sqrt(128.0);
+        for (int i = 0; i < 128; ++i) {
+          const int gn = blk + i;
+          const bool neg = ((h_signs[gn >> 5] >> (gn & 31)) & 1u) != 0u;
+          ref_rot[static_cast<size_t>(r) * N_ex + gn] = (neg ? -1.0 : 1.0) * (buf[i] * inv_s);
+        }
+      }
+    }
+
+    int8_t* d_xi8 = nullptr;
+    uint32_t *d_st = nullptr, *d_sg = nullptr;
+    float *d_xsc = nullptr, *d_xwsum = nullptr, *d_srow = nullptr, *d_y = nullptr;
+    int32_t* d_xsum = nullptr;
+    (void)cudaMalloc(&d_xi8, h_xi8.size());
+    (void)cudaMalloc(&d_st, h_streams.size() * sizeof(uint32_t));
+    (void)cudaMalloc(&d_sg, h_signs.size() * sizeof(uint32_t));
+    (void)cudaMalloc(&d_xsc, h_xsc.size() * sizeof(float));
+    (void)cudaMalloc(&d_xsum, h_xsum.size() * sizeof(int32_t));
+    (void)cudaMalloc(&d_xwsum, h_xwsum.size() * sizeof(float));
+    (void)cudaMalloc(&d_srow, h_srow.size() * sizeof(float));
+    (void)cudaMalloc(&d_y, ref_plain.size() * sizeof(float));
+    (void)cudaMemcpy(d_xi8, h_xi8.data(), h_xi8.size(), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_st, h_streams.data(), h_streams.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_sg, h_signs.data(), h_signs.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_xsc, h_xsc.data(), h_xsc.size() * sizeof(float), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_xsum, h_xsum.data(), h_xsum.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_xwsum, h_xwsum.data(), h_xwsum.size() * sizeof(float), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_srow, h_srow.data(), h_srow.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    const HopperOutSeg4 seg = HopperOutSeg4::single(d_y, N_ex, N_ex, 1.0f);
+    std::vector<float> got(ref_plain.size(), 0.0f);
+    double r_p0 = 1.0, r_p1 = 1.0, r_r1 = 1.0, r_v2_256 = 1.0, r_v2_256_rot = 1.0;
+    if (hopper_launch_fitq2_prefill_wgmma_ex_impl(
+            static_cast<uint8_t>(code), d_st, d_srow, nullptr, unit, false,
+            d_xi8, d_xsc, d_xsum, d_xwsum, seg, R_ex, N_ex, K_ex, false, 0, nullptr, 1) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_p0 = eval_rel_l2(ref_plain, got);
+    }
+    if (hopper_launch_fitq2_prefill_wgmma_ex_impl(
+            static_cast<uint8_t>(code), d_st, d_srow, nullptr, unit, false,
+            d_xi8, d_xsc, d_xsum, d_xwsum, seg, R_ex, N_ex, K_ex, false, 1, nullptr, 1) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_p1 = eval_rel_l2(ref_plain, got);
+    }
+    if (hopper_launch_fitq2_prefill_wgmma_ex_impl(
+            static_cast<uint8_t>(code), d_st, d_srow, d_sg, unit, true,
+            d_xi8, d_xsc, d_xsum, d_xwsum, seg, R_ex, N_ex, K_ex, false, 1, nullptr, 1) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_r1 = eval_rel_l2(ref_rot, got);
+    }
+    if (hopper_launch_fitq2_prefill_wgmma_ex_impl(
+            static_cast<uint8_t>(code), d_st, d_srow, nullptr, unit, false,
+            d_xi8, d_xsc, d_xsum, d_xwsum, seg, R_ex, N_ex, K_ex, false, 1, nullptr, 2) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_v2_256 = eval_rel_l2(ref_plain, got);
+    }
+    if (hopper_launch_fitq2_prefill_wgmma_ex_impl(
+            static_cast<uint8_t>(code), d_st, d_srow, d_sg, unit, true,
+            d_xi8, d_xsc, d_xsum, d_xwsum, seg, R_ex, N_ex, K_ex, false, 1, nullptr, 2) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_v2_256_rot = eval_rel_l2(ref_rot, got);
+    }
+    (void)cudaFree(d_xi8); (void)cudaFree(d_st); (void)cudaFree(d_sg); (void)cudaFree(d_xsc);
+    (void)cudaFree(d_xsum); (void)cudaFree(d_xwsum); (void)cudaFree(d_srow); (void)cudaFree(d_y);
+    const bool ok = (r_p0 < 1e-4) && (r_p1 < 1e-4) && (r_r1 < 1e-4) && (r_v2_256 < 1e-4) && (r_v2_256_rot < 1e-4);
+    if (!ok) ++failures;
+    std::printf(" [%s] Hopper sm_90a FITQ2 V2 128x128+128x256 Persistent+Cluster2x1 (512x256x256): 128_1cta=%.2e 128_cl=%.2e 128_rot=%.2e 256_cl=%.2e 256_rot=%.2e\n",
+                ok ? "PASS" : "FAIL", r_p0, r_p1, r_r1, r_v2_256, r_v2_256_rot);
+  }
+
+  // Test 16: Cycle 10 Persistent 132-CTA & 2x1 Cluster TMA Multicast NVFP4-SP 128x128 + 128x256 FP8 QGMMA
+  {
+    const int M_ex = 512, N_ex = 256, K_ex = 256, nb64 = K_ex / 64;
+    const size_t rb = static_cast<size_t>(nb64) * kHopperNvfp4BlockBytes;
+    const float ws2 = 0.375f;
+    std::vector<float> h_x(static_cast<size_t>(M_ex) * K_ex);
+    std::vector<float> h_w_src(static_cast<size_t>(N_ex) * K_ex);
+    for (float& v : h_x) v = nd(rng);
+    for (float& v : h_w_src) v = nd(rng) * 1.5f;
+
+    std::vector<uint8_t> h_w_can(static_cast<size_t>(N_ex) * rb, 0u);
+    std::vector<float> h_w_deq(static_cast<size_t>(N_ex) * K_ex, 0.0f);
+    for (int n = 0; n < N_ex; ++n) {
+      for (int b = 0; b < nb64; ++b) {
+        vx::quant::nvfp4::encode_block_nvfp4(
+            h_w_src.data() + static_cast<size_t>(n) * K_ex + b * 64, ws2,
+            h_w_can.data() + static_cast<size_t>(n) * rb + static_cast<size_t>(b) * kHopperNvfp4BlockBytes);
+        vx::quant::nvfp4::decode_block_nvfp4(
+            h_w_can.data() + static_cast<size_t>(n) * rb + static_cast<size_t>(b) * kHopperNvfp4BlockBytes, ws2,
+            h_w_deq.data() + static_cast<size_t>(n) * K_ex + b * 64);
+      }
+    }
+    std::vector<uint8_t> h_w_sp(h_w_can.size(), 0u);
+    for (int mt = 0; mt < N_ex / 8; ++mt) {
+      for (int b = 0; b < nb64; ++b) {
+        uint8_t* td = h_w_sp.data() + (static_cast<size_t>(mt) * nb64 + b) * kHopperNvfp4TileBytes;
+        for (int rj = 0; rj < 8; ++rj) {
+          const uint8_t* src_blk = h_w_can.data() + static_cast<size_t>(mt * 8 + rj) * rb +
+                                   static_cast<size_t>(b) * kHopperNvfp4BlockBytes;
+          std::memcpy(td + rj * 4, src_blk, 4);
+          std::memcpy(td + 32 + rj * 32, src_blk + 4, 32);
+        }
+      }
+    }
+
+    std::vector<double> ref_y(static_cast<size_t>(M_ex) * N_ex, 0.0);
+    for (int m = 0; m < M_ex; ++m) {
+      for (int n = 0; n < N_ex; ++n) {
+        double acc = 0.0;
+        for (int k = 0; k < K_ex; ++k) {
+          acc += static_cast<double>(h_x[static_cast<size_t>(m) * K_ex + k]) *
+                 static_cast<double>(h_w_deq[static_cast<size_t>(n) * K_ex + k]);
+        }
+        ref_y[static_cast<size_t>(m) * N_ex + n] = acc;
+      }
+    }
+
+    uint8_t *d_w = nullptr, *d_scr = nullptr;
+    float *d_x = nullptr, *d_y = nullptr;
+    const size_t scr_b = 2ull << 20;
+    (void)cudaMalloc(&d_w, h_w_sp.size());
+    (void)cudaMalloc(&d_scr, scr_b);
+    (void)cudaMalloc(&d_x, h_x.size() * sizeof(float));
+    (void)cudaMalloc(&d_y, ref_y.size() * sizeof(float));
+    (void)cudaMemcpy(d_w, h_w_sp.data(), h_w_sp.size(), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    const HopperOutSeg4 seg = HopperOutSeg4::single(d_y, N_ex, N_ex, ws2);
+    std::vector<float> got(ref_y.size(), 0.0f);
+    double r_c0 = 1.0, r_c1 = 1.0, r_256_0 = 1.0, r_256_1 = 1.0;
+    if (hopper_launch_w4a8_linear_impl<false>(d_w, rb, N_ex, K_ex, d_x, K_ex, nullptr, M_ex, seg, false, true, d_scr, scr_b, nullptr, 0, 1) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_c0 = eval_rel_l2(ref_y, got);
+    }
+    if (hopper_launch_w4a8_linear_impl<false>(d_w, rb, N_ex, K_ex, d_x, K_ex, nullptr, M_ex, seg, false, true, d_scr, scr_b, nullptr, 1, 1) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_c1 = eval_rel_l2(ref_y, got);
+    }
+    if (hopper_launch_w4a8_linear_impl<false>(d_w, rb, N_ex, K_ex, d_x, K_ex, nullptr, M_ex, seg, false, true, d_scr, scr_b, nullptr, 0, 2) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_256_0 = eval_rel_l2(ref_y, got);
+    }
+    if (hopper_launch_w4a8_linear_impl<false>(d_w, rb, N_ex, K_ex, d_x, K_ex, nullptr, M_ex, seg, false, true, d_scr, scr_b, nullptr, 1, 2) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_256_1 = eval_rel_l2(ref_y, got);
+    }
+    (void)cudaFree(d_w); (void)cudaFree(d_scr); (void)cudaFree(d_x); (void)cudaFree(d_y);
+    const bool ok = (r_c0 < 4e-2) && (r_c1 < 4e-2) && (r_256_0 < 4e-2) && (r_256_1 < 4e-2);
+    if (!ok) ++failures;
+    std::printf(" [%s] Hopper sm_90a NVFP4-SP V2 128x128+128x256 FP8 QGMMA (512x256x256): 128_1cta=%.2e 128_cl=%.2e 256_1cta=%.2e 256_cl=%.2e\n",
+                ok ? "PASS" : "FAIL", r_c0, r_c1, r_256_0, r_256_1);
+  }
+
+  // Test 17: Cycle 11 Native Hopper MXFP8 (33 B/32 elems) 128x128 + 128x256 FP8 WGMMA parity + TFLOPS microbench
+  {
+    const int M_mx = 256, N_mx = 512, K_mx = 512, nb32 = K_mx / 32;
+    const size_t rb = static_cast<size_t>(nb32) * kHopperMxfp8BlockBytes;
+    const float out_sc = 0.75f;
+    std::vector<float> h_x(static_cast<size_t>(M_mx) * K_mx);
+    for (float& v : h_x) v = nd(rng) * 1.25f;
+
+    // Construct synthetic MXFP8 weights exercising:
+    //   - shift = 0 (dominant sub-blocks), shift = 1..7 (rescaled sub-blocks), large shift (>= 10),
+    //   - subnormal E4M3FN elements (0x01..0x07 / 0x81..0x87), and 0xFF zero-scale sub-blocks.
+    std::vector<uint8_t> h_w(static_cast<size_t>(N_mx) * rb, 0u);
+    std::vector<float> h_w_deq(static_cast<size_t>(N_mx) * K_mx, 0.0f);
+    for (int n = 0; n < N_mx; ++n) {
+      for (int b = 0; b < nb32; ++b) {
+        uint8_t* blk = h_w.data() + static_cast<size_t>(n) * rb + static_cast<size_t>(b) * kHopperMxfp8BlockBytes;
+        const int sb = b & 3;
+        if ((n & 31) == 7 && sb == 2) {
+          blk[0] = 0xFFu;  // Explicit 0xFF zero-scale sub-block
+        } else {
+          const int base_e = 123 + ((n + (b >> 2)) & 3);
+          const int delta = (sb == 0) ? 0 : ((sb == 1) ? 1 : ((sb == 2) ? 3 : (((n & 7) == 0) ? 12 : 2)));
+          blk[0] = static_cast<uint8_t>(base_e - delta);
+        }
+        for (int i = 0; i < 32; ++i) {
+          if ((i & 15) == 13 && (n & 7) == 3) {
+            // Subnormal E4M3FN byte (+/- 1..7 * 2^-9)
+            blk[1 + i] = static_cast<uint8_t>(((i & 1) ? 0x80u : 0x00u) | static_cast<uint8_t>(1 + ((n + i) % 7)));
+          } else {
+            blk[1 + i] = host_f32_to_e4m3(nd(rng) * 3.0f);
+          }
+        }
+        vx::quant::nvfp4::decode_block_mxfp8(blk, h_w_deq.data() + static_cast<size_t>(n) * K_mx + b * 32);
+      }
+    }
+
+    std::vector<double> ref_y(static_cast<size_t>(M_mx) * N_mx, 0.0);
+    for (int m = 0; m < M_mx; ++m) {
+      for (int n = 0; n < N_mx; ++n) {
+        double acc = 0.0;
+        for (int k = 0; k < K_mx; ++k) {
+          acc += static_cast<double>(h_x[static_cast<size_t>(m) * K_mx + k]) *
+                 static_cast<double>(h_w_deq[static_cast<size_t>(n) * K_mx + k]);
+        }
+        ref_y[static_cast<size_t>(m) * N_mx + n] = acc * static_cast<double>(out_sc);
+      }
+    }
+
+    auto eval_max_abs = [&](const std::vector<float>& got) -> double {
+      double mx = 0.0;
+      for (size_t i = 0; i < ref_y.size(); ++i) {
+        if (!std::isfinite(got[i])) return 1e30;
+        mx = std::max(mx, std::fabs(static_cast<double>(got[i]) - ref_y[i]));
+      }
+      return mx;
+    };
+
+    uint8_t *d_w = nullptr, *d_scr = nullptr;
+    float *d_x = nullptr, *d_y = nullptr;
+    const size_t scr_b = 4ull << 20;
+    (void)cudaMalloc(&d_w, h_w.size());
+    (void)cudaMalloc(&d_scr, scr_b);
+    (void)cudaMalloc(&d_x, h_x.size() * sizeof(float));
+    (void)cudaMalloc(&d_y, ref_y.size() * sizeof(float));
+    (void)cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice);
+    (void)cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+    const HopperOutSeg4 seg = HopperOutSeg4::single(d_y, N_mx, N_mx, out_sc);
+    std::vector<float> got(ref_y.size(), 0.0f);
+    double r_128_0 = 1.0, r_128_1 = 1.0, r_256_0 = 1.0, r_256_1 = 1.0, max_err_256 = 1e30;
+    if (hopper_launch_mxfp8_linear_impl(d_w, rb, N_mx, K_mx, d_x, K_mx, nullptr, M_mx, seg, false, d_scr, scr_b, nullptr, 0, 0) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_128_0 = eval_rel_l2(ref_y, got);
+    }
+    if (hopper_launch_mxfp8_linear_impl(d_w, rb, N_mx, K_mx, d_x, K_mx, nullptr, M_mx, seg, false, d_scr, scr_b, nullptr, 1, 0) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_128_1 = eval_rel_l2(ref_y, got);
+    }
+    if (hopper_launch_mxfp8_linear_impl(d_w, rb, N_mx, K_mx, d_x, K_mx, nullptr, M_mx, seg, false, d_scr, scr_b, nullptr, 0, 2) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_256_0 = eval_rel_l2(ref_y, got);
+    }
+    if (hopper_launch_mxfp8_linear_impl(d_w, rb, N_mx, K_mx, d_x, K_mx, nullptr, M_mx, seg, false, d_scr, scr_b, nullptr, 1, 2) &&
+        cudaDeviceSynchronize() == cudaSuccess) {
+      (void)cudaMemcpy(got.data(), d_y, got.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      r_256_1 = eval_rel_l2(ref_y, got);
+      max_err_256 = eval_max_abs(got);
+    }
+    (void)cudaFree(d_w); (void)cudaFree(d_scr); (void)cudaFree(d_x); (void)cudaFree(d_y);
+
+    // Timed 4096 x 5120 x 5120 H100 MXFP8 WGMMA TFLOPS microbench
+    double mx_tflops = 0.0;
+    float mx_ms = 0.0f;
+    {
+      constexpr int Mb = 4096, Nb = 5120, Kb = 5120;
+      const size_t rb_b = static_cast<size_t>(Kb >> 5) * kHopperMxfp8BlockBytes;
+      const size_t w_b = static_cast<size_t>(Nb) * rb_b;
+      const size_t x_b = static_cast<size_t>(Mb) * static_cast<size_t>(Kb) * sizeof(float);
+      const size_t y_b = static_cast<size_t>(Mb) * static_cast<size_t>(Nb) * sizeof(float);
+      const size_t s_b = 32ull << 20;
+      uint8_t *db_w = nullptr, *db_scr = nullptr;
+      float *db_x = nullptr, *db_y = nullptr;
+      if (cudaMalloc(&db_w, w_b) == cudaSuccess &&
+          cudaMalloc(&db_scr, s_b) == cudaSuccess &&
+          cudaMalloc(&db_x, x_b) == cudaSuccess &&
+          cudaMalloc(&db_y, y_b) == cudaSuccess) {
+        (void)cudaMemset(db_w, 0x38, w_b);  // Valid UE8M0 (e=56) + valid E4M3FN (+1.0)
+        (void)cudaMemset(db_x, 0x3C, x_b);  // Valid finite normal FP32 (~0.0115f)
+        const HopperOutSeg4 bseg = HopperOutSeg4::single(db_y, Nb, Nb, 1.0f);
+        bool bench_ok = true;
+        for (int it = 0; it < 3 && bench_ok; ++it) {
+          bench_ok = hopper_launch_mxfp8_linear(db_w, rb_b, Nb, Kb, db_x, Kb, nullptr, Mb, bseg, false, db_scr, s_b, nullptr);
+        }
+        (void)cudaDeviceSynchronize();
+        if (bench_ok) {
+          cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+          (void)cudaEventCreate(&ev0);
+          (void)cudaEventCreate(&ev1);
+          constexpr int kIters = 10;
+          (void)cudaEventRecord(ev0, nullptr);
+          for (int it = 0; it < kIters && bench_ok; ++it) {
+            bench_ok = hopper_launch_mxfp8_linear(db_w, rb_b, Nb, Kb, db_x, Kb, nullptr, Mb, bseg, false, db_scr, s_b, nullptr);
+          }
+          (void)cudaEventRecord(ev1, nullptr);
+          (void)cudaEventSynchronize(ev1);
+          float tot_ms = 0.0f;
+          if (bench_ok && cudaEventElapsedTime(&tot_ms, ev0, ev1) == cudaSuccess && tot_ms > 0.0f) {
+            mx_ms = tot_ms / static_cast<float>(kIters);
+            mx_tflops = (2.0 * static_cast<double>(Mb) * static_cast<double>(Nb) * static_cast<double>(Kb)) /
+                        (static_cast<double>(mx_ms) * 1e9);
+          }
+          if (ev0) (void)cudaEventDestroy(ev0);
+          if (ev1) (void)cudaEventDestroy(ev1);
+        }
+      } else {
+        (void)cudaGetLastError();
+      }
+      if (db_w) (void)cudaFree(db_w);
+      if (db_scr) (void)cudaFree(db_scr);
+      if (db_x) (void)cudaFree(db_x);
+      if (db_y) (void)cudaFree(db_y);
+    }
+
+    const bool ok = (r_128_0 < 4e-2) && (r_128_1 < 4e-2) && (r_256_0 < 4e-2) && (r_256_1 < 4e-2) &&
+                    std::isfinite(max_err_256);
+    if (!ok) ++failures;
+    std::printf(" [%s] Hopper sm_90a MXFP8 Native 128x128+128x256 FP8 WGMMA (256x512x512): 128_1cta=%.2e 128_cl=%.2e 256_1cta=%.2e 256_cl=%.2e max_err=%.2e | MXFP8 WGMMA TFLOPS (4096x5120x5120): %.1f TFLOPS (%.2f ms)\n",
+                ok ? "PASS" : "FAIL", r_128_0, r_128_1, r_256_0, r_256_1, max_err_256, mx_tflops, mx_ms);
   }
 
   return failures;

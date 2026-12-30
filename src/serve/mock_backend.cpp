@@ -530,7 +530,8 @@ class MockBackend final : public Backend {
         spec::Dist p;
         int32_t tok = -1;
         try {
-          p = spec::make_dist(z.data(), static_cast<int32_t>(z.size()), *it.cfg, after);
+          spec::apply_mask_and_penalties(z, *it.cfg, after);
+          p = spec::truncate_softmax(z, *it.cfg);
           spec::PhiloxDecider dec(it.seed);
           const int32_t pos = static_cast<int32_t>(s.ctx.size());  // position of the token being drawn
           tok = p.tok[static_cast<size_t>(dec.pick(p, pos, 0, 0, spec::Draw::Plain))];

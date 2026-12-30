@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "kern/registry.h"
 #include "quant/fitq.h"
 #include "quant/vtq.h"
 
@@ -230,6 +231,25 @@ inline HostFitqAct128 skinny_moe_swiglu_fitq_act128_ref(const float gate[128], c
   }
   dst.sum_a = static_cast<float>(total_sum);
   return dst;
+}
+
+// Parse VX_VOLTA_VTQ_HC3 ("1" enables opt-in Volta sm_70 INT8-activation HC3 on quadpair VTQ weights; default "0" off).
+inline bool parse_volta_vtq_hc3_env(const char* raw) noexcept {
+  return raw != nullptr && std::strcmp(raw, "1") == 0;
+}
+
+// Process-cached VX_VOLTA_VTQ_HC3 query shared across engine decode, speculative verify, and prefix-cache hashing.
+inline bool volta_vtq_hc3_env_on() noexcept {
+  static const bool on = parse_volta_vtq_hc3_env(std::getenv("VX_VOLTA_VTQ_HC3"));
+  return on;
+}
+
+// Check whether card & runtime selection permit opt-in Volta sm_70 INT8-activation VTQ HC3 execution.
+inline bool volta_vtq_hc3_allowed(const CardKey& card, const Selection& sel,
+                                  bool env_enabled = volta_vtq_hc3_env_on()) noexcept {
+  return env_enabled && card.cc_major == 7 && card.cc_minor == 0 &&
+         sel.mode == Mode::Default && !sel.lossless_preset &&
+         !sel.verify && !sel.require_batch_invariance;
 }
 
 }  // namespace vx::kern::hc3

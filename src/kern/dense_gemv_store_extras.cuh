@@ -496,6 +496,7 @@ __global__ void dec_unit_test_kernel(const uint8_t* w, int64_t row_bytes, int nc
 
 void launch_dec_wide_test(int ftype, int nr, const uint8_t* dw, int64_t rb, int ncols, float* dout) {
   if (ftype == T_MXFP4) dec_wide_test_kernel<T_MXFP4><<<nr, 32>>>(dw, rb, ncols, dout);
+  else if (ftype == T_Q8S) dec_wide_test_kernel<T_Q8S><<<nr, 32>>>(dw, rb, ncols, dout);
   else if (ftype == T_NVFP4) dec_wide_test_kernel<T_NVFP4><<<nr, 32>>>(dw, rb, ncols, dout);
   else dec_wide_test_kernel<T_NVFP3><<<nr, 32>>>(dw, rb, ncols, dout);
 }

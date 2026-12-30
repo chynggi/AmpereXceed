@@ -22,6 +22,10 @@
 #include "arch/ampere/pf_fitq_imma_ampere.cuh"
 #include "arch/ampere/pf_imma_sm86.h"
 #endif
+#if defined(CX_ARCH_PACK_HOPPER) && defined(CX_ARCH_PACK_AMPERE)
+#include "prefill/pf_hopper_fitq_wgmma.cuh"
+#include "prefill/pf_hopper_qsa_sm90.cuh"
+#endif
 #if defined(CX_ARCH_PACK_ADA)
 #include "arch/ada/ada_l2_policy.cuh"
 #include "arch/ada/ada_moe_policy.h"
@@ -74,6 +78,15 @@ static int pf_tpep_dev_cc_major(int dev) {
   const int cached = g_tpep_dev_cc_major[dev].load(std::memory_order_relaxed);
   if (cached > 0) return cached;
   return pf_tpep_dev_cc(dev) / 10;
+}
+
+[[maybe_unused]] static bool pf_hopper_hc_cublas_on(int dev) {
+  if (pf_tpep_dev_cc(dev) != 90) return false;
+  static const bool env_on = [] {
+    const char* s = std::getenv("VX_HOPPER_PF_HC_CUBLAS");
+    return !(s && *s && std::atoi(s) == 0);
+  }();
+  return env_on;
 }
 struct TpSplitScratch {
   std::mutex mu;
@@ -3839,6 +3852,7 @@ void pf_launch_hc_q8s(const PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s
 #endif
 #if defined(CX_ARCH_PACK_AMPERE)
   if (!hilo && dev_ok && !pf_tpep_device_shared(dev) && pf_tpep_cublas_is_tpep_active(dev) &&
+      !pf_hopper_hc_cublas_on(dev) &&
       vx::arch::ampere_pf_imma_dense::try_launch_hc_q8s(
           a, is_up, nullptr, s, pf_tpep_dev_cc(dev), pf_tpep_cublas_api_ok())) {
     pf_tpep_cublas_sync_after_imma(dev, a.raw_x, a.y);
@@ -3897,7 +3911,8 @@ bool pf_hc_up_q8s_f16_out(int dev, const PfGemmArgs& a, __half* y_f16, cudaStrea
   }
 #endif
 #if defined(CX_ARCH_PACK_AMPERE)
-  if (vx::arch::ampere_pf_imma_dense::try_launch_hc_q8s(
+  if (!pf_hopper_hc_cublas_on(dev) &&
+      vx::arch::ampere_pf_imma_dense::try_launch_hc_q8s(
           a, true, y_f16, s, pf_tpep_dev_cc(dev), pf_tpep_cublas_api_ok())) {
     pf_tpep_cublas_sync_after_imma(dev, a.raw_x, y_f16);
     VX_CK(cudaGetLastError());
@@ -3938,7 +3953,7 @@ bool pf_hc_up_mix_q8s_f16_fused(int dev, const exec::WindowHeader* hdr, const Pf
   }
 #endif
 #if defined(CX_ARCH_PACK_AMPERE)
-  if (cc >= 80 && vx::arch::ampere_pf_imma_dense::try_launch_hc_q8s_up_mix(
+  if (cc >= 80 && !pf_hopper_hc_cublas_on(dev) && vx::arch::ampere_pf_imma_dense::try_launch_hc_q8s_up_mix(
           a, d_nr, normed_f16, d.H, d.HC, mixed, s, cc, pf_tpep_cublas_api_ok())) {
     pf_tpep_cublas_invalidate_x(dev);
     VX_CK(cudaGetLastError());
@@ -4022,6 +4037,34 @@ bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_de
       qp.q = q; qp.qg = qg; qp.sel = sel; qp.n_sel = n_sel; qp.sel_stride = sel_stride; qp.att = att;
       if (vx::arch::turing_pf_attn_sm75::try_launch_qsa_sm75(
               dev_t, cc_major, optin_smem, is_dense_causal, n_rows, hilo, qp, s)) {
+        VX_CK(cudaGetLastError());
+        return true;
+      }
+    }
+  }
+#endif
+#if defined(CX_ARCH_PACK_HOPPER) && defined(CX_ARCH_PACK_AMPERE)
+  {
+    int dev_h = 0;
+    const int g_h = (d.kv_heads > 0 && (d.q_heads % d.kv_heads) == 0) ? (d.q_heads / d.kv_heads) : 0;
+    if (cudaGetDevice(&dev_h) == cudaSuccess && pf_tpep_dev_cc(dev_h) == 90 &&
+        (is_dense_causal || vx::prefill::hopper_qsa::hopper_qsa_sparse_wants_hopper(g_h))) {
+      pf_tpep_cublas_invalidate_x(dev_h);
+      ProfScope ps_h(is_dense_causal ? 6 : 3, is_dense_causal ? "qsa_fa3_hopper" : "qsa_sparse_hopper", s);
+      vx::arch::ampere_pf_attn_sm86::QsaSm86Params qp{};
+      qp.hdr = hdr; qp.rows = rows; qp.slots = slots;
+      qp.k = p.k; qp.v = p.v; qp.k_scale = p.k_scale; qp.v_scale = p.v_scale;
+      qp.k_ram = p.k_ram; qp.v_ram = p.v_ram; qp.k_scale_ram = p.k_scale_ram; qp.v_scale_ram = p.v_scale_ram;
+      qp.block_table = p.block_table;
+      qp.n_pages_total = static_cast<int>(p.n_pages_total);
+      qp.n_vram_pages = static_cast<int>(p.vram_pages_stride());
+      qp.n_ram_pages = static_cast<int>(p.n_ram_pages);
+      qp.kv_mode = p.kv_mode; qp.ql = ql;
+      qp.q_heads = d.q_heads; qp.kv_heads = d.kv_heads; qp.hd = d.hd;
+      qp.page = d.page; qp.max_pages = d.max_pages; qp.bt_stride = p.bt_stride(d.max_pages);
+      qp.q = q; qp.qg = qg; qp.sel = sel; qp.n_sel = n_sel; qp.sel_stride = sel_stride; qp.att = att;
+      if (vx::prefill::hopper_qsa::try_launch_qsa_hopper_sm90(
+              dev_h, optin_smem, is_dense_causal, n_rows, hilo, qp, s)) {
         VX_CK(cudaGetLastError());
         return true;
       }
@@ -6288,8 +6331,18 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
             s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
             (dev_cc >= 89) ? static_cast<void*>(SI.act_xq) : nullptr, xq_bytes);
 #endif
-        vx::arch::ampere_pf_imma::launch_gu_fused(
-            sm86_opt, t_gu, grid_gu, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
+        bool hop_gu_ok = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (vx::prefill::hopper_fitq::hopper_pf_fitq_wgmma_enabled(dev)) {
+          const unsigned hop_grid = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
+          hop_gu_ok = vx::prefill::hopper_fitq::launch_gu_wgmma(
+              t_gu, hop_grid, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
+        }
+#endif
+        if (!hop_gu_ok) {
+          vx::arch::ampere_pf_imma::launch_gu_fused(
+              sm86_opt, t_gu, grid_gu, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
+        }
         VX_CK(cudaGetLastError());
       }
       {
@@ -6299,8 +6352,18 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
             s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
             (dev_cc >= 89) ? static_cast<void*>(SI.act_hq) : nullptr, hq_bytes);
 #endif
-        vx::arch::ampere_pf_imma::launch_down(
-            sm86_opt, t_down, grid_dn, s, SI.act_chunks, SI.act_meta, SI.act_hq, 2 * slab_gu, down_row, H, ff, SI.act_y_f16);
+        bool hop_dn_ok = false;
+#if defined(CX_ARCH_PACK_HOPPER)
+        if (vx::prefill::hopper_fitq::hopper_pf_fitq_wgmma_enabled(dev)) {
+          const unsigned hop_grid = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
+          hop_dn_ok = vx::prefill::hopper_fitq::launch_dn_wgmma(
+              t_down, hop_grid, s, SI.act_chunks, SI.act_meta, SI.act_hq, 2 * slab_gu, down_row, H, ff, SI.act_y_f16);
+        }
+#endif
+        if (!hop_dn_ok) {
+          vx::arch::ampere_pf_imma::launch_down(
+              sm86_opt, t_down, grid_dn, s, SI.act_chunks, SI.act_meta, SI.act_hq, 2 * slab_gu, down_row, H, ff, SI.act_y_f16);
+        }
         VX_CK(cudaGetLastError());
       }
       g_fitq_moe_used_imma[dev].store(1, std::memory_order_release);

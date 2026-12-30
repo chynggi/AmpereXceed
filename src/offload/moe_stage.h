@@ -326,12 +326,15 @@ struct StageConfig {
   bool shadow_tail = true;
   double shadow_margin_us = 45.0;
   double shadow_util_cap = 0.65;
+  bool fitq_sp_allowed = false;        // VTQ experts may be packed as quadpair super-tiles when every expert is static in VRAM
 };
 
 // Per-layer things the stage needs from the engine's binding (device pointers are the engine's dense arena).
 struct LayerBind {
   uint32_t t_gu = 0, t_down = 0;
   bool lane_from_canon = false;
+  bool fitq_sp_gu = false;  // set by the stage: the VRAM copy of gate / up is packed as VTQ quadpair super-tiles
+  bool fitq_sp_dn = false;  // set by the stage: the VRAM copy of down is packed as VTQ quadpair super-tiles
   int64_t slab_gu = 0, slab_down = 0, gu_row = 0, down_row = 0, blob = 0;
   const uint8_t* gate_host = nullptr;  // GGUF tensor data (mmap): expert e at + e * slab
   const uint8_t* up_host = nullptr;
@@ -522,6 +525,8 @@ class MoeStage {
   cudaStream_t pull_begin(int l, cudaStream_t st);
   bool pull_async() const;
   bool all_vram_static() const;
+  bool layer_fitq_sp_gu(int l) const;  // layer l's VRAM gate / up slabs are VTQ quadpair super-tiles
+  bool layer_fitq_sp_dn(int l) const;  // layer l's VRAM down slabs are VTQ quadpair super-tiles
   const uint64_t* static_vram_ptr_fast() const;
   // Record this stage's dynamic S3 kernel nodes within a captured CUDA Graph for runtime static fast-path toggling (true =
   // some, the caller keeps the graph alive for cudaGraphNodeSetEnabled)

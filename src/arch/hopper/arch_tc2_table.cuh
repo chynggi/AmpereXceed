@@ -21,8 +21,8 @@ inline constexpr bool tc2_static_winner(int type, int K, int M, int T,
                           type == 23 || type == 20 || type == 21 ||
                           type == 39 || type == 40 || type == 54 || type == 30 || type == 1);
   if (!supported) return false;
-  if (T >= 4) return (M >= 1024 || K >= 2048);
-  return (K >= 2560) || (M >= 2048);
+  if (T >= 4) return (M >= 1024 || K >= 2048 || (M >= 512 && K >= 512));
+  return (K >= 2048 && M >= 1024) || (K >= 2560) || (M >= 2048);
 }
 
 inline constexpr bool tc2_static_use_v3(int /*R*/, int /*K*/, int /*M*/, bool /*out_r2_on*/) {

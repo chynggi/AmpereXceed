@@ -20,8 +20,8 @@
 
 namespace vx::ds41 {
 
-// Supported DeepSeek-V4.1 concurrent slot limit shared across `vx plan`, `vx serve`, and `Ds41Backend` (Codex R3 P1-01).
-inline constexpr int kDs41MaxSlots = 8;
+// Supported DeepSeek-V4.1 concurrent slot limit shared across `vx plan`, `vx serve`, and `Ds41Backend` (matches Config::kMaxSpecWindow = 16).
+inline constexpr int kDs41MaxSlots = Config::kMaxSpecWindow;
 
 inline bool ds41_validate_slots(int slots, std::string* err = nullptr) {
   if (slots < 1 || slots > kDs41MaxSlots) {
@@ -706,6 +706,7 @@ struct Ds41PlanRequest {
   int zero_serial_override = -1;
   int pre_layers_override = -1;
   int post_layers_override = -1;
+  int resident_kv_slots_override = -1;
   std::string mode_name = "default";
 };
 
@@ -739,6 +740,7 @@ struct Ds41PlanResult {
   int total_experts = Config::kNumLayers * Config::kNumRoutedExperts;
   int resident_experts = 0;
   int ram_cold_experts = 0;
+  int resident_kv_slots = 1;
   double vram_residency_pct = 0.0;
   double avg_expert_bpw = 0.0;
 
@@ -809,12 +811,16 @@ inline uint64_t ds41_safe_file_size(const std::filesystem::path& p) {
   return 0ULL;
 }
 
-// Compute per-slot CSA2 KV + Indexer cache bytes for layers `[l_begin, l_end)` at context length `ctx`.
-inline uint64_t ds41_csa2_kv_bytes_for_range(int l_begin, int l_end, int ctx, int slots) {
+// Compute per-slot CSA2 KV + Indexer + sliding-window + r=2 carryover bytes for layers `[l_begin, l_end)` at context `ctx`.
+inline uint64_t ds41_csa2_per_slot_kv_bytes_for_range(int l_begin, int l_end, int ctx) {
   bool need_kv_slot[4] = {false, false, false, false};
+  uint64_t n_r2_sources = 0ULL;
   for (int l = l_begin; l < l_end; ++l) {
     const int kvs = Config::kv_source_of(l);
     if (kvs >= 0) need_kv_slot[Config::kv_source_slot(kvs)] = true;
+    if (Config::is_kv_source(l) && Config::compress_ratio(l) == 2) {
+      ++n_r2_sources;
+    }
   }
   uint64_t per_slot = 0ULL;
   for (int s = 0; s < 4; ++s) {
@@ -823,11 +829,60 @@ inline uint64_t ds41_csa2_kv_bytes_for_range(int l_begin, int l_end, int ctx, in
     const uint64_t cap = static_cast<uint64_t>(ctx) / ratio + static_cast<uint64_t>(Config::kMaxSpecWindow);
     per_slot += cap * static_cast<uint64_t>(Config::kHeadDim + Config::kIndexHeadDim) * sizeof(uint16_t);
   }
-  // Sliding window KV + backup rings across assigned layers: 2 * 128 * 512 * 2 B per layer
+  // Per-slot sliding window KV ring: 128 * 512 * 2 B = 128 KiB/layer (5 MiB across 40L)
   const uint64_t n_layers = static_cast<uint64_t>(std::max(0, l_end - l_begin));
-  per_slot += n_layers * 2ULL * static_cast<uint64_t>(Config::kSlidingWindow) *
+  per_slot += n_layers * static_cast<uint64_t>(Config::kSlidingWindow) *
               static_cast<uint64_t>(Config::kHeadDim) * sizeof(uint16_t);
-  return per_slot * static_cast<uint64_t>(std::max(1, slots));
+  // Per-slot r=2 compressor carryover (`comp_kv_state` + `comp_sc_state`, L2/L8/L14): 2 * 2 * 512 * 4 B = 8 KiB/layer
+  per_slot += n_r2_sources * 2ULL * 2ULL * static_cast<uint64_t>(Config::kHeadDim) * sizeof(float);
+  return per_slot;
+}
+
+// Shared (non-slot-multiplied) CSA2 window backup ring across assigned layers: 16 * 512 * 2 B per layer.
+inline uint64_t ds41_csa2_shared_kv_bytes_for_range(int l_begin, int l_end) {
+  const uint64_t n_layers = static_cast<uint64_t>(std::max(0, l_end - l_begin));
+  return n_layers * static_cast<uint64_t>(Config::kMaxSpecWindow) *
+         static_cast<uint64_t>(Config::kHeadDim) * sizeof(uint16_t);
+}
+
+// Compute total CSA2 KV + Indexer cache bytes for layers `[l_begin, l_end)` at context length `ctx` and `slots` resident slots.
+inline uint64_t ds41_csa2_kv_bytes_for_range(int l_begin, int l_end, int ctx, int slots) {
+  return ds41_csa2_per_slot_kv_bytes_for_range(l_begin, l_end, ctx) * static_cast<uint64_t>(std::max(1, slots)) +
+         ds41_csa2_shared_kv_bytes_for_range(l_begin, l_end);
+}
+
+// Select how many KV slots to keep simultaneously resident in GPU VRAM without starving GpuExpertPool.
+inline int ds41_select_resident_kv_slots(int requested_slots,
+                                         uint64_t per_slot_kv_bytes,
+                                         uint64_t free_vram_for_kv_and_experts,
+                                         uint64_t all_experts_bytes,
+                                         int env_override = -1) {
+  if (requested_slots <= 1) return 1;
+  const int target = std::clamp(requested_slots, 1, Config::kMaxSpecWindow);
+  if (env_override >= 1) {
+    return std::clamp(env_override, 1, target);
+  }
+  if (per_slot_kv_bytes == 0ULL) return target;
+
+  // 100% VRAM regime (all owned experts + all target KV slots + 512 MiB headroom fit comfortably): keep all slots resident.
+  constexpr uint64_t kHeadroom = 512ULL << 20;
+  const uint64_t target_kv_bytes = static_cast<uint64_t>(target) * per_slot_kv_bytes;
+  if (free_vram_for_kv_and_experts >= kHeadroom &&
+      all_experts_bytes <= free_vram_for_kv_and_experts - kHeadroom &&
+      target_kv_bytes <= free_vram_for_kv_and_experts - kHeadroom - all_experts_bytes) {
+    return target;
+  }
+
+  // Offload regime: allow extra resident slots up to max(256 MiB, free/12) (~8% of available VRAM) so GpuExpertPool
+  // is never starved, while also never exceeding the GPU's remaining free VRAM past slot 0.
+  const uint64_t avail_extra = (free_vram_for_kv_and_experts > per_slot_kv_bytes)
+                                   ? (free_vram_for_kv_and_experts - per_slot_kv_bytes)
+                                   : 0ULL;
+  const uint64_t policy_extra = std::max<uint64_t>(256ULL << 20, free_vram_for_kv_and_experts / 12ULL);
+  const uint64_t extra_budget = std::min(avail_extra, policy_extra);
+  const uint64_t extra_slots = extra_budget / per_slot_kv_bytes;
+  const uint64_t total = 1ULL + std::min<uint64_t>(extra_slots, static_cast<uint64_t>(target - 1));
+  return std::clamp(static_cast<int>(total), 1, target);
 }
 
 // Per-inactive-slot host RAM KV snapshot bytes matching `Ds41StagePipeline::snapshot_kv()` (Codex R3 P1-01 + R4 P1-01):
@@ -1126,17 +1181,28 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
   // (`PP`, `TP+EP-2`, `TP+EP-4`, and `VXDS_EP_AUX=0` hybrids) strictly restrict each GPU to the experts belonging
   // to its assigned `[layer_begin, layer_end)` and `ep_rank` (`(layer_end - layer_begin) * 384 / tp_size`) (Codex R4 P1-02).
   const bool uses_global_waterfill = (topo.kind == Ds41TopologyKind::TpEp4LocalAux);
+  int eff_kv_slots_override = req.resident_kv_slots_override;
+  if (eff_kv_slots_override < 0) {
+    if (const char* ev = std::getenv("VXDS_RESIDENT_KV_SLOTS"); ev && *ev) {
+      const int v = std::atoi(ev);
+      if (v >= 1) eff_kv_slots_override = v;
+    }
+  }
+  const uint64_t n_waterfill_gpus = std::max<uint64_t>(
+      1ULL, static_cast<uint64_t>(topo.tpep4_indices.size() + topo.aux_indices.size()));
 
   res.gpus.clear();
-  res.gpus.reserve(static_cast<size_t>(n_cards));
-  res.vram_mandatory_ok = true;
-  uint64_t worst_vram_deficit = 0ULL;
-  int worst_gpu_idx = -1;
+  res.gpus.resize(static_cast<size_t>(n_cards));
+  std::vector<uint64_t> per_gpu_kv_slot_bytes(static_cast<size_t>(n_cards), 0ULL);
+  std::vector<uint64_t> per_gpu_kv_shared_bytes(static_cast<size_t>(n_cards), 0ULL);
 
+  // Pass 1: compute non-KV mandatory budgets and select a uniform resident KV slot count across all primary stages.
+  int min_resident_kv_slots = std::clamp(req.slots, 1, Config::kMaxSpecWindow);
+  bool saw_primary = false;
   for (int i = 0; i < n_cards; ++i) {
     const auto& card = req.cards[static_cast<size_t>(i)];
     const auto& cp = topo.card_plans[static_cast<size_t>(i)];
-    Ds41PlanGpuResult g{};
+    Ds41PlanGpuResult& g = res.gpus[static_cast<size_t>(i)];
     g.label = card.label.empty() ? ("GPU " + std::to_string(i)) : card.label;
     g.total_vram = card.vram_bytes;
     g.margin_bytes = cp.is_unused ? 0ULL : req.margin_bytes;
@@ -1147,13 +1213,11 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
 
     if (cp.is_unused) {
       g.dense_bytes = 0ULL;
-      g.kv_bytes = 0ULL;
       g.scratch_bytes = 0ULL;
       g.sidecar_vram_bytes = 0ULL;
       g.owned_experts = 0;
     } else if (cp.is_local_aux) {
       g.dense_bytes = 0ULL;
-      g.kv_bytes = 0ULL;
       g.scratch_bytes = (384ULL << 20) + static_cast<uint64_t>(req.max_chunk) *
                                              static_cast<uint64_t>(Config::kDim) * (sizeof(uint16_t) + sizeof(float));
       g.sidecar_vram_bytes = 0ULL;
@@ -1168,8 +1232,10 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
       } else {
         g.dense_bytes = range_dense + (cp.is_terminal ? lm_head_bytes : 0ULL);
       }
-      // DeepSeek-V4.1 holds 1 active KV set in GPU VRAM and snapshots `(slots - 1)` inactive slots in host RAM!
-      g.kv_bytes = ds41_csa2_kv_bytes_for_range(cp.layer_begin, cp.layer_end, req.ctx, /*slots=*/1);
+      per_gpu_kv_slot_bytes[static_cast<size_t>(i)] =
+          ds41_csa2_per_slot_kv_bytes_for_range(cp.layer_begin, cp.layer_end, req.ctx);
+      per_gpu_kv_shared_bytes[static_cast<size_t>(i)] =
+          ds41_csa2_shared_kv_bytes_for_range(cp.layer_begin, cp.layer_end);
       g.scratch_bytes = ds41_stage_scratch_bytes(cp.layer_begin, cp.layer_end, req.ctx, req.max_chunk,
                                                  cp.tp_size, cp.is_terminal);
       uint64_t sc_vram = 0ULL;
@@ -1183,6 +1249,38 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
       g.owned_experts = uses_global_waterfill
                             ? kTotExperts
                             : (static_cast<int>(n_l) * (Config::kNumRoutedExperts / std::max(1, cp.tp_size)));
+
+      const uint64_t base_non_kv = g.fixed_reserve + g.dense_bytes +
+                                   per_gpu_kv_shared_bytes[static_cast<size_t>(i)] +
+                                   g.scratch_bytes + g.sidecar_vram_bytes + g.margin_bytes;
+      const uint64_t free_for_kv_and_exp = (g.total_vram > base_non_kv) ? (g.total_vram - base_non_kv) : 0ULL;
+      const uint64_t gpu_all_exp_bytes =
+          uses_global_waterfill
+              ? ((res.total_expert_bytes + n_waterfill_gpus - 1ULL) / n_waterfill_gpus)
+              : (static_cast<uint64_t>(std::max(0, g.owned_experts)) * res.avg_expert_slab_bytes);
+      const int gpu_res_slots = ds41_select_resident_kv_slots(
+          req.slots, per_gpu_kv_slot_bytes[static_cast<size_t>(i)], free_for_kv_and_exp,
+          gpu_all_exp_bytes, eff_kv_slots_override);
+      if (!saw_primary || gpu_res_slots < min_resident_kv_slots) {
+        min_resident_kv_slots = gpu_res_slots;
+      }
+      saw_primary = true;
+    }
+  }
+  res.resident_kv_slots = saw_primary ? std::clamp(min_resident_kv_slots, 1, std::clamp(req.slots, 1, Config::kMaxSpecWindow)) : 1;
+
+  // Pass 2: bill resident GPU KV slots and compute remaining VRAM expert budgets.
+  res.vram_mandatory_ok = true;
+  uint64_t worst_vram_deficit = 0ULL;
+  int worst_gpu_idx = -1;
+  for (int i = 0; i < n_cards; ++i) {
+    const auto& cp = topo.card_plans[static_cast<size_t>(i)];
+    Ds41PlanGpuResult& g = res.gpus[static_cast<size_t>(i)];
+    if (!cp.is_unused && !cp.is_local_aux) {
+      g.kv_bytes = per_gpu_kv_slot_bytes[static_cast<size_t>(i)] * static_cast<uint64_t>(res.resident_kv_slots) +
+                   per_gpu_kv_shared_bytes[static_cast<size_t>(i)];
+    } else {
+      g.kv_bytes = 0ULL;
     }
 
     g.mandatory_vram = g.fixed_reserve + g.dense_bytes + g.kv_bytes + g.scratch_bytes + g.sidecar_vram_bytes + g.margin_bytes;
@@ -1208,13 +1306,11 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
     res.total_vram_bytes += g.total_vram;
     res.total_mandatory_vram += g.mandatory_vram;
     res.total_expert_vram_budget += g.expert_vram_budget;
-    res.gpus.push_back(std::move(g));
   }
 
   // 3. Aggregate expert VRAM residency vs host DDR4 RAM cold offload + host KV snapshots.
-  //    Steady-state holds `(slots - 1)` inactive slot snapshots; during a slot swap, the active
-  //    slot is saved into host RAM before the target slot is restored and freed, so peak host RAM
-  //    concurrently holds `slots` snapshots (`(slots - 1)` steady + 1 swap-in-flight) whenever `slots > 1`.
+  //    `resident_kv_slots` stay live in GPU VRAM; `max(0, slots - resident_kv_slots)` inactive slots are parked as
+  //    host-RAM snapshots (+1 swap-in-flight snapshot when `slots > resident_kv_slots`).
   int64_t total_slots = 0;
   for (const auto& g : res.gpus) total_slots += g.resident_experts;
   res.resident_experts = static_cast<int>(std::min<int64_t>(kTotExperts, total_slots));
@@ -1224,8 +1320,9 @@ inline Ds41PlanResult plan_deepseek_v41(const Ds41PlanRequest& req) {
   res.ram_cold_expert_bytes = static_cast<uint64_t>(res.ram_cold_experts) * res.avg_expert_slab_bytes;
   const uint64_t per_snapshot_bytes =
       ds41_host_kv_snapshot_bytes(topo, req.ctx, req.max_chunk, req.include_dspark && !req.paths.dspark_path.empty());
-  res.ram_kv_snapshot_bytes = static_cast<uint64_t>(std::max(0, req.slots - 1)) * per_snapshot_bytes;
-  res.ram_kv_swap_snapshot_bytes = (req.slots > 1) ? per_snapshot_bytes : 0ULL;
+  const int inactive_slots = std::max(0, req.slots - res.resident_kv_slots);
+  res.ram_kv_snapshot_bytes = static_cast<uint64_t>(inactive_slots) * per_snapshot_bytes;
+  res.ram_kv_swap_snapshot_bytes = (inactive_slots > 0) ? per_snapshot_bytes : 0ULL;
   res.ram_staging_bytes = (res.ram_cold_experts > 0) ? (2ULL << 30) : (1ULL << 30);
   res.ram_required_bytes =
       res.ram_cold_expert_bytes + res.ram_kv_snapshot_bytes + res.ram_kv_swap_snapshot_bytes + res.ram_staging_bytes;
@@ -1295,8 +1392,8 @@ inline void print_deepseek_v41_plan(const Ds41PlanRequest& req, const Ds41PlanRe
     std::printf("vision    %.2f GiB VRAM (GPU 0): %s\n",
                 gib(res.vision_vram_bytes), vx::platform::path_to_utf8(req.paths.vision_path).c_str());
   }
-  std::printf("workload  ctx=%d  slots=%d  chunk=%d  mode=%s  kv=csa2-native  lm_head=%.1f MiB (%s)\n",
-              req.ctx, req.slots, req.max_chunk, req.mode_name.c_str(),
+  std::printf("workload  ctx=%d  slots=%d (resident_kv=%d)  chunk=%d  mode=%s  kv=csa2-native  lm_head=%.1f MiB (%s)\n",
+              req.ctx, req.slots, res.resident_kv_slots, req.max_chunk, req.mode_name.c_str(),
               mib(res.lm_head_vram_bytes),
               (res.lm_head_vram_bytes > (900ULL << 20)) ? "FP16 exact" : "FP8");
   std::printf("hardware  %zu GPU(s), %.2f GiB VRAM total | %.1f GiB host RAM (%s)%s\n",
@@ -1321,11 +1418,12 @@ inline void print_deepseek_v41_plan(const Ds41PlanRequest& req, const Ds41PlanRe
                 gib(g.expert_vram_budget), g.resident_experts,
                 g.fits_mandatory ? "" : "  [OVERFLOW]");
   }
+  const int inactive_snaps = std::max(0, req.slots - res.resident_kv_slots);
   std::printf("residency vram=%d/%d experts (%.1f%%, %.2f GiB) | ram_cold=%d experts (%.2f GiB + %.2f GiB kv_snaps[%d+swap%d] + %.2f GiB staging = %.2f / %.2f GiB RAM)\n",
               res.resident_experts, res.total_experts, res.vram_residency_pct, gib(res.vram_expert_bytes),
               res.ram_cold_experts, gib(res.ram_cold_expert_bytes),
               gib(res.ram_kv_snapshot_bytes + res.ram_kv_swap_snapshot_bytes),
-              std::max(0, req.slots - 1), (req.slots > 1) ? 1 : 0, gib(res.ram_staging_bytes),
+              inactive_snaps, (inactive_snaps > 0) ? 1 : 0, gib(res.ram_staging_bytes),
               gib(res.ram_required_bytes), gib(res.ram_budget_bytes));
   std::printf("verdict   %s — %s\n", res.feasible ? "FEASIBLE" : "INFEASIBLE", res.verdict_reason.c_str());
 }

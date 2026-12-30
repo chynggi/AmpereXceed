@@ -710,7 +710,8 @@ struct HttpServer::Impl {
       const bool is_webui_shell = (req.method == "GET" || req.method == "HEAD") &&
                                   (req.path == "/ui" || req.path == "/index.html" ||
                                    (req.path == "/" && accepts_html(req)));
-      const bool is_version_probe = (req.method == "GET" || req.method == "HEAD") && req.path == "/api/version";
+      const bool is_version_probe = (req.method == "GET" || req.method == "HEAD") &&
+                                    (req.path == "/api/version" || req.path == "/version");
       if (!c.api_key.empty() && !is_webui_shell && !is_version_probe) {
         const std::string h = req.get_header_value("Authorization");
         const std::string xk = req.get_header_value("x-api-key");
@@ -1280,6 +1281,16 @@ struct HttpServer::Impl {
       reply(res, ollama_tags_multi(models));
     });
     svr.Get("/api/version", [](const httplib::Request&, httplib::Response& res) { reply(res, ollama_version()); });
+    svr.Get("/version", [](const httplib::Request&, httplib::Response& res) {
+#ifndef VX_VERSION_STR
+#define VX_VERSION_STR "1.1.1"
+#endif
+#ifndef CX_BRAND_SLUG
+#define CX_BRAND_SLUG "cudaxceed"
+#endif
+      reply(res, HttpReply{200, "application/json",
+                           "{\"version\":\"" VX_VERSION_STR "\",\"engine\":\"" CX_BRAND_SLUG "\"}"});
+    });
     svr.Get("/api/ps", [this](const httplib::Request&, httplib::Response& res) {
       auto lease = acquire_api(/*allow_during_drain=*/false, nullptr, /*exempt_overload=*/true);
       if (lease) {

@@ -343,7 +343,15 @@ gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel, const kern::Ca
   p.timing = has(o, "timing");
   p.logit_rows = parse_strict_int(get(o, "logit-rows", "8"), "--logit-rows");
   if (p.logit_rows < 1) fail("--logit-rows {}: expected >= 1", p.logit_rows);
-  p.sel_rows = parse_strict_int(get(o, "sel-rows", "256"), "--sel-rows");
+  if (has(o, "sel-rows")) {
+    p.sel_rows = parse_strict_int(get(o, "sel-rows", "256"), "--sel-rows");
+  } else if (card.cc_major == 9 && card.cc_minor == 0 && card.vram >= (32ULL << 30)) {
+    const char* env_hsel = std::getenv("VX_HOPPER_SEL_ROWS");
+    const int hop_sel = (env_hsel && *env_hsel) ? std::atoi(env_hsel) : 1024;
+    p.sel_rows = std::max(256, std::min(hop_sel, std::min(p.sub, 2048)));
+  } else {
+    p.sel_rows = 256;
+  }
   if (p.sel_rows < 1) fail("--sel-rows {}: expected >= 1", p.sel_rows);
   p.workspace_gb = parse_strict_double(get(o, "workspace-gb", "-1"), "--workspace-gb");
   if (p.workspace_gb > 1e6) fail("--workspace-gb {}: expected <= 1000000", p.workspace_gb);

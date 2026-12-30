@@ -41,6 +41,7 @@ struct CardKey {
   bool link_shared = false;     // the host link is shared with another card measured at the same time
   std::string name;             // the driver's name, reports only
   std::string host;             // host fingerprint (probe), a cost profile is not reused across hosts
+  int sm_count = 0;             // physical SM count (0 = unprobed / resolved from device attributes)
   bool v100s() const;           // by name or PCI id; the HBM speed is only a hint
   std::string cls() const;      // compatibility class label: "sm70-16g", "sm70-32g", "sm70-32g-v100s"
   std::string profile() const;  // cost-profile key: class + HBM bucket + clock + driver + link + sharing + host

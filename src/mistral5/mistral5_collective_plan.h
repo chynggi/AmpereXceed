@@ -100,7 +100,8 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
                                                  bool has_hier_bridge = false,
                                                  bool env_fused_on = true,
                                                  bool force_ll8 = false,
-                                                 bool allow_tail_ll16 = false) noexcept {
+                                                 bool allow_tail_ll16 = false,
+                                                 size_t ll8_stride = 0) noexcept {
   M5CollectivePlan plan{};
   if (topo.world <= 1 || topo.link_kind == vx::multi::CommLinkKind::SingleGpu) {
     plan.mode = M5FusedArMode::BypassSingleGpu;
@@ -143,9 +144,34 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
                           ? kM5Ll16BlockElems
                           : ((D % 512 == 0) ? 512 : ((D % 256 == 0) ? 256 : ((D % 128 == 0) ? 128 : 64)));
   const int n_blocks = D / eff_blk;
+  const int base_sms = (topo.sm_count > 0) ? topo.sm_count : 80;
+  // Verify ring packet capacity against ll8_stride (when provided) before allowing 2-wave NVLink occupancy.
+  auto pkts_fit_stride = [&](int c) -> bool {
+    if (ll8_stride == 0) return true;
+    const int elems_c = D / c;
+    if (!use_ll8) {
+      const size_t half_u4 = ll8_stride >> 2;  // upper half of d_ll8_ring in 16B uint4 packets
+      const size_t u_pkts = static_cast<size_t>(R) * static_cast<size_t>(c) *
+                            static_cast<size_t>((elems_c + 5) / 6);
+      const size_t z_pkts = (op == M5CollectiveOp::MoeRoutedNorm)
+                                ? (static_cast<size_t>(R) * static_cast<size_t>((D_lat + 5) / 6))
+                                : 0ULL;
+      return (z_pkts + u_pkts) <= half_u4;
+    }
+    const size_t need_u2 = (op == M5CollectiveOp::MoeRoutedNorm)
+                               ? ((static_cast<size_t>(R) * static_cast<size_t>(D_lat + D)) >> 1)
+                               : ((static_cast<size_t>(R) * static_cast<size_t>(D)) >> 1);
+    return need_u2 <= ll8_stride;
+  };
+  // Track M (P0): On NVLink Hopper/Ampere+ (or tail-LL16 NVLink), allow 2 CTAs/SM (`2 * sm_count` = 264 on H100)
+  // whenever `n_blocks` fits cleanly in `ll8_stride` and SMEM <= 22 KiB/CTA (guarantees >= 2 co-resident 128t CTAs/SM
+  // with zero M5RowBar deadlock). Fixes the prime `n_blocks=11` (`D=5632`) C=16 cliff (C: 11 -> 1 -> 11, 176 CTAs!).
+  const bool allow_2wave_nvlink =
+      !is_pcie && (topo.arch_cc >= 80 || allow_tail_ll16) && pkts_fit_stride(n_blocks);
   const int total_cta_budget = is_pcie ? std::max(1, topo.recommended_p2p_cta_cap())
-                                       : ((topo.sm_count > 0) ? topo.sm_count : 80);
+                                       : (allow_2wave_nvlink ? (2 * base_sms) : base_sms);
   const int per_row_budget = std::max(1, total_cta_budget / std::max(1, R));
+  constexpr int kMax2WaveSmemBytes = 22 * 1024;  // 2 * 22 KiB = 44 KiB < 48 KiB static SMEM cap
 
   plan.mode = use_ll8 ? M5FusedArMode::FusedLl8Bf16PcieRowBar : M5FusedArMode::FusedLl16Bf16RowBar;
   plan.block_elems = eff_blk;
@@ -157,9 +183,16 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
     // CTAs 1..C_u per row handle u_sh (D) with zero cross-CTA barrier.
     const int max_cu = std::min(kM5RowBarMaxCtas, std::max(1, per_row_budget - 1));
     plan.ctas_per_row = m5_choose_ctas_per_row(n_blocks, max_cu);
-    const int elems_u = D / plan.ctas_per_row;
-    const int smem_b = std::max(D_lat, elems_u) * 4;
-    if ((elems_u % 4) != 0 || smem_b > kM5MaxFusedSmemBytes) {
+    int elems_u = D / plan.ctas_per_row;
+    int smem_b = std::max(D_lat, elems_u) * 4;
+    if (allow_2wave_nvlink && (R * (1 + plan.ctas_per_row) > base_sms) &&
+        (smem_b > kMax2WaveSmemBytes || !pkts_fit_stride(plan.ctas_per_row))) {
+      const int max_cu_1w = std::min(kM5RowBarMaxCtas, std::max(1, std::max(1, base_sms / std::max(1, R)) - 1));
+      plan.ctas_per_row = m5_choose_ctas_per_row(n_blocks, max_cu_1w);
+      elems_u = D / plan.ctas_per_row;
+      smem_b = std::max(D_lat, elems_u) * 4;
+    }
+    if ((elems_u % 4) != 0 || smem_b > kM5MaxFusedSmemBytes || !pkts_fit_stride(plan.ctas_per_row)) {
       plan = M5CollectivePlan{};
       plan.mode = M5FusedArMode::FallbackUnfused;
       return plan;
@@ -169,10 +202,17 @@ inline M5CollectivePlan plan_m5_fused_collective(const vx::multi::ExecTopologyDe
   } else {
     const int max_c = std::min(kM5RowBarMaxCtas, per_row_budget);
     plan.ctas_per_row = m5_choose_ctas_per_row(n_blocks, max_c);
-    const int elems_cta = D / plan.ctas_per_row;
+    int elems_cta = D / plan.ctas_per_row;
     const int n_bufs = (op == M5CollectiveOp::WideResDualNorm || op == M5CollectiveOp::MtpAdd2RmsNorm) ? 2 : 1;
-    const int smem_b = n_bufs * elems_cta * 4;
-    if ((elems_cta % 4) != 0 || smem_b > kM5MaxFusedSmemBytes) {
+    int smem_b = n_bufs * elems_cta * 4;
+    if (allow_2wave_nvlink && plan.ctas_per_row > 1 && (R * plan.ctas_per_row > base_sms) &&
+        (smem_b > kMax2WaveSmemBytes || !pkts_fit_stride(plan.ctas_per_row))) {
+      const int max_c_1w = std::min(kM5RowBarMaxCtas, std::max(1, base_sms / std::max(1, R)));
+      plan.ctas_per_row = m5_choose_ctas_per_row(n_blocks, max_c_1w);
+      elems_cta = D / plan.ctas_per_row;
+      smem_b = n_bufs * elems_cta * 4;
+    }
+    if ((elems_cta % 4) != 0 || smem_b > kM5MaxFusedSmemBytes || !pkts_fit_stride(plan.ctas_per_row)) {
       plan = M5CollectivePlan{};
       plan.mode = M5FusedArMode::FallbackUnfused;
       return plan;

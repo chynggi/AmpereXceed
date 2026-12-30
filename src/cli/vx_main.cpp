@@ -617,24 +617,64 @@ int cmd_probe(const Args& a) {
 }
 
 // ---- plan ---------------------------------------------------------------------------------------
+#if defined(CX_ENABLE_DENSE_MODELS)
+int parse_dense_xq_kv_bits(std::string_view raw) {
+  std::string lo;
+  lo.reserve(raw.size());
+  for (unsigned char ch : raw) lo.push_back(static_cast<char>(std::tolower(ch)));
+  if (lo == "xq2" || lo == "xq-kv2" || lo == "xq_kv2" || lo == "kv-xq2" || lo == "kv_xq2") return 2;
+  if (lo == "xq3" || lo == "xq-kv3" || lo == "xq_kv3" || lo == "kv-xq3" || lo == "kv_xq3") return 3;
+  if (lo == "xq4" || lo == "xq-kv4" || lo == "xq_kv4" || lo == "kv-xq4" || lo == "kv_xq4") return 4;
+  return 0;
+}
+#endif
+
 int cmd_plan(const Args& a) {
   if (a.pos.empty())
     fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8|q4] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
 #if defined(CX_ENABLE_DENSE_MODELS)
   if (axd::cli::is_dense_model_path(utf8_path(a.pos[0]))) {
     const auto r = run_probe(a);
+    const std::string eff_mode_raw = kern::resolve_mode_string(
+        a.has("mode") ? std::optional<std::string>(a.get("mode")) : std::nullopt, "default");
+    const kern::ModePreset eff_mp = kern::parse_mode_preset(eff_mode_raw, "--mode");
+    const std::string mode_s =
+        (eff_mp.mode == kern::Mode::Exact) ? "exact"
+        : (eff_mp.lossless_alias ? "lossless" : eff_mode_raw);
     const int req_ctx = parse_strict_int(a.get("ctx", a.get("max-context", "8192")), "--ctx");
     const int req_slots = parse_strict_int(a.get("slots", a.get("requests", "1")), "--slots");
     bool kv_fp4 = false;
     bool kv_int8 = true;
+    int kv_xq_bits = 0;
     if (a.has("kv")) {
       const std::string kv_s = a.get("kv");
-      if (kv_s == "q4" || kv_s == "k8v4") { kv_fp4 = true; kv_int8 = false; }
-      else if (kv_s == "f16" || kv_s == "f32" || kv_s == "k32") { kv_fp4 = false; kv_int8 = false; }
-    } else if (a.get("mode", "") == "exact") {
+      if (const int xq_bits = parse_dense_xq_kv_bits(kv_s); xq_bits > 0) {
+        kv_xq_bits = xq_bits;
+        kv_int8 = false;
+      } else if (kv_s == "q4" || kv_s == "k8v4") {
+        kv_fp4 = true;
+        kv_int8 = false;
+      } else if (kv_s == "f16" || kv_s == "f32" || kv_s == "k32") {
+        kv_fp4 = false;
+        kv_int8 = false;
+      }
+    } else if (eff_mp.mode == kern::Mode::Exact) {
       kv_int8 = false;
     }
-    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), r, req_ctx, req_slots, kv_int8, kv_fp4);
+    const std::string kv_raw_s = a.has("kv") ? a.get("kv") : "";
+    const std::string par_s = a.has("parallel") ? a.get("parallel") : a.get("gpu-mode", "");
+    const std::optional<std::string_view> stages_opt =
+        a.has("devices") ? std::optional<std::string_view>(a.get("devices"))
+                         : (a.has("stages") ? std::optional<std::string_view>(a.get("stages")) : std::nullopt);
+    const std::optional<std::string_view> dev_opt =
+        a.has("device") ? std::optional<std::string_view>(a.get("device")) : std::nullopt;
+    const std::vector<int> sel_devs =
+        (!r.gpus.empty() && (stages_opt.has_value() || dev_opt.has_value()))
+            ? vx::plan::resolve_cli_selected_gpu_indices(stages_opt, dev_opt, r.gpus)
+            : std::vector<int>{};
+    return axd::cli::print_dense_plan(utf8_path(a.pos[0]), r, req_ctx, req_slots,
+                                      kv_int8, kv_fp4, kv_xq_bits,
+                                      mode_s, kv_raw_s, par_s, sel_devs);
   }
 #endif
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
@@ -2805,6 +2845,7 @@ int main(int argc, char** argv) {
     static const std::set<std::string_view> kRunBoolFlags = {
         "no-drafter", "no-vision", "no-relax", "exact-fp32", "paged-kv", "pp",
         "kv-q8", "kv-f16", "kv-fp4", "kv-q4", "kv-nvfp4", "kv-nvfp4-raw",
+        "kv-xq2", "kv-xq3", "kv-xq4",
         "chat", "no-chat", "allow-remote-images", "unlock-concurrency", "max-slots-unlock",
         "batch", "check-invariance", "timing", "verify", "reproducible", "raw", "think",
         "no-think", "ple-map", "drop-file-cache", "allow-hdd", "help"};
@@ -2971,7 +3012,14 @@ int main(int argc, char** argv) {
     }
     if (a.has("kv")) {
       const std::string kv_str = a.get("kv");
-      if (!kv_str.empty() && kv_str != "auto" && !vx::parse_kv_mode(kv_str).has_value()) {
+      const bool dense_plan_xq_ok =
+#if defined(CX_ENABLE_DENSE_MODELS)
+          (cmd == "plan" && parse_dense_xq_kv_bits(kv_str) > 0 &&
+           !a.pos.empty() && axd::cli::is_dense_model_path(utf8_path(a.pos[0])));
+#else
+          false;
+#endif
+      if (!kv_str.empty() && kv_str != "auto" && !vx::parse_kv_mode(kv_str).has_value() && !dense_plan_xq_ok) {
         fail("--kv {}: expected f16, k32, f32, k16v8, i8, k8v4, q4, or auto", kv_str);
       }
     }

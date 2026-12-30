@@ -431,8 +431,9 @@ class DenseBackend final : public Backend {
           const bool need_row_logits = !is_plain_greedy_cfg(*it.cfg) || it.want_top_logprobs >= 0;
           if (need_row_logits) {
             engine_->copy_logit_row(static_cast<int>(row), logits_buf_.data());
+            spec::apply_mask_and_penalties(logits_buf_, *it.cfg, after);
             if (!is_plain_greedy_cfg(*it.cfg)) {
-              const spec::Dist p = spec::make_dist(logits_buf_.data(), info_.n_vocab, *it.cfg, after);
+              const spec::Dist p = spec::truncate_softmax(logits_buf_, *it.cfg);
               if (p.tok.empty()) {
                 fail_request(it.slot, "dense: grammar or token filter left zero allowed tokens");
               }

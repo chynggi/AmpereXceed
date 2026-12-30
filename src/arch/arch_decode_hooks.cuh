@@ -139,6 +139,10 @@ __device__ float g_hc_xnscl[1][1];
 #include "ampere/arch_decode_hooks.cuh"
 #endif
 
+#if defined(CX_ARCH_PACK_HOPPER) && defined(CX_ARCH_PACK_AMPERE)
+#include "hopper/hopper_hc_q8s_sm90.cuh"
+#endif
+
 namespace vx::kern::dense::p15 {
 
 inline bool hc_q8s_on() {
@@ -253,6 +257,14 @@ inline void launch_hc_q8s(
     return;
   }
 #endif
+#if defined(CX_ARCH_PACK_HOPPER) && defined(CX_ARCH_PACK_AMPERE)
+  if (cc == 90 && hopper::try_launch_hc_q8s_hopper_sm90(
+                      hdr, R, wdn_q8s, wup_q8s, winj, inj_type, inj_rb, has_inject,
+                      norm, eps, hyper, ldx, hyp4s, t320, ldt, inj, mixed, pre_ss, st, H,
+                      use_ffn_ss4, clear_ffn_ss4)) {
+    return;
+  }
+#endif
 #if defined(CX_ARCH_PACK_AMPERE)
   if (cc >= 80) {
     ampere::launch_hc_q8s(hdr, R, wdn_q8s, wup_q8s, winj, inj_type, inj_rb, has_inject,
@@ -302,6 +314,14 @@ inline void launch_hc_up_mix_q4k(
   ampere::launch_hc_up_mix_q4k(hdr, R, wup, tin, ldt, normed, H, mixed, st);
 }
 #endif
+
+// Rows from which l1x_try_launch() serves T_Q8S matrices on this device (above every window where it never does).
+inline int l1x_q8s_min_rows() {
+#if defined(CX_ARCH_PACK_VOLTA)
+  if (current_device_cc() == 70) return volta::l1x_q8s_min_r();
+#endif
+  return 1 << 30;
+}
 
 inline bool l1x_try_launch(int type, const GemvArgs& a, int R, cudaStream_t st) {
 #if defined(CX_ARCH_PACK_VOLTA)

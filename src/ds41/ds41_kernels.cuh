@@ -23,11 +23,14 @@ void launch_precompute_rope(float* cos_tbl, float* sin_tbl, int max_seq, int rop
                             float beta_fast, float beta_slow, cudaStream_t stream);
 
 // Apply adjacent-pair RoPE in-place to the LAST `rope_dim` elements of each [M, H, head_dim] vector.
-// When `use_pos_offs` is true, token m (0..15) uses offset ((pos_offs_packed >> (4*m)) & 0xF) instead of m (Tree Spec!).
+// When `d_positions != nullptr`, token m uses `(pos_stride == 1) ? d_positions[m] : ((d_positions[m] / pos_stride) * pos_stride)`
+// (multi-slot batched decode!). Otherwise when `use_pos_offs` is true, token m (0..15) uses offset
+// `((pos_offs_packed >> (4*m)) & 0xF)` instead of m (Tree Spec!).
 void launch_apply_rope_f16(__half* x, const float* cos_tbl, const float* sin_tbl,
                            int M, int H, int head_dim, int rope_dim,
                            int start_pos, int pos_stride, bool inverse, cudaStream_t stream,
-                           uint64_t pos_offs_packed = 0, bool use_pos_offs = false);
+                           uint64_t pos_offs_packed = 0, bool use_pos_offs = false,
+                           const int32_t* d_positions = nullptr);
 
 void launch_apply_rope_f16_dev(__half* x, const float* cos_tbl, const float* sin_tbl,
                                int M, int H, int head_dim, int rope_dim,
@@ -43,7 +46,8 @@ void launch_act_quant_fp4_inplace(__half* x, int M, int N, int block_size, bool 
 void launch_rope_act_quant_fp8_f16(__half* x, const float* cos_tbl, const float* sin_tbl,
                                    int M, int H, int head_dim, int rope_dim,
                                    int start_pos, int pos_stride, bool inverse, cudaStream_t stream,
-                                   uint64_t pos_offs_packed = 0, bool use_pos_offs = false);
+                                   uint64_t pos_offs_packed = 0, bool use_pos_offs = false,
+                                   const int32_t* d_positions = nullptr);
 
 void launch_rope_act_quant_fp8_f16_dev(__half* x, const float* cos_tbl, const float* sin_tbl,
                                        int M, int H, int head_dim, int rope_dim,
@@ -56,7 +60,8 @@ void launch_rmsnorm_rope_act_quant_fp8_f16(__half* x, const float* norm_w,
                                            const float* cos_tbl, const float* sin_tbl,
                                            int M, int head_dim, int rope_dim, float eps,
                                            int start_pos, int pos_stride, bool inverse, cudaStream_t stream,
-                                           uint64_t pos_offs_packed = 0, bool use_pos_offs = false);
+                                           uint64_t pos_offs_packed = 0, bool use_pos_offs = false,
+                                           const int32_t* d_positions = nullptr);
 
 void launch_rmsnorm_rope_act_quant_fp8_f16_dev(__half* x, const float* norm_w,
                                                const float* cos_tbl, const float* sin_tbl,
@@ -100,7 +105,8 @@ void launch_mhc_mean(const __half* h4, __half* out, int M, int D, cudaStream_t s
 // C[M, N] = A[M, K] @ W_fp8[N, K]^T with block-32x32 UE8M0 scales S[N/32, K/32]
 void launch_linear_fp8_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                             __half* C, int M, int N, int K, cudaStream_t stream,
-                            bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                            bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                            bool strict_lossless = false);
 
 // C[M, N] (FP32) = A[M, K] (FP16) @ W_f16[N, K]^T (used for lm_head, markov_head, etc.)
 void launch_linear_f16_to_f32_sm70(const __half* A, const __half* W, float* C,
@@ -109,7 +115,8 @@ void launch_linear_f16_to_f32_sm70(const __half* A, const __half* W, float* C,
 // C[M, N] (FP32) = A[M, K] (FP16) @ W_fp8[N, K]^T with block-32x32 UE8M0 scales (2x faster FP8 lm_head!)
 void launch_linear_fp8_to_f32_sm70(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
                                    float* C, int M, int N, int K, cudaStream_t stream,
-                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                                   bool strict_lossless = false);
 
 // Wave 8A: Fused shared-expert gate+up+SwiGLU in ONE Volta HMMA.884 kernel (reads A once, 0 intermediate HBM writes!)
 // Falls back to tmp_g/tmp_u + swiglu_clamp when M > 16 (prefill).
@@ -118,23 +125,27 @@ void launch_fused_gate_up_swiglu_fp8_sm70(const __half* A,
                                           const uint8_t* W_up, const uint8_t* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
                                           int M, int N, int K, float limit, cudaStream_t stream,
-                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                                          bool strict_lossless = false);
 
 // Volta sm_70 Q8P_BLK32 (Planar GGUF_Q8_0: int8 W[N, K] + FP16 S[N, K/32]) Zero-SMEM 0x6400 HMMA.884 / uint4 GEMV!
 void launch_linear_q8p_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
                             __half* C, int M, int N, int K, cudaStream_t stream,
-                            bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                            bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                            bool strict_lossless = false);
 
 void launch_linear_q8p_to_f32_sm70(const __half* A, const int8_t* W_i8, const __half* S_f16,
                                    float* C, int M, int N, int K, cudaStream_t stream,
-                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                                   bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                                   bool strict_lossless = false);
 
 void launch_fused_gate_up_swiglu_q8p_sm70(const __half* A,
                                           const int8_t* W_gate, const __half* S_gate,
                                           const int8_t* W_up, const __half* S_up,
                                           __half* out, __half* tmp_g, __half* tmp_u,
                                           int M, int N, int K, float limit, cudaStream_t stream,
-                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr);
+                                          bool allow_cublas = true, bool* cublas_failed_out = nullptr,
+                                          bool strict_lossless = false);
 
 // On-the-fly V100 GPU quantizer: [N, K] FP16 -> FP8 E4M3 + block-32x32 UE8M0 scales (N%32==0, K%32==0)
 void launch_quantize_f16_to_fp8_blk32(const __half* src_f16, uint8_t* dst_fp8, uint8_t* dst_e8m0,
@@ -160,6 +171,12 @@ void launch_blockdiag_woa_q8p_sm70(const __half* o, const int8_t* wo_a_i8, const
 // Runtime dlopen("libcublas.so.12") FP16 Tensor-Core prefill GEMM helper for block-diagonal wo_a (M >= 64).
 bool ds41_try_cublas_blockdiag_woa_f16(const __half* o, const __half* wo_a, __half* out,
                                        int M, int n_groups, int o_lora_rank, int grp_in, cudaStream_t stream);
+
+// Runtime dlopen("libcublas.so.12") FP16 Tensor-Core prefill GEMM for direct FP16 weights (M >= 32, zero dequant).
+bool ds41_try_cublas_linear_f16(const __half* A, const __half* W, __half* C,
+                                int M, int N, int K, cudaStream_t stream);
+bool ds41_try_cublas_linear_f16_to_f32(const __half* A, const __half* W, float* C,
+                                       int M, int N, int K, cudaStream_t stream);
 
 // Runtime dlopen("libcublas.so.12") FP16 Tensor-Core prefill GEMM for raw FP8 E4M3 + UE8M0 (32x32) (M > 16).
 bool ds41_try_cublas_linear_fp8(const __half* A, const uint8_t* W_fp8, const uint8_t* S_e8m0,
@@ -214,6 +231,15 @@ void launch_window_kv_update_dev(const __half* kv_in, __half* window_kv_cache,
                                  int window_size, int head_dim, cudaStream_t stream,
                                  const int* d_seqlen = nullptr);
 
+// Multi-slot batched decode (M = B independent resident hardware slots):
+// Writes kv_in[b] directly into window_kv_cache[slot_ids[b], positions[b] % window_size] and emits
+// chronological ring indices window_idxs[b, 0..window_size-1] (with -1 padding for positions[b] + 1 < window_size).
+void launch_window_kv_update_batched(const __half* kv_in, __half* window_kv_cache,
+                                     int32_t* window_idxs,
+                                     const int32_t* d_slot_ids, const int32_t* d_positions,
+                                     int batch_size, int window_size, int head_dim,
+                                     cudaStream_t stream);
+
 void launch_csa2_compress_r2_pool(const float* kv_f32, const float* sc_f32, const float* norm_w,
                                   float* kv_state, float* score_state,
                                   float* kv_hist, float* sc_hist,
@@ -228,6 +254,23 @@ void launch_csa2_compress_r2_pool_dev(const float* kv_f32, const float* sc_f32, 
                                       int seqlen, const int* d_start_pos, int head_dim,
                                       float norm_eps, cudaStream_t stream);
 
+// Multi-slot batched r=2 compressor: updates per-slot [2, head_dim] carryover state in kv_state_all / score_state_all
+// and writes RMSNormed pooled latent row `b` to out_latent when `(positions[b] & 1) == 1` (zeros otherwise).
+void launch_csa2_compress_r2_pool_batched(const float* kv_f32, const float* sc_f32, const float* norm_w,
+                                          float* kv_state_all, float* score_state_all,
+                                          __half* out_latent,
+                                          const int32_t* d_slot_ids, const int32_t* d_positions,
+                                          int batch_size, int head_dim,
+                                          float norm_eps, cudaStream_t stream);
+
+// Multi-slot batched scatter-commit of newly compressed index_k & compress_kv rows into strided [S, cap_s, D] slabs.
+void launch_csa2_scatter_comp_kv_batched(const __half* ik_in, const __half* ckv_in,
+                                         __half* index_k_all, __half* compress_kv_all,
+                                         const int32_t* d_slot_ids, const int32_t* d_positions,
+                                         const int32_t* d_emit_mask,
+                                         int batch_size, int compress_ratio, size_t comp_slot_cap,
+                                         int idx_head_dim, int head_dim, cudaStream_t stream);
+
 void launch_copy_rows_f16_dst_off_dev(const __half* src, __half* dst_base,
                                       int max_rows, const int* d_n_rows, const int* d_dst_row_off,
                                       int row_elems, cudaStream_t stream);
@@ -238,22 +281,37 @@ void launch_reduce_moe_slots_f32(const float* det_y_slots, float* y_accum,
 void launch_csa2_indexer_score(const __half* q_idx, const __half* k_cache, const float* weights,
                                const uint8_t* candidate_mask, float* scores_out,
                                int seqlen, int start_pos, int compress_len, int compress_ratio,
-                               int n_local_heads, int head_dim, cudaStream_t stream);
+                               int n_local_heads, int head_dim, cudaStream_t stream,
+                               bool strict_lossless = false,
+                               const int32_t* d_slot_ids = nullptr,
+                               size_t index_k_slot_stride = 0,
+                               const int32_t* d_comp_lens = nullptr);
 
 void launch_csa2_select_candidates(const float* scores, uint8_t* candidate_mask,
                                    int seqlen, int start_pos, int compress_len, int compress_ratio,
                                    int topk_blocks, int block_size, cudaStream_t stream,
-                                   bool use_tree = false, TreeIndexerMeta tree_meta = {});
+                                   bool use_tree = false, TreeIndexerMeta tree_meta = {},
+                                   const int32_t* d_comp_lens = nullptr);
 
 void launch_csa2_indexer_topk(const float* scores, int32_t* topk_idxs,
                               int seqlen, int start_pos, int compress_len, int compress_ratio,
-                              int topk, int offset, cudaStream_t stream);
+                              int topk, int offset, cudaStream_t stream,
+                              const int32_t* d_comp_lens = nullptr);
 
 void launch_csa2_sparse_attn_sm70(const __half* q, const __half* window_kv, int win_len,
                                   const __half* compress_kv, int comp_len,
                                   const float* attn_sink, const int32_t* topk_idxs,
                                   __half* out, int M, int H, int head_dim, int total_topk,
-                                  float softmax_scale, cudaStream_t stream);
+                                  float softmax_scale, cudaStream_t stream,
+                                  bool strict_lossless = false,
+                                  const int32_t* d_slot_ids = nullptr,
+                                  size_t win_slot_stride = 0,
+                                  size_t comp_slot_stride = 0,
+                                  const int32_t* d_comp_lens = nullptr);
+
+// Universal GPU synthetic parity self-test verifying multi-slot batched CSA2/RoPE/Compressor/Attention
+// against independent single-slot reference executions across B=8 mixed-length slots (0 failures required).
+bool run_ds41_batched_multislot_kcheck(int dev);
 
 // Compute the deterministic Split-K factor used by launch_csa2_sparse_attn_sm70 (used for graph bucket keys).
 int csa2_sparse_attn_splitk(int M, int H, int total_topk);
@@ -264,7 +322,8 @@ void launch_csa2_sparse_attn_sm70_dev(const __half* q, const __half* window_kv,
                                       const float* attn_sink, const int32_t* topk_idxs,
                                       __half* out, int M, int H, int head_dim,
                                       const int* d_total_topk, int fixed_sk,
-                                      float softmax_scale, cudaStream_t stream);
+                                      float softmax_scale, cudaStream_t stream,
+                                      bool strict_lossless = false);
 
 // ---- MoE Router & SwiGLU Experts (MXFP4_BLK32, NVFP3_BLK32, and VTQ_T2..T5 Pre-Swizzled Quadpair) ----
 void launch_moe_router_sm70(const __half* x, const float* w_gate,
@@ -353,6 +412,9 @@ uint64_t dev_vtq_scratch_generation(int dev);
 void ds41_coll_gate_active_begin(int dev);
 void ds41_coll_gate_active_end(int dev);
 bool ds41_coll_gate_is_active_on_dev(int dev);
+void ds41_strict_lossless_begin(int dev);
+void ds41_strict_lossless_end(int dev);
+bool ds41_strict_lossless_is_active(int dev = -1);
 bool preallocate_dev_q8_scratch_for_step(int dev, size_t need_x_blks, size_t need_mid_blks,
                                          size_t need_attn_rows, bool need_argmax,
                                          bool strict_attn_required);
@@ -640,6 +702,42 @@ void launch_lamport_allreduce_f16_4_mhc_post_devflag(
 
 void launch_lamport_allreduce_f32_4_mhc_post_devflag(
     int my_rank, const float* local_src, uint4* const peer_buf[4],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {},
+    const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
+
+// Clean-Room MIT 128-bit Lamport Zero-Barrier Sentinel 2-GPU NVLink AllReduce (0-ULP IEEE-754 lossless):
+// Reuses existing 2-rank `d_ll8_buf` (3.75 MiB <= 5.0 MiB, ZERO extra VRAM!), single STG.E.128 / LDG.E.128 NVLink ops.
+void launch_lamport_init_2(uint4* buf, cudaStream_t stream);
+
+void launch_lamport_allreduce_f16_2_mhc_post(
+    int my_rank, const __half* local_src, uint4* const peer_buf[2],
+    int slot_idx, uint32_t flag_val,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint64_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
+
+void launch_lamport_allreduce_f32_2_mhc_post(
+    int my_rank, const float* local_src, uint4* const peer_buf[2],
+    int slot_idx, uint32_t flag_val,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const float* extra_f32 = nullptr,
+    ExtraF32Ptrs extra_multi = {},
+    const uint64_t* d_coll_gate = nullptr, uint32_t coll_gen = 0u);
+
+void launch_lamport_allreduce_f16_2_mhc_post_devflag(
+    int my_rank, const __half* local_src, uint4* const peer_buf[2],
+    const uint32_t* d_flag_val, uint32_t flag_add,
+    const __half* residual, const float* post, const float* comb,
+    __half* y, int M, int D, cudaStream_t stream,
+    const uint64_t* d_coll_gate = nullptr, const uint32_t* d_coll_gen = nullptr);
+
+void launch_lamport_allreduce_f32_2_mhc_post_devflag(
+    int my_rank, const float* local_src, uint4* const peer_buf[2],
     const uint32_t* d_flag_val, uint32_t flag_add,
     const __half* residual, const float* post, const float* comb,
     __half* y, int M, int D, cudaStream_t stream,
